@@ -916,10 +916,7 @@ fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget(
     );
     // Then the sweep, with the grace: the two removed snapshots' server images went too.
     let sweeps = t.engine.seen_of("POST /v1/snapshots/prune");
-    let body = |dry: bool| {
-        json!({"keep_expired": true, "keep_stale": true, "expired": false,
-                                  "stale": false, "dry_run": dry, "grace_s": 600})
-    };
+    let body = |dry: bool| crate::testkit::prune_body(dry, Some(crate::commands::cache::GRACE.as_secs()));
     assert_eq!(
         sweeps.iter().map(|r| r.body.clone()).collect::<Vec<_>>(),
         [body(true), body(false)],
@@ -930,10 +927,11 @@ fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget(
         !t.engine.seen().iter().any(|r| r.target.contains("force=true")),
         "never forced"
     );
+    let listed = t.engine.seen_of("GET /v1/instances$");
     assert_eq!(
-        t.engine.seen_of("GET /v1/instances?all=true").len(),
-        1,
-        "one listing of instances, exited ones too"
+        listed.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(),
+        ["/v1/instances"],
+        "one listing of instances, the live ones"
     );
 
     // Quiet when nothing goes, and no sweep; one line when something does.
@@ -945,9 +943,10 @@ fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget(
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains(
-            "Removed 1 box snapshot(s), 6.0 GiB of disk; the sweep freed 512.0 MiB of images and uploads"
-        ),
+        err.contains(&format!(
+            "Removed 1 box snapshot(s), 6.0 GiB of disk; the sweep freed {} of images and uploads",
+            crate::units::human_bytes(crate::testkit::IMAGE_BYTES)
+        )),
         "{err}"
     );
 }
@@ -1034,8 +1033,8 @@ fn retentions_sweep_spares_other_tools_and_a_busy_store() {
         "{err}"
     );
     assert!(
-        t.engine.seen_of("POST /v1/snapshots/prune").len() > 2,
-        "it waited for the store"
+        t.engine.seen_of("POST /v1/snapshots/prune").len() > 1,
+        "it tried (the wait itself: client tests)"
     );
     // Another failure: what went, then why the tidying stopped.
     dead(&t);

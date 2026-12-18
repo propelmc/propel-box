@@ -24,8 +24,9 @@
 //!   before removing any; a refusal partway still reports what went, then exits with its code.
 //!
 //! A busy store is waited for once ([`Client::remove_snapshot`]): after that the rest are kept
-//! (`store busy`). Then, except after `NAME…` or a busy store, the sweep (below) runs with no
-//! grace: someone asked for the disk back now. (A box starting meanwhile may lose an upload to it;
+//! (`store busy`) and the sweep is skipped. Otherwise, except after `NAME…`, the sweep (below)
+//! runs with no grace, its requests waiting for a busy store too: someone asked for the disk back
+//! now. (A box starting meanwhile may lose an upload to it;
 //! its build then uploads it again, `commands::run`.)
 //!
 //! **Retention** ([`retain`]) runs after every `run` and `start`. It removes the dead box
@@ -41,8 +42,8 @@
 //! grace, so the budget bounds the disk their server images and uploads took too; an older one
 //! never sweeps after a run (without a grace it would drop another run's uploads for a build not
 //! yet started). Nothing removed, nothing to sweep: a store lock for nothing is spared the other
-//! runs. A sweep skipped (the store busy) is caught up by the next one, which frees everything
-//! unreferenced.
+//! runs. A sweep skipped (the store busy) leaves those files to the next one (a later run's that
+//! removes something, or `prune`), which frees everything unreferenced.
 //!
 //! **The sweep** (`POST /v1/snapshots/prune`, `sweep`): the runtime removes what nothing
 //! references any more (server images, uploaded blobs, leftovers), keeping every usable snapshot
@@ -192,7 +193,7 @@ fn table(rows: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Snapshots, newest first (the engine's order: `created_at`, then id; one whose time doesn't
-/// parse counts as newest), every instance the runtime lists (`?all=true`: exited ones too), and
+/// parse counts as newest), the instances the runtime lists, and
 /// the runtime's clock when it listed them: the clock their times were written on, so a VM's or
 /// another host's drift doesn't age them (this host's when the answer has no `Date`).
 struct Cache {
@@ -212,9 +213,10 @@ impl Cache {
         }
     }
 
-    /// Every snapshot, or only the box ones, and the instances.
-    fn list(client: &Client<'_>, boxes_only: bool) -> Result<Cache> {
-        let instances = client.instances(true)?;
+    /// Every snapshot, or only the box ones, and the instances (`exited`: those too, else the
+    /// runtime's default listing, which holds every live one).
+    fn list(client: &Client<'_>, boxes_only: bool, exited: bool) -> Result<Cache> {
+        let instances = client.instances(exited)?;
         let (mut snaps, date) = client.snapshots_dated()?;
         if boxes_only {
             snaps.retain(is_box_snapshot);
@@ -222,9 +224,10 @@ impl Cache {
         Ok(Cache::new(snaps, instances, date.as_deref()))
     }
 
-    /// The box snapshots and the instances.
+    /// The box snapshots and the instances, exited ones left out: only a live one holds a
+    /// snapshot.
     fn of_boxes(client: &Client<'_>) -> Result<Cache> {
-        Cache::list(client, true)
+        Cache::list(client, true, false)
     }
 
     /// The live instance restoring from `s`, if any: the runtime refuses to remove it then.
@@ -250,7 +253,8 @@ impl Cache {
 pub fn ls(out: &Out<'_>) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
-    let cache = Cache::of_boxes(&client)?;
+    // Exited boxes too: they are listed.
+    let cache = Cache::list(&client, true, true)?;
     let now = cache.now;
     let boxes: Vec<&Instance> = cache.instances.iter().filter(|i| is_box(i)).collect();
     if out.json {
@@ -457,6 +461,7 @@ pub fn retain(client: &Client<'_>, ctx: &Ctx, budget: u64, used: Option<&str>) -
     (tally, error)
 }
 
+/// [`retain`]'s removals, then its sweep, into `tally`.
 fn retain_into(
     client: &Client<'_>,
     ctx: &Ctx,
@@ -465,10 +470,9 @@ fn retain_into(
     tally: &mut Tally,
 ) -> Result<()> {
     let wait = ctx.store_wait.retention;
-    let stopped = || ctx.stopped().map_or(Ok(()), |sig| Err(Error::cancelled(sig)));
     let cache = Cache::of_boxes(client)?;
     for (s, reason) in doomed(&cache, budget, used) {
-        stopped()?;
+        ctx.check_stopped()?;
         match client.remove_snapshot_within(&s.id, false, wait)? {
             Removal::Removed => tally.removed(s, reason),
             // The next run carries on, its sweep too.
@@ -476,18 +480,15 @@ fn retain_into(
             Removal::Gone | Removal::InUse(_) => {}
         }
     }
-    if tally.removed.is_empty() || !client.has(PRUNE_GRACE)? {
+    if tally.removed.is_empty() {
         return Ok(());
     }
-    stopped()?;
-    match sweep(client, &cache, GRACE, wait) {
-        Ok(Swept::Freed(n)) => tally.swept_bytes = n,
-        Ok(Swept::Foreign(w)) => tally.warnings.push(w),
-        // The next sweep frees it.
-        Err(e) if e.store_busy() => {}
-        Err(e) => return Err(e),
+    ctx.check_stopped()?;
+    match sweep(client, &cache, GRACE, wait, tally) {
+        // A later sweep frees it.
+        Err(e) if e.store_busy() => Ok(()),
+        r => r,
     }
-    Ok(())
 }
 
 /// `propel box prune NAME…`: every box snapshot by those names (or ids), all checked before any
@@ -495,7 +496,7 @@ fn retain_into(
 fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
-    let cache = Cache::list(&client, false)?;
+    let cache = Cache::list(&client, false, false)?;
     let mut targets: Vec<&Snapshot> = Vec::new();
     for n in names {
         let found: Vec<&Snapshot> = cache
@@ -610,54 +611,79 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
             }
         }
     }
+    // With no grace: asked for, the disk comes back now.
     if busy {
-        tally
-            .warnings
-            .push("Skipped the runtime's sweep: its snapshot store stayed busy".to_owned());
-    } else {
-        // No grace: asked for, the disk comes back now.
-        match sweep(&client, &cache, Duration::ZERO, out.ctx.store_wait.request) {
-            Ok(Swept::Freed(n)) => tally.swept_bytes = n,
-            Ok(Swept::Foreign(w)) => tally.warnings.push(w),
-            Err(e) => tally
-                .warnings
-                .push(format!("The runtime's own sweep didn't run: {}", e.message)),
+        tally.warnings.push(SWEEP_BUSY.to_owned());
+    } else if let Err(e) = sweep(
+        &client,
+        &cache,
+        Duration::ZERO,
+        out.ctx.store_wait.request,
+        &mut tally,
+    ) {
+        if e.code == code::CANCELLED {
+            tally.report(out, &mut ui);
+            return Err(e);
         }
+        tally.warnings.push(if e.store_busy() {
+            SWEEP_BUSY.to_owned()
+        } else {
+            format!("The runtime's own sweep didn't run: {}", e.message)
+        });
     }
     tally.report(out, &mut ui);
     Ok(exit::PASS)
 }
 
-/// What [`sweep`] did.
-#[derive(Debug, PartialEq, Eq)]
-enum Swept {
-    /// It ran and freed this many bytes.
-    Freed(u64),
-    /// Skipped, it would also remove another tool's snapshots: the warning that says so.
-    Foreign(String),
-}
+/// Why `prune` didn't sweep: the store stayed busy, before it or during it.
+const SWEEP_BUSY: &str = "Skipped the runtime's sweep: its snapshot store stayed busy";
 
-/// The runtime's sweep, keeping what changed within `grace` (a runtime without
-/// [`PRUNE_GRACE`] has no grace), unless a dry run of it would remove a snapshot that isn't a
-/// box one `cache` listed. Each waits up to `wait` for a busy store.
-fn sweep(client: &Client<'_>, cache: &Cache, grace: Duration, wait: Duration) -> Result<Swept> {
-    let grace = client.has(PRUNE_GRACE)?.then_some(grace);
+/// The runtime's sweep, keeping what changed within `grace`, unless a dry run of it would remove
+/// a snapshot that isn't a box one `cache` listed (then a warning in `tally`); what it freed goes
+/// in `tally`. Each request waits up to `wait` for a busy store. A runtime without
+/// [`PRUNE_GRACE`] can't keep anything: it is swept only when `grace` is zero (never a sweep
+/// with less grace than asked for: it would drop another run's uploads for a build about to
+/// start).
+fn sweep(
+    client: &Client<'_>,
+    cache: &Cache,
+    grace: Duration,
+    wait: Duration,
+    tally: &mut Tally,
+) -> Result<()> {
+    let grace = if client.has(PRUNE_GRACE)? {
+        Some(grace)
+    } else if grace.is_zero() {
+        None
+    } else {
+        return Ok(());
+    };
     let plan = client.sweep(true, grace, wait)?;
-    // A report entry naming a snapshot (not a store path) that isn't ours.
+    // A report entry naming a snapshot that isn't ours: neither a store path nor a store file (a
+    // leftover at the store's root has no `/` either). A reason this build doesn't know counts
+    // as a snapshot: better a skipped sweep than another tool's snapshot gone.
     let foreign = plan["details"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|d| {
+            !matches!(
+                d["reason"].as_str(),
+                Some("leftover" | "unreferenced" | "orphan_hot")
+            )
+        })
         .filter_map(|d| d["what"].as_str())
         .filter(|w| !w.contains('/') && !cache.snaps.iter().any(|s| s.id == *w))
         .count();
     if foreign > 0 {
-        return Ok(Swept::Foreign(format!(
+        tally.warnings.push(format!(
             "Skipped the runtime's sweep: it would also remove {foreign} snapshot(s) Propel Box didn't make"
-        )));
+        ));
+        return Ok(());
     }
     let done = client.sweep(false, grace, wait)?;
-    Ok(Swept::Freed(done["freed_bytes"].as_u64().unwrap_or(0)))
+    tally.swept_bytes = done["freed_bytes"].as_u64().unwrap_or(0);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -876,7 +902,7 @@ mod tests {
         assert!(v["removed"].as_array().unwrap().is_empty());
         let sweep = t.engine.seen_of("POST /v1/snapshots/prune");
         // Asked for: no grace, the disk comes back now.
-        let body = |dry: bool| json!({"keep_expired": true, "keep_stale": true, "expired": false, "stale": false, "dry_run": dry, "grace_s": 0});
+        let body = |dry: bool| crate::testkit::prune_body(dry, Some(0));
         assert_eq!(sweep[0].body, body(true), "a dry run first");
         assert_eq!(sweep[1].body, body(false));
         // --keep 0 would leave none; in use stays.
@@ -885,7 +911,10 @@ mod tests {
         assert!(err.contains("Removed box-b"), "{err}");
         assert!(
             err.contains(
-                "Removed 1 box snapshot(s), 1.0 GiB of disk; the sweep freed 512.0 MiB of images and uploads; 1 kept"
+                &format!(
+                    "Removed 1 box snapshot(s), 1.0 GiB of disk; the sweep freed {} of images and uploads; 1 kept",
+                    units::human_bytes(crate::testkit::IMAGE_BYTES)
+                )
             ),
             "its server image went too: {err}"
         );
@@ -1085,11 +1114,16 @@ mod tests {
     /// The runtime's clock in these tests: 2026-12-18T10:00:00Z.
     const DATE: Option<&str> = Some("Fri, 18 Dec 2026 10:00:00 GMT");
 
+    /// The time `mins` minutes before [`DATE`], as the runtime writes it.
+    fn mins_before(mins: i64) -> String {
+        crate::testkit::rfc3339(
+            UNIX_EPOCH + Duration::from_secs(u64::try_from(1_797_588_000 - mins * 60).unwrap()),
+        )
+    }
+
     /// A snapshot of `gib` GiB of disk created `mins` minutes before [`DATE`].
     fn snap(id: &str, mins: i64, gib: u64, usable: bool) -> Snapshot {
-        let at = crate::testkit::rfc3339(
-            UNIX_EPOCH + Duration::from_secs(u64::try_from(1_797_588_000 - mins * 60).unwrap()),
-        );
+        let at = mins_before(mins);
         serde_json::from_value(json!({"id": id, "eligible": usable, "created_at": at,
             "artifacts": {"mem": {"tiers": {"disk": {"bytes": gib << 30}}}}}))
         .unwrap()
@@ -1145,9 +1179,7 @@ mod tests {
 
     /// [`snap`], last restored `mins` minutes before [`DATE`].
     fn restored(mut s: Snapshot, mins: i64) -> Snapshot {
-        s.last_restored_at = Some(crate::testkit::rfc3339(
-            UNIX_EPOCH + Duration::from_secs(u64::try_from(1_797_588_000 - mins * 60).unwrap()),
-        ));
+        s.last_restored_at = Some(mins_before(mins));
         s
     }
 
@@ -1289,6 +1321,42 @@ mod tests {
             1,
             "only the dry run"
         );
+        // A leftover at the store's root (no `/`) is a file, not a snapshot.
+        let u = TestEnv::new();
+        u.engine.script_once(
+            "POST /v1/snapshots/prune",
+            Reply::json(
+                200,
+                &json!({"removed": ["tmp.x1"], "freed_bytes": 3, "dry_run": true,
+                        "details": [{"what": "tmp.x1", "reason": "leftover", "bytes": 3}]}),
+            ),
+        );
+        let (code, out, _) = u.run(&["prune", "--json"]);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+        assert_eq!(u.engine.seen_of("POST /v1/snapshots/prune").len(), 2);
+    }
+
+    #[test]
+    fn a_stop_during_prunes_sweep_is_a_stop() {
+        let t = TestEnv::new();
+        t.engine.add_snapshot("snp_1", "box-a");
+        t.engine.edit_snapshot("snp_1", &json!({"eligible": false}));
+        t.engine.script("POST /v1/snapshots/prune", Reply::store_busy());
+        let mut ctx = t.ctx();
+        // Waiting for the store far longer than the stop takes to come.
+        ctx.store_wait.request = Duration::from_secs(30);
+        let flag = ctx.signal;
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(2, std::sync::atomic::Ordering::SeqCst);
+        });
+        let (code, out, _) = t.run_with(&ctx, &["prune", "--json"]);
+        h.join().unwrap();
+        assert_eq!(code, 130);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["removed"][0]["id"], "snp_1", "what went is still said");
     }
 
     #[test]
@@ -1359,6 +1427,12 @@ mod tests {
         let (code, _, err) = t.run(&["prune"]);
         assert_eq!(code, 0);
         assert!(err.contains("sweep didn't run"));
+        // A busy store, waited for: said as when the removals found it busy.
+        t.engine.script("POST /v1/snapshots/prune", Reply::store_busy());
+        let (code, out, _) = t.run(&["prune", "--json"]);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["warnings"], json!([SWEEP_BUSY]));
         let u = TestEnv::new();
         u.engine.script_once("POST /v1/snapshots/prune", Reply::pass());
         u.engine

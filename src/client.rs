@@ -15,17 +15,20 @@
 //!   every 2 s; [`Client::build`] passes on only events with a `msg`.
 //! - **`Retry-After`** of a `503` lands in the error's `details.retry_after_s` when the body
 //!   doesn't carry it, so a caller that waits reads one place.
-//! - **A busy store is waited for:** while one run removes a snapshot (its retention, a prune)
-//!   another's build, upload, blob check, spawn, reset or removal is refused (`409 in_use`,
-//!   `details.kind: "store"`, [`Error::store_busy`]): at once by an older runtime, after waiting
-//!   up to 30 s itself by a newer one (whose `HEAD` refusal has no body: a `409` there is the
-//!   store). Those six are sent again, a poll after the refusal and then twice as long each time
-//!   (at most [`STORE_RETRY_MAX`]), for up to [`StoreWait::request`] (retention's removals and
-//!   sweep: [`StoreWait::retention`]; `Ctx` carries both, so tests wait less). A refused one
-//!   changed nothing the request is about, so that's safe; a build's second try queues for room
-//!   only as long as its first left; an upload asks `Expect: 100-continue` ([`crate::http`]),
-//!   so a refused one isn't sent whole. Every request that may wait for the store allows more
-//!   than those 30 s of silence. A stop signal ends the wait.
+//! - **A busy store is waited for:** a request the runtime's store lock refuses gets `409 in_use`
+//!   (`details.kind: "store"`, [`Error::store_busy`]). A request that shares it (a build, an
+//!   upload, a blob check, a spawn, a reset) is refused while a snapshot removal or sweep holds
+//!   it: at once by an older runtime, after waiting up to [`RUNTIME_STORE_WAIT`] itself by a
+//!   newer one (whose blob check, a `HEAD`, is refused without a body: its `409` is the store).
+//!   A removal or sweep takes it alone and is refused at once while anything shares it. All of
+//!   them are sent again, a poll after the refusal and then twice as long each time (at most
+//!   [`STORE_RETRY_MAX`]), for up to [`StoreWait::request`] (retention's:
+//!   [`StoreWait::retention`]; `Ctx` carries both, so tests wait less). A refused one changed
+//!   nothing the request is about, so that's safe; a build's second try queues for room only as
+//!   long as its first left; an upload asks `Expect: 100-continue` ([`crate::http`]), so a
+//!   refused one isn't sent whole. Each sharing request allows more silence than
+//!   [`RUNTIME_STORE_WAIT`] (checked when built; the calm and brisk paces send none of them). A
+//!   stop signal ends the wait.
 //! - **The runtime's clock:** [`Client::snapshots_dated`] also returns the listing's `Date`, the
 //!   clock the snapshots' `created_at` was written on, for their ages.
 //! - A stop signal closes the connection, which cancels a build or spawn on the engine's side.
@@ -36,7 +39,7 @@ use crate::api::{self, BuildEvent, ExecRequest, ExecResponse, Instance, LogEvent
 use crate::ctx::Ctx;
 use crate::engine::{self, Located};
 use crate::error::{Error, Result, code};
-use crate::http::{self, Body, Failure, Request, Response, Waiter};
+use crate::http::{self, Body, Failure, RUNTIME_STORE_WAIT, Request, Response, Waiter};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::cell::RefCell;
@@ -83,12 +86,25 @@ const CALM_IDLE: Duration = Duration::from_secs(30);
 /// The longest a retention request's answer may stay silent.
 const BRISK_IDLE: Duration = Duration::from_secs(10);
 
+/// The least silence a build's answer is allowed (more while it waits for room).
+const BUILD_IDLE: Duration = Duration::from_secs(60);
+
+/// The least silence a spawn's answer is allowed (more while it waits for room).
+const SPAWN_IDLE: Duration = Duration::from_secs(300);
+
+// A request that shares the store outlasts the runtime's own wait for it.
+const _: () = assert!(
+    BUILD_IDLE.as_secs() > RUNTIME_STORE_WAIT.as_secs()
+        && SPAWN_IDLE.as_secs() > RUNTIME_STORE_WAIT.as_secs()
+        && http::DEFAULT_IDLE.as_secs() > RUNTIME_STORE_WAIT.as_secs()
+);
+
 /// How long requests wait for a busy store ([`Error::store_busy`]); [`Ctx`] carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreWait {
-    /// A build, upload, spawn or snapshot removal asked for.
+    /// Every request but retention's.
     pub request: Duration,
-    /// Retention's removals, before it leaves the rest to the next run.
+    /// Retention's removals and sweep, before it leaves the rest to the next run.
     pub retention: Duration,
 }
 
@@ -254,7 +270,7 @@ impl<'c> Client<'c> {
                 continue;
             }
             let r = answer.map_err(|f| self.failure(f))?;
-            return self.check(r);
+            return self.check(r, req.method);
         }
     }
 
@@ -292,7 +308,7 @@ impl<'c> Client<'c> {
         }
     }
 
-    fn check(&self, r: Response) -> Result<Response> {
+    fn check(&self, r: Response, method: &str) -> Result<Response> {
         match r.header("Propel-Api").map(str::trim) {
             Some("1") => {}
             None => {
@@ -317,8 +333,8 @@ impl<'c> Client<'c> {
         let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
         let mut e = match serde_json::from_slice::<api::ErrorBody>(&body) {
             Ok(b) => engine::from_engine(b.error),
-            // Only a `HEAD` refusal has no body, and its `409` is the store held past its wait.
-            Err(_) if status == 409 => engine::store_busy(),
+            // A `HEAD` refusal has no body; its `409` is the store held past its wait.
+            Err(_) if status == 409 && method == "HEAD" => engine::store_busy(),
             Err(_) => Error::new(
                 match status {
                     401 => code::UNAUTHORIZED,
@@ -476,10 +492,7 @@ impl<'c> Client<'c> {
             .header("Content-Type", "application/json")
             .body(Body::Bytes(&bytes))
             // A runtime that queues the build may stay quiet while it waits.
-            .idle(
-                Duration::from_secs(60)
-                    .saturating_add(Duration::from_millis(body.wait_capacity_ms.unwrap_or(0))),
-            );
+            .idle(BUILD_IDLE.saturating_add(Duration::from_millis(body.wait_capacity_ms.unwrap_or(0))));
         let mut r = self.send(&req)?;
         if !r
             .header("Content-Type")
@@ -584,7 +597,7 @@ impl<'c> Client<'c> {
         let req = Request::new("POST", "/v1/instances")
             .header("Content-Type", "application/json")
             .body(Body::Bytes(&bytes))
-            .idle(Duration::from_millis(body.wait_capacity_ms) + Duration::from_secs(300));
+            .idle(Duration::from_millis(body.wait_capacity_ms) + SPAWN_IDLE);
         self.store_waiting(self.ctx.store_wait.request, || {
             let r = self.send(&req)?;
             let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
@@ -1091,6 +1104,10 @@ mod tests {
         let e = c.has_blob(&sha).unwrap_err();
         assert_eq!(e.code, code::INTERNAL);
         assert!(e.message.contains("HTTP 400"), "{e:?}");
+        // Only a `HEAD`'s: another route's bodiless 409 is something else answering.
+        t.engine.script_once("GET /v1/snapshots", Reply::raw(409, ""));
+        let e = c.snapshots().unwrap_err();
+        assert!(!e.store_busy() && e.message.contains("HTTP 409"), "{e:?}");
     }
 
     #[test]
@@ -1106,11 +1123,7 @@ mod tests {
         assert_eq!(r["dry_run"], false);
         let sent = t.engine.seen_of("POST /v1/snapshots/prune");
         assert_eq!(sent.len(), 2, "sent again once the store was free");
-        assert_eq!(
-            sent[1].body,
-            serde_json::json!({"keep_expired": true, "keep_stale": true, "expired": false,
-                               "stale": false, "dry_run": false, "grace_s": 600})
-        );
+        assert_eq!(sent[1].body, crate::testkit::prune_body(false, Some(600)));
         c.sweep(true, None, Duration::ZERO).unwrap();
         assert!(
             t.engine.seen_of("POST /v1/snapshots/prune")[2]

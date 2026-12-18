@@ -44,7 +44,7 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   is MiB; `0`: no limit). Never one in use, the one the run used, or another tool's; the budget
   never takes one created or used in the last 10 minutes. The budget counts box snapshots' own
   disk; once something went, the runtime also sweeps the server images and uploads nothing uses
-  any more, but what changed in the last 10 minutes (an older runtime, without that grace,
+  any more, except what changed in the last 10 minutes (an older runtime, without that grace,
   leaves them to `propel box prune`).
 
 ## `propel box run [SERVER] [OPTIONS] [-- COMMAND …]`

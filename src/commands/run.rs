@@ -37,10 +37,11 @@
 //! leaves both after a failure, for a look. Then retention ([`cache::retain`]) tidies the box
 //! snapshots, keeping the one this run used; not after a stop signal or when the runtime is down
 //! ([`Error::runtime_down`]). It never fails the run: what it removed and swept is one status
-//! line (`pruned` and `swept_bytes` in `--json`), even when it then stopped; why it stopped a warning, except a stop
-//! signal, which ends it at once and silently (a `run` that passed still exits 0, its box gone
-//! already; a `start` stopped before it printed the box's name removes the box, 130/143). A `PROPEL_BOX_CACHE_MAX` that isn't a size is
-//! refused up front (14), like a bad flag.
+//! line (`pruned` and `swept_bytes` in `--json`), even when it then stopped; why it stopped a
+//! warning, except a stop signal, which ends it at once and silently (a `run` that passed still
+//! exits 0, its box gone already; a `start` stopped before it printed the box's name removes the
+//! box, 130/143). A `PROPEL_BOX_CACHE_MAX` that isn't a size is refused up front (14), like a
+//! bad flag.
 //!
 //! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is

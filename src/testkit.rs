@@ -11,7 +11,8 @@
 //! with `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a snapshot a live instance
 //! restores from isn't removed without `force`, a spawn appends its snapshot's first-boot log
 //! (set with [`FakeEngine::set_boot_log`]) to the instance's log, `exec` answers from
-//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
+//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone, exited instances are
+//! listed only with `all=true`. Any route can be
 //! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`] (a
 //! [`Reply::pass`] lets one request through to the route; a scripted `HEAD` answer goes without
 //! its body, as the engine's does), [`FakeEngine::lose_spawns`] plays another run's prune
@@ -47,7 +48,7 @@ pub const FEATURES: [&str; 5] = [
     "guest.renew_entropy",
     "instances.metadata",
     "plugins.resolve",
-    "snapshots.prune_grace",
+    crate::client::PRUNE_GRACE,
 ];
 
 /// The server image a removed snapshot leaves for the sweep.
@@ -456,6 +457,22 @@ pub fn rfc3339(t: std::time::SystemTime) -> String {
     )
 }
 
+/// The time an [`rfc3339`] string (or any the engine writes) names.
+pub fn parse_rfc3339(s: &str) -> Option<std::time::SystemTime> {
+    let n = u64::try_from(crate::commands::cache::nanos(s)?).ok()?;
+    Some(std::time::UNIX_EPOCH + Duration::from_nanos(n))
+}
+
+/// The body Propel Box's sweep sends (`dry_run`, `grace_s` when one is sent).
+pub fn prune_body(dry_run: bool, grace_s: Option<u64>) -> Value {
+    let mut v = json!({"keep_expired": true, "keep_stale": true, "expired": false,
+                       "stale": false, "dry_run": dry_run});
+    if let Some(g) = grace_s {
+        v["grace_s"] = json!(g);
+    }
+    v
+}
+
 /// `t` as an HTTP server sends its `Date` (IMF-fixdate: `Fri, 18 Dec 2026 10:00:00 GMT`).
 pub fn http_date(t: std::time::SystemTime) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -584,8 +601,7 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
     let clock = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clock
-        .unwrap_or_else(std::time::SystemTime::now);
+        .now();
     let mut head = format!(
         "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nDate: {}\r\nConnection: close\r\n",
         reply.status,
@@ -686,14 +702,12 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
         ),
         ("HEAD", ["v1", "blobs", d]) => {
             let d = d.trim_start_matches("sha256:");
+            let now = s.now();
             if d.len() != 64 {
                 Reply::raw(400, "")
-            } else if s.blobs.contains_key(d) {
+            } else if let Some(b) = s.blobs.get_mut(d) {
                 // Like the engine's: renews its grace.
-                let now = s.now();
-                if let Some(b) = s.blobs.get_mut(d) {
-                    b.1 = now;
-                }
+                b.1 = now;
                 Reply::raw(200, "")
             } else {
                 Reply::raw(404, "")
@@ -745,15 +759,11 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                         let gone = s.snapshots.remove(i);
                         let made = gone["created_at"]
                             .as_str()
-                            .and_then(crate::commands::cache::nanos)
-                            .and_then(|n| u64::try_from(n).ok())
-                            .map_or(std::time::UNIX_EPOCH, |n| {
-                                std::time::UNIX_EPOCH + Duration::from_nanos(n)
-                            });
-                        let sid_s = sid.as_str().unwrap_or("").to_owned();
-                        s.refs.remove(&sid_s);
-                        s.orphans
-                            .push((format!("images/{sid_s}.ext4"), IMAGE_BYTES, made));
+                            .and_then(parse_rfc3339)
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        let id = gone["id"].as_str().unwrap_or_default();
+                        s.refs.remove(id);
+                        s.orphans.push((format!("images/{id}.ext4"), IMAGE_BYTES, made));
                         Reply::json(200, &json!({"removed": [sid], "freed_bytes": 1000}))
                     }
                 }
@@ -768,7 +778,17 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
             }
             spawn(&mut s, &parsed)
         }
-        ("GET", ["v1", "instances"]) => Reply::json(200, &Value::Array(s.instances.clone())),
+        // Like the engine's: exited ones (`failed`, `crashed`) only with `all=true`.
+        ("GET", ["v1", "instances"]) => {
+            let all = q("all").as_deref() == Some("true");
+            let listed = s
+                .instances
+                .iter()
+                .filter(|x| all || !matches!(x["state"].as_str(), Some("failed" | "crashed")))
+                .cloned()
+                .collect();
+            Reply::json(200, &Value::Array(listed))
+        }
         ("GET", ["v1", "instances", id]) => match find(&mut s.instances, id) {
             Some(v) => Reply::json(200, v),
             None => not_found("instance", id),
@@ -870,7 +890,7 @@ fn build(s: &mut State, req: &Value) -> Reply {
         "origin",
         "inputs",
     ];
-    if s.features.iter().any(|f| f == crate::client::SNAPSHOT_WAIT) {
+    if s.has(crate::client::SNAPSHOT_WAIT) {
         fields.push("wait_capacity_ms");
     }
     if let Some(r) = strict(req, &fields) {
@@ -960,7 +980,7 @@ fn build(s: &mut State, req: &Value) -> Reply {
         s.next += 1;
         let id = format!("snp_{:016x}", s.next);
         let mut v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
-        v["created_at"] = json!(rfc3339(std::time::SystemTime::now()));
+        v["created_at"] = json!(rfc3339(s.now()));
         s.snapshots.push(v.clone());
         s.refs.insert(id.clone(), digests);
         phase("bake", "baking the server image");
@@ -999,9 +1019,17 @@ fn spawn(s: &mut State, req: &Value) -> Reply {
     let snap = req["snapshot"].as_str().unwrap_or("");
     if s.lose_spawns > 0 {
         s.lose_spawns -= 1;
+        let lost: Vec<String> = s
+            .snapshots
+            .iter()
+            .filter(|x| x["id"] == snap || x["name"] == snap)
+            .filter_map(|x| x["id"].as_str().map(str::to_owned))
+            .collect();
         s.snapshots.retain(|x| x["id"] != snap && x["name"] != snap);
         s.blobs.clear();
-        s.refs.clear();
+        for id in &lost {
+            s.refs.remove(id);
+        }
     }
     let Some(found) = s
         .snapshots
@@ -1092,10 +1120,8 @@ fn prune(s: &mut State, req: &Value) -> Reply {
         .collect();
     let freed: u64 = details.iter().filter_map(|d| d["bytes"].as_u64()).sum();
     if !dry {
-        for (d, _) in &blobs {
-            s.blobs.remove(d);
-        }
-        s.orphans.retain(|(p, _, _)| !images.iter().any(|(i, _)| i == p));
+        s.blobs.retain(|d, _| !blobs.iter().any(|(b, _)| b == d));
+        s.orphans.retain(|(_, _, at)| !old(*at));
     }
     Reply::json(
         200,

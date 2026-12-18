@@ -111,7 +111,7 @@ impl<'a> Request<'a> {
             target: target.into(),
             headers: Vec::new(),
             body: Body::Empty,
-            idle: Duration::from_secs(600),
+            idle: DEFAULT_IDLE,
         }
     }
 
@@ -252,10 +252,17 @@ impl Write for Stream {
     }
 }
 
+/// The longest a request's answer may stay silent unless it says otherwise ([`Request::idle`]).
+pub const DEFAULT_IDLE: Duration = Duration::from_secs(600);
+
+/// How long a newer runtime waits for its busy store before it refuses a request that shares it
+/// (`docs/api-v1.md` "The store lock").
+pub const RUNTIME_STORE_WAIT: Duration = Duration::from_secs(30);
+
 /// How long an upload waits for `100 Continue` (or a refusal) before sending its body anyway:
-/// longer than a runtime waits for its busy store (30 s) before it reads the body or refuses, so
-/// that refusal is read whole rather than met mid-body (a reset connection, not a busy store).
-const CONTINUE_WAIT: Duration = Duration::from_secs(35);
+/// longer than [`RUNTIME_STORE_WAIT`], after which the runtime reads the body or refuses, so that
+/// refusal is read whole rather than met mid-body (a reset connection, not a busy store).
+const CONTINUE_WAIT: Duration = RUNTIME_STORE_WAIT.saturating_add(Duration::from_secs(5));
 
 /// The marker a stopped or idle read carries in its `io::Error`.
 const STOPPED: &str = "propel-box: stopped";
