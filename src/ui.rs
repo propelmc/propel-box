@@ -156,7 +156,7 @@ pub struct Ui {
     sink: Sink,
     pub style: Style,
     pub mode: Mode,
-    /// Stdout is a terminal: spinners animate.
+    /// Its sink (stderr) is a terminal: spinners animate.
     tty: bool,
     /// Where `--json` progress goes (stderr).
     progress: Option<Sink>,

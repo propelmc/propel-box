@@ -38,30 +38,45 @@ use error::{Error, exit};
 /// Runs `propel-box <args>` (the program name first) on `ctx`; the exit code.
 pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
     let style = ctx.style();
-    let mut cmd = Cli::command().styles(ui::clap_styles()).color(if style.color {
-        clap::ColorChoice::Always
-    } else {
-        clap::ColorChoice::Never
-    });
+    // Help and the version go to stdout: colored only when it is a terminal.
+    let stdout_color = ctx.stdout_color();
+    let mut cmd = Cli::command().styles(ui::clap_styles());
     if ctx.env.non_empty("PROPEL_BIN").is_some() {
         cmd = cmd.bin_name("propel box");
     }
+    let json = ctx.env.flag("PROPEL_JSON")
+        || args
+            .iter()
+            .skip(1)
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--json");
     let m = match cmd.clone().try_get_matches_from(args) {
         Ok(m) => m,
         Err(e) => {
             use clap::error::ErrorKind;
-            let text = if style.color {
-                e.render().ansi().to_string()
-            } else {
-                e.render().to_string()
+            let render = |color: bool| {
+                if color {
+                    e.render().ansi().to_string()
+                } else {
+                    e.render().to_string()
+                }
             };
             return match e.kind() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                    ui::write(&ctx.stdout, &text);
+                    ui::write(&ctx.stdout, &render(stdout_color));
                     exit::PASS
                 }
+                // `--json` asked for errors as JSON: clap's first line, as `invalid_argument`.
+                _ if json => {
+                    let text = render(false);
+                    let first = text.lines().next().unwrap_or("").trim();
+                    let msg = first.strip_prefix("error: ").unwrap_or(first);
+                    let err = Error::invalid(msg).with_hint("Run 'propel box --help' for the options");
+                    ui::print_error(&ctx.stderr, style, true, &err);
+                    err.exit_code()
+                }
                 _ => {
-                    ui::write(&ctx.stderr, &text);
+                    ui::write(&ctx.stderr, &render(style.color));
                     exit::CONFIG
                 }
             };
@@ -94,7 +109,7 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
                 let help = cmd.render_help();
                 ui::write(
                     &ctx.stdout,
-                    &if style.color {
+                    &if stdout_color {
                         help.ansi().to_string()
                     } else {
                         help.to_string()
@@ -164,6 +179,38 @@ mod tests {
         let (code, _, err) = t.run(&["exec", "nope", "list"]);
         assert_eq!(code, 14);
         assert!(err.contains("No box is called"));
+
+        // Usage errors too, under --json or PROPEL_JSON.
+        for (c, a) in [
+            (&ctx, vec!["run", "--bogus"]),
+            (&t.ctx(), vec!["--json", "run", "--bogus"]),
+        ] {
+            let (code, out, err) = t.run_with(c, &a);
+            assert_eq!(code, 14, "{a:?}");
+            assert_eq!(out, "");
+            let v: serde_json::Value = serde_json::from_str(err.trim()).unwrap();
+            assert_eq!(v["error"]["code"], "invalid_argument");
+            assert!(v["error"]["message"].as_str().unwrap().contains("--bogus"), "{v}");
+        }
+        // A --json after `--` is the command's.
+        let (code, _, err) = t.run(&["run", "--bogus", "--", "x", "--json"]);
+        assert_eq!(code, 14);
+        assert!(serde_json::from_str::<serde_json::Value>(err.trim()).is_err());
+    }
+
+    #[test]
+    fn help_is_colored_only_on_a_terminal_stdout() {
+        let t = TestEnv::new();
+        let mut ctx = t.ctx();
+        ctx.stderr_tty = true;
+        let (_, out, _) = t.run_with(&ctx, &["--help"]);
+        assert!(!out.contains('\x1b'), "stdout isn't a terminal");
+        ctx.stdout_tty = true;
+        let (_, out, _) = t.run_with(&ctx, &["--help"]);
+        assert!(out.contains('\x1b'));
+        ctx.env.set("NO_COLOR", "1");
+        let (_, out, _) = t.run_with(&ctx, &[]);
+        assert!(!out.contains('\x1b'));
     }
 
     #[test]

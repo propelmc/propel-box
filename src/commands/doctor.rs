@@ -212,7 +212,10 @@ pub fn run(out: &Out<'_>) -> Result<u8> {
     if out.json {
         out.json_out(&serde_json::json!({ "checks": v }));
     } else {
-        let style = out.ctx.style();
+        // The rows go to stdout (what was asked for): colored when it is a terminal.
+        let style = crate::ui::Style {
+            color: out.ctx.stdout_color(),
+        };
         for c in &v {
             let glyph = match c.status {
                 "pass" => style.green(OK),

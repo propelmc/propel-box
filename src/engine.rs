@@ -191,7 +191,16 @@ pub fn connect(ctx: &Ctx, no_start: bool, progress: &mut dyn FnMut(&str)) -> Res
         );
     }
     if !out.success() {
-        return Err(relayed_cli_error(&out.stderr, out.code));
+        let e = relayed_cli_error(&out.stderr, out.code);
+        // An engine without `connect` refuses it as an unknown subcommand.
+        if e.code == code::INVALID_ARGUMENT {
+            return Err(Error::new(
+                code::VERSION_MISMATCH,
+                "This Propel runtime is too old for Propel Box",
+            )
+            .with_hint(UPDATE));
+        }
+        return Err(e);
     }
     let c: Connect = serde_json::from_slice(&out.stdout).map_err(|e| {
         Error::unreachable(format!("The Propel runtime's answer isn't understood: {e}")).with_hint(UPDATE)
@@ -317,10 +326,10 @@ pub fn remedy(e: Error, os: Os) -> Error {
 /// Engine commands, as a user says them instead, longest first.
 const COMMANDS: &[(&str, &str)] = &[
     ("propel-engine vm config", "propel config"),
-    ("propel-engine vm upgrade", "propel update"),
+    ("propel-engine vm upgrade", "propel update engine"),
     ("propel-engine vm destroy", "propel uninstall --all"),
     ("propel-engine vm ", "propel doctor"),
-    ("propel-engine setup", "propel update"),
+    ("propel-engine setup", "propel update engine"),
     ("propel-engine uninstall", "propel uninstall --all"),
     ("propel-engine doctor", "propel doctor"),
     ("propel-engine version", "propel version"),
@@ -331,7 +340,29 @@ const COMMANDS: &[(&str, &str)] = &[
     ("propel-engine logs", "propel box logs"),
     ("propel vm config", "propel config"),
     ("propel vm", "propel doctor"),
-    ("propel setup", "propel update"),
+    ("propel setup", "propel update engine"),
+];
+
+/// The engine's other subcommands: `propel-engine <one of these> …` is a command line nobody
+/// should run, said as `propel doctor` (as the front door does).
+const SUBCOMMANDS: &[&str] = &[
+    "build",
+    "connect",
+    "debug",
+    "exec",
+    "hibernate",
+    "init",
+    "metadata",
+    "network",
+    "ping",
+    "reset",
+    "serve",
+    "snap",
+    "snapshots",
+    "spawn",
+    "vm",
+    "volumes",
+    "wake",
 ];
 
 /// `text` with the engine's own commands in `propel` terms and any other mention of the engine's
@@ -349,6 +380,24 @@ pub fn translate(text: &str) -> String {
             out.replace_range(start..end, to);
             search = start + to.len();
         }
+    }
+    let mut search = 0;
+    while let Some(i) = out[search..].find("propel-engine ").map(|i| i + search) {
+        let rest = &out[i + "propel-engine ".len()..];
+        let sub = rest
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .next()
+            .unwrap_or("");
+        if !SUBCOMMANDS.contains(&sub) {
+            search = i + 1;
+            continue;
+        }
+        let end = out[i..]
+            .find(['`', '\'', '"', ')', ';', ','])
+            .map_or(out.len(), |e| i + e);
+        let start = if out[..i].ends_with("sudo ") { i - 5 } else { i };
+        out.replace_range(start..end, "propel doctor");
+        search = start + "propel doctor".len();
     }
     out.replace("propel-engine", "Propel runtime")
 }
@@ -372,7 +421,15 @@ mod tests {
     fn translates_engine_commands() {
         assert_eq!(
             translate("run `sudo propel-engine setup --ci` first"),
-            "run `propel update` first"
+            "run `propel update engine` first"
+        );
+        assert_eq!(
+            translate("restart it: `propel-engine serve --max-instances 4`, or wait"),
+            "restart it: `propel doctor`, or wait"
+        );
+        assert_eq!(
+            translate("sudo propel-engine snapshots ls; propel-engine thing"),
+            "propel doctor; Propel runtime thing"
         );
         assert_eq!(
             translate("set it with propel-engine vm config --memory 8"),
@@ -403,7 +460,7 @@ mod tests {
         assert_eq!(e.code, "boot_failed");
         assert_eq!(e.message, "boot failed; see propel box logs");
         assert_eq!(e.detail, ["[ERROR] a"]);
-        assert_eq!(e.details["remedy"], "propel update");
+        assert_eq!(e.details["remedy"], "propel update engine");
         let blank = from_engine(crate::api::ErrorObject::default());
         assert_eq!(blank.code, "internal");
     }
@@ -552,8 +609,17 @@ mod tests {
             "progress\n{\"error\":{\"code\":\"daemon_unreachable\",\"message\":\"nothing set up (`propel-engine setup` first)\",\"retryable\":true}}\n",
         );
         let e = locate(&ctx, &mut |_| {}).unwrap_err();
-        assert_eq!(e.message, "nothing set up (`propel update` first)");
+        assert_eq!(e.message, "nothing set up (`propel update engine` first)");
         assert_eq!(e.exit_code(), 13);
+        // An engine older than `connect`: clap's usage error.
+        t.engine_cli(
+            2,
+            "",
+            "{\"error\":{\"code\":\"invalid_argument\",\"message\":\"unrecognized subcommand 'connect'\"}}\n",
+        );
+        let e = locate(&ctx, &mut |_| {}).unwrap_err();
+        assert_eq!((e.code.as_str(), e.exit_code()), ("version_mismatch", 13));
+        assert_eq!(e.hint.as_deref(), Some(UPDATE));
         t.engine_cli(1, "", "boom\n");
         assert!(locate(&ctx, &mut |_| {}).unwrap_err().message.contains("exit 1"));
         assert!(relayed_cli_error(b"", None).message.ends_with("didn't answer"));
