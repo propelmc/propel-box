@@ -18,7 +18,7 @@
 # that key has a password, `MINISIGN_PASSWORD`, and the release key's public half committed as
 # `.github/minisign.pub` (the key `propel` has compiled in): the signatures are checked against
 # that file, so a wrong or rotated secret fails the run. The committed key is a placeholder until
-# the first release (.github/README.md), which preflight refuses. Without a real key no draft is
+# the first release (.github/WORKFLOWS.md), which preflight refuses. Without a real key no draft is
 # made, checked before anything is built.
 name: release
 
@@ -57,7 +57,7 @@ jobs:
             exit 1
           fi
           if grep -q PLACEHOLDER .github/minisign.pub; then
-            echo "::error::.github/minisign.pub is still the placeholder key: commit the release key's public half first (.github/README.md)"
+            echo "::error::.github/minisign.pub is still the placeholder key: commit the release key's public half first (.github/WORKFLOWS.md)"
             exit 1
           fi
       - name: the tag is the crate's version
