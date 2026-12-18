@@ -144,7 +144,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                     ));
                     let f = h.features;
                     let has = |x: &str| f.iter().any(|y| y == x);
-                    let c = if !has("blobs") {
+                    let c = if !has(crate::client::BLOBS) {
                         let mut c = check(
                             "box.features",
                             "Runtime features",
@@ -153,7 +153,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
-                    } else if !has("instances.metadata") {
+                    } else if !has(crate::client::METADATA) {
                         let mut c = check(
                             "box.features",
                             "Runtime features",

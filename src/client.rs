@@ -22,6 +22,11 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::Duration;
 
+/// What local plugins, files and worlds need (`/v1/blobs`).
+pub const BLOBS: &str = "blobs";
+/// What `--meta` needs.
+pub const METADATA: &str = "instances.metadata";
+
 /// The biggest JSON answer read whole.
 const JSON_LIMIT: u64 = 64 << 20;
 
@@ -147,7 +152,7 @@ impl<'c> Client<'c> {
     fn failure(&self, f: Failure) -> Error {
         let at = self.located.borrow().endpoint.to_string();
         match f {
-            Failure::Stopped(_) => Error::cancelled(self.ctx.stopped().unwrap_or(2)),
+            Failure::Stopped(_) => Error::cancelled(self.ctx.stopped().unwrap_or(crate::signals::SIGINT)),
             Failure::Connect(e) => {
                 Error::unreachable(format!("The Propel runtime doesn't answer at {at}: {e}"))
                     .with_hint(engine::DOCTOR)
@@ -175,16 +180,7 @@ impl<'c> Client<'c> {
                 ))
                 .with_hint(engine::DOCTOR));
             }
-            Some(v) => {
-                return Err(Error::new(
-                    code::VERSION_MISMATCH,
-                    format!(
-                        "The Propel runtime speaks API {v}, and Propel Box API {}",
-                        engine::API
-                    ),
-                )
-                .with_hint(engine::UPDATE));
-            }
+            Some(v) => return Err(engine::api_mismatch(v)),
         }
         if r.status < 400 {
             return Ok(r);
@@ -472,12 +468,6 @@ impl<'c> Client<'c> {
         })?;
         Ok((text, next))
     }
-
-    pub fn put_metadata(&self, id: &str, meta: &serde_json::Value) -> Result<()> {
-        let _: serde_json::Value =
-            self.json("PUT", &format!("/v1/instances/{}/metadata", seg(id)), Some(meta))?;
-        Ok(())
-    }
 }
 
 /// A path segment: ids and names are `[a-z0-9._-]`, so anything else is escaped.
@@ -687,7 +677,6 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(c.instance("i-1").unwrap().state, "ready");
         assert_eq!(c.instances(true).unwrap().len(), 1);
-        c.put_metadata("i-1", &serde_json::json!({"a": 1})).unwrap();
         assert_eq!(c.reset("i-1").unwrap().state, "ready");
         c.kill("i-1").unwrap();
         c.kill("i-1").unwrap();

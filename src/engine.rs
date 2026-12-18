@@ -163,6 +163,15 @@ fn missing() -> Error {
         .with_details(serde_json::json!({ "engine": null }))
 }
 
+/// A runtime that speaks API `v`, not ours.
+pub fn api_mismatch(v: impl std::fmt::Display) -> Error {
+    Error::new(
+        code::VERSION_MISMATCH,
+        format!("The Propel runtime speaks API {v}, and Propel Box API {API}"),
+    )
+    .with_hint(UPDATE)
+}
+
 /// Runs `<engine> connect --json [--no-start]`.
 pub fn connect(ctx: &Ctx, no_start: bool, progress: &mut dyn FnMut(&str)) -> Result<Connect> {
     let engine = program(ctx).ok_or_else(missing)?;
@@ -206,14 +215,7 @@ pub fn connect(ctx: &Ctx, no_start: bool, progress: &mut dyn FnMut(&str)) -> Res
         Error::unreachable(format!("The Propel runtime's answer isn't understood: {e}")).with_hint(UPDATE)
     })?;
     if c.api != API {
-        return Err(Error::new(
-            code::VERSION_MISMATCH,
-            format!(
-                "The Propel runtime speaks API {}, and Propel Box API {API}",
-                c.api
-            ),
-        )
-        .with_hint(UPDATE));
+        return Err(api_mismatch(c.api));
     }
     Ok(c)
 }

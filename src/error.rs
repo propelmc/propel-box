@@ -158,7 +158,11 @@ impl Error {
 
     /// Stopped by signal `sig` (`SIGINT` 2, `SIGTERM` 15): exit 128 + `sig`.
     pub fn cancelled(sig: i32) -> Error {
-        let exit = if sig == 15 { exit::SIGTERM } else { exit::SIGINT };
+        let exit = if sig == crate::signals::SIGTERM {
+            exit::SIGTERM
+        } else {
+            exit::SIGINT
+        };
         Error::new(code::CANCELLED, "Stopped").exit_as(exit)
     }
 

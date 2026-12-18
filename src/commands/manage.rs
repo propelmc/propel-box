@@ -84,7 +84,7 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
         if let Some(sig) = out.ctx.stopped() {
             return Err(Error::cancelled(sig));
         }
-        if !matches!(client.instance(&inst.id).map(|i| i.state), Ok(s) if s == "ready" || s == "starting") {
+        if !client.instance(&inst.id).is_ok_and(|i| i.is_live()) {
             return Ok(exit::PASS);
         }
         std::thread::sleep(out.ctx.poll);

@@ -12,8 +12,7 @@
 //! - [`Spinner`]: braille frames every 80 ms in cyan with the message dim, on a terminal only;
 //!   elsewhere status updates degrade to plain lines, without cursor control.
 //! - `--quiet` drops the header, spinners and info lines and keeps warnings and errors;
-//!   `--json` prints nothing here (the command prints its one JSON object), but for progress:
-//!   a spinner's message and status lines go plain to stderr ([`Ui::with_progress`]).
+//!   `--json` prints nothing here (the command prints its one JSON object).
 //! - [`Ui::cancelled`] is propel-dev's `  ⚠  Cancelled`.
 //!
 //! Propel Box draws on stderr: its stdout is for scripts (matched `--expect` lines, one JSON
@@ -158,8 +157,6 @@ pub struct Ui {
     pub mode: Mode,
     /// Its sink (stderr) is a terminal: spinners animate.
     tty: bool,
-    /// Where `--json` progress goes (stderr).
-    progress: Option<Sink>,
     need_sep: bool,
     view_closed: bool,
 }
@@ -171,16 +168,9 @@ impl Ui {
             style,
             mode,
             tty,
-            progress: None,
             need_sep: true,
             view_closed: false,
         }
-    }
-
-    /// Under `--json`, spinners print their message and status lines, uncolored, on `sink`.
-    pub fn with_progress(mut self, sink: Sink) -> Ui {
-        self.progress = Some(sink);
-        self
     }
 
     pub fn human(&self) -> bool {
@@ -224,15 +214,6 @@ impl Ui {
         }
     }
 
-    pub fn subtitle(&mut self, text: &str) {
-        if self.human() {
-            let s = format!("  {}", self.style.label(text));
-            self.raw("");
-            self.raw(&s);
-            self.need_sep = true;
-        }
-    }
-
     pub fn success(&mut self, msg: &str, took: Option<Duration>) {
         let l = self.style.success(msg, took);
         self.emit(l);
@@ -270,13 +251,6 @@ impl Ui {
         self.emit_loud(l);
     }
 
-    pub fn blank(&mut self) {
-        if self.human() {
-            self.sep();
-            self.raw("");
-        }
-    }
-
     /// Ends the block: the next line is preceded by a blank line.
     pub fn end_block(&mut self) {
         self.need_sep = true;
@@ -291,8 +265,7 @@ impl Ui {
     }
 
     /// A spinner with `message` until [`Spinner::finish`]: animated on a terminal, a plain
-    /// status line elsewhere, nothing under `--quiet`, plain lines on the progress sink (if
-    /// any) under `--json`.
+    /// status line elsewhere, nothing under `--quiet` or `--json`.
     pub fn spin(&mut self, message: &str) -> Spinner {
         match self.mode {
             Mode::Human if self.tty => {
@@ -303,15 +276,7 @@ impl Ui {
                 self.status(message);
                 Spinner::plain(self.sink.clone(), self.style)
             }
-            Mode::Json => match &self.progress {
-                Some(p) => {
-                    let plain = Style { color: false };
-                    write(p, &format!("{}\n", plain.status(message)));
-                    Spinner::plain(p.clone(), plain)
-                }
-                None => Spinner::silent(),
-            },
-            Mode::Quiet => Spinner::silent(),
+            Mode::Json | Mode::Quiet => Spinner::silent(),
         }
     }
 }
@@ -518,8 +483,7 @@ mod tests {
         ui.info("k", "v");
         ui.end_block();
         ui.status("hint");
-        ui.blank();
-        ui.subtitle("Sub");
+        ui.end_block();
         ui.warning("careful");
         ui.detail("why");
         ui.error("broke");
@@ -528,7 +492,7 @@ mod tests {
         ui.end_view();
         assert_eq!(
             text(&b),
-            "\n  ✈  Propel Box v0.1.0\n\n  ✓  one\n  ➜  k  v\n\n  hint\n\n\n  Sub\n\n  ⚠  careful\n  why\n  ✗  broke\n  ⚠  Cancelled\n\n"
+            "\n  ✈  Propel Box v0.1.0\n\n  ✓  one\n  ➜  k  v\n\n  hint\n\n  ⚠  careful\n  why\n  ✗  broke\n  ⚠  Cancelled\n\n"
         );
     }
 
@@ -537,11 +501,9 @@ mod tests {
         let (b, s) = buf();
         let mut ui = Ui::new(s, P, Mode::Quiet, false);
         ui.header("0.1.0");
-        ui.subtitle("x");
         ui.success("one", None);
         ui.info("k", "v");
         ui.status("s");
-        ui.blank();
         ui.warning("w");
         ui.error("e");
         ui.spin("working").finish();
@@ -561,16 +523,6 @@ mod tests {
         sp.finish();
         ui.end_view();
         assert_eq!(text(&b), "");
-        // With a progress sink, spinners print there, uncolored.
-        let (b, s) = buf();
-        let (pb, ps) = buf();
-        let mut ui = Ui::new(s, C, Mode::Json, true).with_progress(ps);
-        let sp = ui.spin("Setting up");
-        sp.substatus("step");
-        sp.finish();
-        ui.warning("w");
-        assert_eq!(text(&b), "");
-        assert_eq!(text(&pb), "  Setting up\n  step\n");
     }
 
     #[test]

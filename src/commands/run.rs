@@ -161,10 +161,10 @@ impl<'c> Session<'c> {
         self.client = Some(self.out.connect(ui)?);
         let client = self.client();
         if !built.inputs.is_empty() {
-            client.require("blobs", "local plugins, files or worlds")?;
+            client.require(crate::client::BLOBS, "local plugins, files or worlds")?;
         }
         if self.plan.meta.is_some() {
-            client.require("instances.metadata", "--meta")?;
+            client.require(crate::client::METADATA, "--meta")?;
         }
         if !built.inputs.is_empty() {
             let sp = ui.spin("Uploading local files");
@@ -275,16 +275,8 @@ impl<'c> Session<'c> {
         if found.is_empty() || self.plan.allow_plugin_errors {
             return e;
         }
-        let mut p = Error::new(
-            code::PLUGIN_FAILED,
-            "A plugin failed while the snapshot was built",
-        )
-        .with_hint("Fix the plugin, or pass --allow-plugin-errors to go on without it");
-        p.detail = found;
-        p.detail.push("…".into());
-        p.detail.extend(e.detail.iter().rev().take(TAIL).rev().cloned());
-        p.details = e.details;
-        p
+        let tail = e.detail[e.detail.len().saturating_sub(TAIL)..].to_vec();
+        plugin_failure("A plugin failed while the snapshot was built", found, tail)
     }
 
     /// Fails fast when a plugin didn't load or enable (from the first boot's log).
@@ -306,13 +298,11 @@ impl<'c> Session<'c> {
             return Ok(());
         }
         self.broken = true;
-        let mut e = Error::new(code::PLUGIN_FAILED, "A plugin failed to load or enable")
-            .with_hint("Fix the plugin, or pass --allow-plugin-errors to go on without it")
-            .with_details(json!({ "lines": found }));
-        e.detail = found;
-        e.detail.push("── log tail ──".into());
-        e.detail.extend(logscan::tail(&text, TAIL));
-        Err(e)
+        Err(plugin_failure(
+            "A plugin failed to load or enable",
+            found,
+            logscan::tail(&text, TAIL),
+        ))
     }
 
     /// Kills the server and removes what must go. `failed`: the run failed (a stop signal is not
@@ -349,6 +339,17 @@ impl<'c> Session<'c> {
             ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
         }
     }
+}
+
+/// A plugin failure: the failing lines, then the log's tail; `details.lines` the failing lines.
+fn plugin_failure(message: &str, found: Vec<String>, tail: Vec<String>) -> Error {
+    let mut e = Error::new(code::PLUGIN_FAILED, message)
+        .with_hint("Fix the plugin, or pass --allow-plugin-errors to go on without it")
+        .with_details(json!({ "lines": found }));
+    e.detail = found;
+    e.detail.push("── log tail ──".into());
+    e.detail.extend(tail);
+    e
 }
 
 /// Whether a result counts as a failure for `--keep-on-fail`; a signal makes it a stop.
@@ -455,7 +456,7 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
             ),
         );
         x.details = e.details;
-        x.detail = lines.iter().rev().take(TAIL).rev().cloned().collect();
+        x.detail = lines[lines.len().saturating_sub(TAIL)..].to_vec();
         x
     })?;
     let lines: Vec<String> = r.lines.iter().map(|l| strip_ansi(l)).collect();
@@ -663,7 +664,7 @@ fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> R
             return Err(Error::cancelled(sig));
         }
         let now = client.instance(&inst.id)?;
-        if !matches!(now.state.as_str(), "ready" | "starting") {
+        if !now.is_live() {
             return Err(Error::new(
                 code::GUEST_CRASHED,
                 format!("The server stopped ({})", now.state),

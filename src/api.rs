@@ -215,6 +215,11 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// Whether its server is (or is about to be) up: `ready` or `starting`.
+    pub fn is_live(&self) -> bool {
+        matches!(self.state.as_str(), "ready" | "starting")
+    }
+
     /// The game port's address for clients (`127.0.0.1:<port>`): its `host`, else `direct`.
     pub fn address(&self) -> Option<&str> {
         let game = self
