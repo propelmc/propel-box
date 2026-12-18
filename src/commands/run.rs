@@ -26,8 +26,9 @@
 //! command): the server is killed; a `--no-cache` snapshot is removed, and so is one this run built
 //! whose plugins failed (it would fail again; a cached one is never removed). `--keep-on-fail`
 //! leaves both after a failure, for a look. Then retention ([`cache::retain`]) tidies the box
-//! snapshots, keeping the one this run used; not after a stop signal, and never failing the run
-//! (one status line when it removed something, `pruned` in `--json`).
+//! snapshots, keeping the one this run used; not after a stop signal or a runtime that failed the
+//! run, and never failing it (one status line when it removed something, `pruned` in `--json`).
+//! A `PROPEL_BOX_CACHE_MAX` that isn't a size is refused up front (14), like a bad flag.
 //!
 //! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
@@ -206,7 +207,7 @@ impl<'c> Session<'c> {
         let mut inst = self.spawn(ui);
         if let Err(e) = &inst
             && e.code == code::NOT_FOUND
-            && e.details.get("kind").and_then(Value::as_str) == Some("snapshot")
+            && e.kind() == Some("snapshot")
         {
             // Another run's retention removed it between our build and our spawn: once more.
             ui.status("The snapshot was removed meanwhile (another run's cleanup); building it again");
@@ -310,6 +311,36 @@ impl<'c> Session<'c> {
         Ok((inst, restore))
     }
 
+    /// Retention ([`cache::retain`]), once this run is cleaned up, unless a stop signal ended it
+    /// (it exits at once; the next run catches up) or the runtime failed it (unreachable,
+    /// incompatible: nothing to tidy, and cleaning up waits on calm requests). Never fails the
+    /// run: a warning.
+    fn retain(&mut self, ui: &mut Ui, result: &Result<u8>) {
+        let Some(client) = &self.client else { return };
+        let runtime_failed = result.as_ref().is_err_and(|e| {
+            matches!(
+                e.code.as_str(),
+                code::DAEMON_UNREACHABLE | code::UNAUTHORIZED | code::VERSION_MISMATCH
+            )
+        });
+        if self.out.ctx.stopped().is_some() || runtime_failed {
+            return;
+        }
+        let used = self.snapshot.as_ref().map(|s| s.id.as_str());
+        match cache::retain(client, self.out.ctx, self.plan.cache_max, used) {
+            Ok(r) if r.removed.is_empty() => {}
+            Ok(r) => {
+                ui.status(&format!(
+                    "Removed {} old box snapshot(s), {} of disk",
+                    r.removed.len(),
+                    units::human_bytes(r.disk_bytes)
+                ));
+                self.summary["pruned"] = json!(r.removed);
+            }
+            Err(e) => ui.warning(&format!("Couldn't tidy the box snapshots: {}", e.message)),
+        }
+    }
+
     /// Whether the bake boot was left out automatically (no `--no-bake`).
     fn auto_no_bake(&self) -> bool {
         self.built.as_ref().is_some_and(|b| b.auto_no_bake)
@@ -387,7 +418,8 @@ impl<'c> Session<'c> {
         // A broken snapshot goes only when this run built it: a cached one may be another run's.
         let remove = |s: &Snapshot| self.plan.layers.no_cache || (self.broken && !s.cached);
         if let Some(s) = self.snapshot.as_ref().filter(|s| remove(s))
-            && let Err(e) = client.remove_snapshot(&s.id, self.plan.layers.no_cache)
+            && let Err(e) =
+                client.remove_snapshot(&s.id, self.plan.layers.no_cache, crate::client::STORE_WAIT)
         {
             ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
         }
@@ -454,31 +486,6 @@ fn waiting_for(e: &Error) -> String {
 /// `Retry-After` fills in; 1 s when neither says).
 fn retry_after(e: &Error) -> Duration {
     Duration::from_secs(e.details["retry_after_s"].as_u64().unwrap_or(1))
-}
-
-impl Session<'_> {
-    /// Retention ([`cache::retain`]), once this run is cleaned up: never after a stop signal (it
-    /// exits at once; the next run catches up), never failing the run (a warning).
-    fn retain(&mut self, ui: &mut Ui) {
-        let Some(client) = &self.client else { return };
-        if self.out.ctx.stopped().is_some() {
-            return;
-        }
-        let used = self.snapshot.as_ref().map(|s| s.id.as_str());
-        match cache::retain(client, self.plan.cache_max, used) {
-            Ok(r) if r.is_empty() => {}
-            Ok(r) => {
-                let disk: u64 = r.iter().map(Snapshot::disk_bytes).sum();
-                ui.status(&format!(
-                    "Removed {} old box snapshot(s), {} on disk",
-                    r.len(),
-                    units::human_bytes(disk)
-                ));
-                self.summary["pruned"] = json!(r.iter().map(|s| &s.name).collect::<Vec<_>>());
-            }
-            Err(e) => ui.warning(&format!("Couldn't tidy the box snapshots: {}", e.message)),
-        }
-    }
 }
 
 /// Whether a recipe sets `snapshot.max_age`.
@@ -549,7 +556,7 @@ pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
         .and_then(|()| work(&mut s, &mut ui, &steps, &args.command).map_err(gone));
     let (result, failed) = outcome(out.ctx, result);
     s.cleanup(&mut ui, failed);
-    s.retain(&mut ui);
+    s.retain(&mut ui, &result);
     ui.end_view();
     match &result {
         Ok(c) => {
@@ -851,14 +858,15 @@ pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
     let mut ui = out.ui();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);
-    if let Err(e) = s.up(&mut ui) {
-        let (result, failed) = outcome(out.ctx, Err(e));
+    let (result, failed) = outcome(out.ctx, s.up(&mut ui).map(|()| exit::PASS));
+    if result.is_err() {
         s.cleanup(&mut ui, failed);
-        s.retain(&mut ui);
+    }
+    s.retain(&mut ui, &result);
+    if result.is_err() {
         ui.end_view();
         return result;
     }
-    s.retain(&mut ui);
     let inst = s.instance.clone().expect("spawned");
     let name = inst.handle().to_owned();
     let addr = inst.address().unwrap_or("").to_owned();

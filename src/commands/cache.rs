@@ -5,7 +5,8 @@
 //! the boxes, exited ones too (on stdout: it's what was asked for). `prune` removes box
 //! snapshots, never one a live instance restores from and never anyone else's:
 //!
-//! - by default the ones that can't be restored any more (expired, or ineligible on this host);
+//! - by default the ones that can't be restored any more (expired, or ineligible on this host for
+//!   good: [`Snapshot::dead`]);
 //! - `--max-age DUR`: also those created longer ago than that;
 //! - `--keep N`: also all but the N newest usable ones of each server (`box-<server>-<tag>`,
 //!   so a rebuild loop keeps its latest N and a server matrix keeps N of each);
@@ -24,16 +25,23 @@
 //! that can't be restored any more, then the oldest ones while the rest take more disk than the
 //! budget (`PROPEL_BOX_CACHE_MAX`, default 10 GiB, `0` off; [`Snapshot::disk_bytes`]: disk, not
 //! the hot tier's RAM). Never the snapshot that run used, never one a live box restores from (and
-//! a removal the runtime refuses just stays), and never the sweep: another run may have uploaded
-//! blobs for a build it hasn't started yet.
+//! a removal the runtime refuses just stays; a store busy for 5 s leaves the rest to the next
+//! run), and never the sweep: another run may have uploaded blobs for a build it hasn't started
+//! yet.
+//!
+//! "Can't be restored any more" is [`Snapshot::dead`], for retention and `prune` alike: one only
+//! ineligible for now (the host's fingerprint unknown, the other backend's) stays. `ls` shows each
+//! snapshot's disk, the measure the budget counts, and "in use" by the runtime's live instances.
 
 use super::{Out, is_box};
 use crate::api::{Instance, Snapshot};
 use crate::cli::PruneArgs;
-use crate::client::Client;
+use crate::client::{Client, Removal, STORE_WAIT};
+use crate::ctx::Ctx;
 use crate::error::{Error, Result, code, exit};
+use crate::ui::Ui;
 use crate::units;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Seconds since the epoch of an RFC 3339 UTC time (`2026-12-18T10:00:00Z`, fractions and a
@@ -121,14 +129,14 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let instances: Vec<_> = client.instances(true)?.into_iter().filter(is_box).collect();
-    let snapshots: Vec<_> = client.snapshots()?.into_iter().filter(is_box_snapshot).collect();
-    let in_use = |s: &Snapshot| instances.iter().any(|i| i.snapshot == s.id);
+    let (snapshots, live) = box_snapshots(&client)?;
+    let in_use = |s: &Snapshot| user_of(s, &live).is_some();
     if out.json {
         out.json_out(&json!({
             "instances": instances.iter().map(super::instance_json).collect::<Vec<_>>(),
             "snapshots": snapshots.iter().map(|s| json!({
                 "id": s.id, "name": s.name, "server": server(s), "bytes": s.bytes,
-                "created_at": s.created_at, "expires_at": s.expires_at,
+                "disk_bytes": s.disk_bytes(), "created_at": s.created_at, "expires_at": s.expires_at,
                 "eligible": s.eligible, "in_use": in_use(s),
             })).collect::<Vec<_>>(),
         }));
@@ -163,7 +171,7 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
             out.line("");
         }
         let mut rows = vec![
-            ["SNAPSHOT", "SERVER", "SIZE", "AGE", "STATUS"]
+            ["SNAPSHOT", "SERVER", "DISK", "AGE", "STATUS"]
                 .map(String::from)
                 .to_vec(),
         ];
@@ -178,7 +186,7 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
             rows.push(vec![
                 s.name.clone().unwrap_or_else(|| s.id.clone()),
                 server(s),
-                s.bytes.map_or_else(|| "-".into(), units::human_bytes),
+                units::human_bytes(s.disk_bytes()),
                 ago(s.created_at.as_deref(), now),
                 status.to_owned(),
             ]);
@@ -190,27 +198,26 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
     Ok(exit::PASS)
 }
 
-/// The box snapshots, newest first, and the live instances.
+/// The box snapshots, newest first, and the live instances (the runtime's own `?all=false`).
 fn box_snapshots(client: &Client<'_>) -> Result<(Vec<Snapshot>, Vec<Instance>)> {
     let live = client.instances(false)?;
     let mut snaps: Vec<Snapshot> = client.snapshots()?.into_iter().filter(is_box_snapshot).collect();
-    snaps.sort_by_key(|s| std::cmp::Reverse(created(s)));
+    snaps.sort_by_key(|s| std::cmp::Reverse(s.created_at.as_deref().and_then(epoch).unwrap_or(0)));
     Ok((snaps, live))
 }
 
-fn created(s: &Snapshot) -> i64 {
-    s.created_at.as_deref().and_then(epoch).unwrap_or(0)
+/// The live instance restoring from `s`, if any: the runtime refuses to remove it then.
+fn user_of<'i>(s: &Snapshot, live: &'i [Instance]) -> Option<&'i Instance> {
+    live.iter().find(|i| i.snapshot == s.id)
 }
 
-/// Removes `s` unless a live instance restores from it; never forced. `Ok(Err(why))`: it stays
-/// (in use, or gone already).
-fn remove(client: &Client<'_>, s: &Snapshot, live: &[Instance]) -> Result<Result<u64, String>> {
-    if live.iter().any(|i| i.snapshot == s.id) {
-        return Ok(Err("in use".into()));
-    }
-    match client.delete_snapshot(&s.id, false) {
-        Ok(x) => Ok(Ok(x.freed_bytes)),
-        Err(e) if e.code == code::IN_USE || e.code == code::NOT_FOUND => Ok(Err(e.message)),
+/// Removes `s` (never forced), waiting up to `wait` for a busy store: freed bytes, or why it
+/// stays (gone already, in use, the store still busy) with the error behind that.
+fn remove(client: &Client<'_>, s: &Snapshot, wait: Duration) -> Result<std::result::Result<u64, Error>> {
+    match client.remove_snapshot(&s.id, false, wait) {
+        Ok(Removal::Removed(freed)) => Ok(Ok(freed)),
+        Ok(Removal::Gone) => Ok(Err(Error::not_found("gone already"))),
+        Err(e) if e.code == code::IN_USE => Ok(Err(e)),
         Err(e) => Err(e),
     }
 }
@@ -218,16 +225,22 @@ fn remove(client: &Client<'_>, s: &Snapshot, live: &[Instance]) -> Result<Result
 /// The default disk budget of box snapshots.
 pub const CACHE_MAX: u64 = 10 << 30;
 
-/// What retention removes of `snaps` (newest first), and why: the unusable ones, then, oldest
-/// first, usable ones while the rest take more than `budget` disk bytes (`0`: no budget). Never
-/// one `keep` says.
+/// How long retention waits for a busy store before leaving the rest to the next run: 25 polls
+/// (5 s).
+fn retain_wait(ctx: &Ctx) -> Duration {
+    ctx.poll * 25
+}
+
+/// What retention removes of `snaps` (newest first), and why: the dead ones, then, oldest first,
+/// others while the rest take more than `budget` disk bytes (`0`: no budget). Never one `keep`
+/// says.
 fn doomed(
     snaps: &[Snapshot],
     budget: u64,
     keep: impl Fn(&Snapshot) -> bool,
 ) -> Vec<(&Snapshot, &'static str)> {
-    let (unusable, rest): (Vec<_>, Vec<_>) = snaps.iter().partition(|s| !s.usable() && !keep(s));
-    let mut out: Vec<_> = unusable.into_iter().map(|s| (s, "unusable")).collect();
+    let (dead, rest): (Vec<_>, Vec<_>) = snaps.iter().partition(|s| s.dead() && !keep(s));
+    let mut out: Vec<_> = dead.into_iter().map(|s| (s, "unusable")).collect();
     if budget == 0 {
         return out;
     }
@@ -244,20 +257,58 @@ fn doomed(
     out
 }
 
-/// Retention (module doc): the box snapshots it removed. `used`: the snapshot this run restored.
-pub fn retain(client: &Client<'_>, budget: u64, used: Option<&str>) -> Result<Vec<Snapshot>> {
-    let (snaps, live) = box_snapshots(client)?;
-    let keep = |s: &Snapshot| used == Some(s.id.as_str()) || live.iter().any(|i| i.snapshot == s.id);
-    let mut removed = Vec::new();
-    for (s, _) in doomed(&snaps, budget, keep) {
-        if remove(client, s, &live)?.is_ok() {
-            removed.push(s.clone());
-        }
-    }
-    Ok(removed)
+/// What retention removed: `{id, name, reason}` each, and their disk.
+#[derive(Debug, Default)]
+pub struct Retained {
+    pub removed: Vec<Value>,
+    pub disk_bytes: u64,
 }
 
-/// `propel box prune NAME…`: those box snapshots, every one checked before any goes.
+/// Retention (module doc). `used`: the snapshot this run restored. Stops at a stop signal, and
+/// at a store still busy after [`retain_wait`] (the next run carries on).
+pub fn retain(client: &Client<'_>, ctx: &Ctx, budget: u64, used: Option<&str>) -> Result<Retained> {
+    let (snaps, live) = box_snapshots(client)?;
+    let keep = |s: &Snapshot| used == Some(s.id.as_str()) || user_of(s, &live).is_some();
+    let mut done = Retained::default();
+    for (s, reason) in doomed(&snaps, budget, keep) {
+        if ctx.stopped().is_some() {
+            break;
+        }
+        match remove(client, s, retain_wait(ctx))? {
+            Ok(_) => {
+                done.disk_bytes += s.disk_bytes();
+                done.removed
+                    .push(json!({ "id": s.id, "name": s.name, "reason": reason }));
+            }
+            Err(e) if e.kind() == Some("store") => break,
+            Err(_) => {}
+        }
+    }
+    Ok(done)
+}
+
+/// `prune`'s output: `{removed, kept, freed_bytes, warnings}`, or a line for people.
+fn report(out: &Out<'_>, ui: &mut Ui, removed: &[Value], kept: &[Value], freed: u64, warnings: &[String]) {
+    if out.json {
+        out.json_out(
+            &json!({ "removed": removed, "kept": kept, "freed_bytes": freed, "warnings": warnings }),
+        );
+        return;
+    }
+    for w in warnings {
+        ui.warning(w);
+    }
+    ui.status(&format!(
+        "Removed {} box snapshot(s), freed {}; {} kept",
+        removed.len(),
+        units::human_bytes(freed),
+        kept.len()
+    ));
+    ui.end_view();
+}
+
+/// `propel box prune NAME…`: every box snapshot by those names (or ids), all checked before any
+/// goes.
 fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
@@ -265,45 +316,46 @@ fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
     let live = client.instances(false)?;
     let mut targets: Vec<&Snapshot> = Vec::new();
     for n in names {
-        let s = all
+        let found: Vec<&Snapshot> = all
             .iter()
-            .find(|s| s.id == *n || s.name.as_deref() == Some(n))
-            .ok_or_else(|| {
-                Error::not_found(format!("No snapshot is called {n:?}"))
-                    .with_hint("'propel box ls' lists them")
-            })?;
-        if !is_box_snapshot(s) {
-            return Err(Error::invalid(format!("{n:?} isn't a Propel Box snapshot"))
-                .with_hint("Propel Box only removes the snapshots it built ('propel box ls')"));
+            .filter(|s| s.id == *n || s.name.as_deref() == Some(n))
+            .collect();
+        if found.is_empty() {
+            return Err(Error::not_found(format!("No snapshot is called {n:?}"))
+                .with_hint("'propel box ls' lists them"));
         }
-        if let Some(i) = live.iter().find(|i| i.snapshot == s.id) {
-            return Err(
-                Error::new(code::IN_USE, format!("{n:?} is in use by {}", i.handle()))
-                    .with_hint(format!("'propel box stop {}' first", i.handle())),
-            );
-        }
-        if !targets.iter().any(|t| t.id == s.id) {
-            targets.push(s);
+        for s in found {
+            if !is_box_snapshot(s) {
+                return Err(Error::invalid(format!("{n:?} isn't a Propel Box snapshot"))
+                    .with_hint("Propel Box only removes the snapshots it built ('propel box ls')"));
+            }
+            if let Some(i) = user_of(s, &live) {
+                return Err(
+                    Error::new(code::IN_USE, format!("{n:?} is in use by {}", i.handle()))
+                        .with_hint(format!("'propel box stop {}' first", i.handle())),
+                );
+            }
+            if !targets.iter().any(|t| t.id == s.id) {
+                targets.push(s);
+            }
         }
     }
-    let mut removed = Vec::new();
-    let mut freed = 0;
+    let (mut removed, mut kept, mut freed) = (Vec::new(), Vec::new(), 0);
     for s in targets {
         let name = s.name.clone().unwrap_or_default();
-        match client.delete_snapshot(&s.id, false) {
-            Ok(x) => freed += x.freed_bytes,
-            // Someone else's prune got there first.
-            Err(e) if e.code == code::NOT_FOUND => {}
+        match remove(&client, s, STORE_WAIT)? {
+            Ok(bytes) => {
+                freed += bytes;
+                ui.success(&format!("Removed {name}"), None);
+                removed.push(json!({ "id": s.id, "name": name, "reason": "named" }));
+            }
+            Err(e) if e.code == code::NOT_FOUND => {
+                kept.push(json!({ "id": s.id, "name": name, "why": e.message }));
+            }
             Err(e) => return Err(e),
         }
-        ui.success(&format!("Removed {name}"), None);
-        removed.push(json!({ "id": s.id, "name": name, "reason": "named" }));
     }
-    if out.json {
-        out.json_out(&json!({ "removed": removed, "kept": [], "freed_bytes": freed, "warnings": [] }));
-    } else {
-        ui.end_view();
-    }
+    report(out, &mut ui, &removed, &kept, freed, &[]);
     Ok(exit::PASS)
 }
 
@@ -332,13 +384,13 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
         let age = s.created_at.as_deref().and_then(epoch).map(|c| now - c);
         let reason = if a.all {
             Some("all")
-        } else if !s.usable() {
+        } else if s.dead() {
             Some("unusable")
         } else if max_age
             .is_some_and(|m| age.is_some_and(|age| age > i64::try_from(m.as_secs()).unwrap_or(i64::MAX)))
         {
             Some("max_age")
-        } else if let Some(k) = a.keep {
+        } else if let Some(k) = a.keep.filter(|_| s.usable()) {
             let n = newest
                 .entry(server_of(s.name.as_deref().unwrap_or("")))
                 .or_default();
@@ -348,15 +400,21 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
             None
         };
         let name = s.name.clone().unwrap_or_default();
-        match reason.map(|r| (r, remove(&client, s, &live))) {
-            Some((r, Ok(Ok(bytes)))) => {
+        let Some(r) = reason else {
+            kept.push(json!({ "id": s.id, "name": name }));
+            continue;
+        };
+        if user_of(s, &live).is_some() {
+            kept.push(json!({ "id": s.id, "name": name, "why": "in use" }));
+            continue;
+        }
+        match remove(&client, s, STORE_WAIT)? {
+            Ok(bytes) => {
                 freed += bytes;
                 ui.success(&format!("Removed {name}"), None);
                 removed.push(json!({ "id": s.id, "name": name, "reason": r }));
             }
-            Some((_, Ok(Err(why)))) => kept.push(json!({ "id": s.id, "name": name, "why": why })),
-            Some((_, Err(e))) => return Err(e),
-            None => kept.push(json!({ "id": s.id, "name": name })),
+            Err(e) => kept.push(json!({ "id": s.id, "name": name, "why": e.message })),
         }
     }
     let mut warnings = Vec::new();
@@ -383,22 +441,7 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
         }
         Err(e) => warnings.push(format!("The runtime's own sweep didn't run: {}", e.message)),
     }
-    if out.json {
-        out.json_out(
-            &json!({ "removed": removed, "kept": kept, "freed_bytes": freed, "warnings": warnings }),
-        );
-    } else {
-        for w in &warnings {
-            ui.warning(w);
-        }
-        ui.status(&format!(
-            "Removed {} box snapshot(s), freed {}; {} kept",
-            removed.len(),
-            units::human_bytes(freed),
-            kept.len()
-        ));
-        ui.end_view();
-    }
+    report(out, &mut ui, &removed, &kept, freed, &warnings);
     Ok(exit::PASS)
 }
 
@@ -586,12 +629,47 @@ mod tests {
             "DELETE /v1/snapshots/snp_4",
             Reply::status(404, "not_found", "gone"),
         );
-        let (code, _, err) = t.run(&["prune", "box-c"]);
+        let (code, out, err) = t.run(&["prune", "box-c", "--json"]);
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("Removed box-c"));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["kept"][0]["why"], "gone already");
         t.engine
             .script("DELETE /v1/snapshots/snp_4", Reply::status(409, "in_use", "busy"));
         assert_eq!(t.run(&["prune", "box-c"]).0, 13);
+    }
+
+    #[test]
+    fn prune_named_takes_every_snapshot_of_that_name() {
+        let t = TestEnv::new();
+        t.engine.add_snapshot("snp_1", "box-a");
+        t.engine.add_snapshot("snp_2", "box-a");
+        t.engine.add_snapshot("snp_3", "box-b");
+        let (code, _, err) = t.run(&["prune", "box-a"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(t.engine.snapshots().len(), 1);
+        assert!(err.contains("Removed 2 box snapshot(s)"), "{err}");
+        t.engine.add_snapshot("snp_4", "box-b");
+        t.engine.add_instance("i-1", "b1", "snp_4");
+        assert_eq!(t.run(&["prune", "box-b"]).0, 13, "the newer one is in use");
+        assert_eq!(t.engine.snapshots().len(), 2);
+    }
+
+    #[test]
+    fn ls_shows_disk_not_ram() {
+        let t = TestEnv::new();
+        t.engine.add_snapshot("snp_1", "box-a");
+        let (_, out, _) = t.run(&["ls"]);
+        assert!(out.contains("DISK") && out.contains("1.0 GiB"), "{out}");
+        let (_, out, _) = t.run(&["ls", "--json"]);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["snapshots"][0]["disk_bytes"], 1u64 << 30);
+        assert_eq!(v["snapshots"][0]["bytes"], 3u64 << 30);
+    }
+
+    #[test]
+    fn the_default_budget_is_the_documented_one() {
+        let readme = include_str!("../../README.md");
+        assert!(readme.contains(&format!("more than {} GiB of disk", CACHE_MAX >> 30)));
     }
 
     #[test]

@@ -18,14 +18,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// `run --help` and `start --help`'s notes.
-pub const ONENABLE_NOTE: &str = "\
+pub const RUN_NOTES: &str = "\
 Plugins load and run onEnable() once, when the snapshot is built, not on every restore.
 Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
 state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
 generator) is the same in every restore.
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
-A 6 GiB runtime builds one 2 GiB server at a time; with --mem 1G, two.
-Old box snapshots go once they take over 10 GiB of disk (PROPEL_BOX_CACHE_MAX, 0: no limit).";
+A 6 GiB runtime builds one 2 GiB server at a time; with --mem 1G, two.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,10 +54,10 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Start a throwaway server, run commands or checks against it, then remove it
-    #[command(after_help = ONENABLE_NOTE)]
+    #[command(after_help = RUN_NOTES)]
     Run(RunArgs),
     /// Start a server and leave it running (stop it with 'propel box stop')
-    #[command(after_help = ONENABLE_NOTE)]
+    #[command(after_help = RUN_NOTES)]
     Start(StartArgs),
     /// Send a console command to a running box
     Exec(ExecArgs),
@@ -490,7 +489,7 @@ mod tests {
             .to_string();
         assert!(help.contains("onEnable() once"));
         assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
-        assert!(help.contains("--mem 1G") && help.contains("PROPEL_BOX_CACHE_MAX"));
+        assert!(help.contains("--mem 1G"));
     }
 
     #[test]

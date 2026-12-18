@@ -40,8 +40,17 @@ const JSON_LIMIT: u64 = 64 << 20;
 /// The longest a cleanup request's answer may stay silent.
 const CALM_IDLE: Duration = Duration::from_secs(30);
 
-/// How long a snapshot's removal waits for a busy store.
-const STORE_WAIT: Duration = Duration::from_secs(60);
+/// How long a snapshot's removal asked for waits for a busy store.
+pub const STORE_WAIT: Duration = Duration::from_secs(60);
+
+/// What [`Client::remove_snapshot`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Removed, freeing this many bytes (its hot file's RAM included).
+    Removed(u64),
+    /// Gone already.
+    Gone,
+}
 
 pub struct Client<'c> {
     ctx: &'c Ctx,
@@ -357,20 +366,26 @@ impl<'c> Client<'c> {
         self.json("DELETE", &format!("/v1/snapshots/{}{q}", seg(id)), None::<&()>)
     }
 
-    /// Removes snapshot `id` (one already gone is fine), waiting up to [`STORE_WAIT`] while the
-    /// store is busy: a build or spawn holds its lock shared, which a removal needs alone
-    /// (`409 in_use`, `details.kind: "store"`), and parallel runs are almost always busy.
-    pub fn remove_snapshot(&self, id: &str, force: bool) -> Result<()> {
-        let deadline = std::time::Instant::now() + STORE_WAIT;
+    /// Removes snapshot `id`, waiting up to `wait` while the store is busy: a build or spawn
+    /// holds its lock shared, which a removal needs alone (`409 in_use`, `details.kind: "store"`),
+    /// and parallel runs are almost always busy. A stop signal ends the wait unless calm. Still
+    /// in use (an instance restores from it), or still busy after `wait`: `in_use`.
+    pub fn remove_snapshot(&self, id: &str, force: bool, wait: Duration) -> Result<Removal> {
+        let deadline = std::time::Instant::now().checked_add(wait);
         loop {
             match self.delete_snapshot(id, force) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.code == code::NOT_FOUND => return Ok(()),
+                Ok(r) => return Ok(Removal::Removed(r.freed_bytes)),
+                Err(e) if e.code == code::NOT_FOUND => return Ok(Removal::Gone),
                 Err(e)
                     if e.code == code::IN_USE
-                        && e.details.get("kind").and_then(|k| k.as_str()) == Some("store")
-                        && std::time::Instant::now() < deadline =>
+                        && e.kind() == Some("store")
+                        && deadline.is_none_or(|d| std::time::Instant::now() < d) =>
                 {
+                    if !self.calm.get()
+                        && let Some(sig) = self.ctx.stopped()
+                    {
+                        return Err(Error::cancelled(sig));
+                    }
                     std::thread::sleep(self.ctx.poll.max(Duration::from_millis(20)) * 10);
                 }
                 Err(e) => return Err(e),
@@ -790,10 +805,32 @@ mod tests {
         };
         t.engine.script_once("DELETE /v1/snapshots/snp_1", busy());
         t.engine.script_once("DELETE /v1/snapshots/snp_1", busy());
-        c.remove_snapshot("snp_1", false).unwrap();
+        assert_eq!(
+            c.remove_snapshot("snp_1", false, STORE_WAIT).unwrap(),
+            Removal::Removed(1000)
+        );
         assert!(t.engine.snapshots().is_empty());
         assert_eq!(t.engine.seen_of("DELETE /v1/snapshots/snp_1").len(), 3);
-        c.remove_snapshot("snp_1", false).unwrap();
+        assert_eq!(
+            c.remove_snapshot("snp_1", false, STORE_WAIT).unwrap(),
+            Removal::Gone
+        );
+        // Busy longer than the wait; a stop ends the wait.
+        t.engine.add_snapshot("snp_3", "box-c");
+        t.engine.script("DELETE /v1/snapshots/snp_3", busy());
+        assert_eq!(
+            c.remove_snapshot("snp_3", false, Duration::ZERO)
+                .unwrap_err()
+                .code,
+            "in_use"
+        );
+        ctx.signal.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            c.remove_snapshot("snp_3", false, STORE_WAIT).unwrap_err().code,
+            "cancelled"
+        );
+        ctx.signal.store(0, std::sync::atomic::Ordering::SeqCst);
+        ctx.signal.store(0, std::sync::atomic::Ordering::SeqCst);
 
         t.engine.add_snapshot("snp_2", "box-b");
         t.engine.script_once(
@@ -805,7 +842,10 @@ mod tests {
                 serde_json::json!({"kind": "snapshot", "id": "snp_2", "dependents": ["ins_1"]}),
             ),
         );
-        assert_eq!(c.remove_snapshot("snp_2", false).unwrap_err().code, "in_use");
+        assert_eq!(
+            c.remove_snapshot("snp_2", false, STORE_WAIT).unwrap_err().code,
+            "in_use"
+        );
     }
 
     #[test]

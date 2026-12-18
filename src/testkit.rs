@@ -519,8 +519,19 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                 None => not_found("snapshot", id),
                 Some(i) => {
                     let sid = s.snapshots[i]["id"].clone();
-                    if !force && s.instances.iter().any(|x| x["snapshot"] == sid) {
-                        Reply::status(409, "in_use", "live instances restore from it")
+                    let users: Vec<Value> = s
+                        .instances
+                        .iter()
+                        .filter(|x| x["snapshot"] == sid)
+                        .map(|x| x["id"].clone())
+                        .collect();
+                    if !force && !users.is_empty() {
+                        Reply::error(
+                            409,
+                            "in_use",
+                            "live instances restore from it",
+                            json!({"kind": "snapshot", "id": sid, "dependents": users}),
+                        )
                     } else {
                         s.snapshots.remove(i);
                         Reply::json(200, &json!({"removed": [sid], "freed_bytes": 1000}))

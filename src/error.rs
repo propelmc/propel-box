@@ -203,6 +203,11 @@ impl Error {
         }
     }
 
+    /// `details.kind`: what a `not_found` or `in_use` is about (`snapshot`, `store`, …).
+    pub fn kind(&self) -> Option<&str> {
+        self.details.get("kind").and_then(Value::as_str)
+    }
+
     pub fn exit_code(&self) -> u8 {
         self.exit.unwrap_or_else(|| exit_code(&self.code))
     }
@@ -293,6 +298,13 @@ mod tests {
         assert!(bare["error"].get("details").is_none());
         assert!(bare["error"].get("hint").is_none());
         assert_eq!(e.to_string(), "full");
+        assert_eq!(e.kind(), None);
+        assert_eq!(
+            Error::invalid("x")
+                .with_details(serde_json::json!({"kind": "store"}))
+                .kind(),
+            Some("store")
+        );
     }
 
     #[test]

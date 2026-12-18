@@ -867,7 +867,11 @@ fn retention_removes_the_unusable_and_the_oldest_beyond_the_budget() {
     assert!(left.contains(&"mine".into()), "never another tool's");
     assert!(!left.contains(&"box-old-1".into()) && !left.contains(&"box-dead-1".into()));
     let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["pruned"], json!(["box-dead-1", "box-old-1"]));
+    assert_eq!(
+        v["pruned"],
+        json!([{"id": "snp_dead", "name": "box-dead-1", "reason": "unusable"},
+               {"id": "snp_old", "name": "box-old-1", "reason": "budget"}])
+    );
     assert!(
         t.engine.seen_of("POST /v1/snapshots/prune").is_empty(),
         "never the sweep"
@@ -885,7 +889,7 @@ fn retention_removes_the_unusable_and_the_oldest_beyond_the_budget() {
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains("Removed 1 old box snapshot(s), 6.0 GiB on disk"),
+        err.contains("Removed 1 old box snapshot(s), 6.0 GiB of disk"),
         "{err}"
     );
 }
@@ -981,4 +985,73 @@ fn a_snapshot_removed_before_the_spawn_is_built_again_once() {
     let (code, _, _) = t.run(&args(&["--exec", "list"]));
     assert_eq!(code, 14);
     assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 4);
+}
+
+#[test]
+fn retention_spares_what_may_come_back_and_a_busy_store() {
+    let t = TestEnv::new();
+    cached(&t, "snp_host", "box-host-1", 1, 1);
+    cached(&t, "snp_vmm", "box-vmm-1", 2, 1);
+    let reason =
+        |f: &str, k: &str| json!({"eligible": false, "ineligible_reasons": [{"field": f, "kind": k}]});
+    t.engine
+        .edit_snapshot("snp_host", &reason("fingerprint", "host_unknown"));
+    t.engine
+        .edit_snapshot("snp_vmm", &reason("fingerprint.vmm.name", "mismatch"));
+    cached(&t, "snp_old", "box-old-1", 3, 1);
+    cached(&t, "snp_older", "box-older-1", 2, 1);
+    t.engine
+        .edit_snapshot("snp_old", &reason("expires_at", "expired"));
+    t.engine
+        .edit_snapshot("snp_older", &reason("expires_at", "expired"));
+    // The store stays busy: the first removal gives up after a while, and the rest wait for the
+    // next run.
+    t.engine.script(
+        "DELETE /v1/snapshots/",
+        Reply::error(
+            409,
+            "in_use",
+            "store in use",
+            json!({"kind": "store", "id": "x", "dependents": ["build"]}),
+        ),
+    );
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("old box snapshot"), "{err}");
+    let tried: Vec<_> = t
+        .engine
+        .seen_of("DELETE /v1/snapshots/")
+        .iter()
+        .map(|r| r.target.clone())
+        .collect();
+    assert!(tried.iter().all(|r| r == "/v1/snapshots/snp_old"), "{tried:?}");
+    assert!(tried.len() > 1, "it waited for the store");
+    t.engine.script(
+        "DELETE /v1/snapshots/",
+        Reply::json(200, &json!({"removed": [], "freed_bytes": 0})),
+    );
+    let (code, _, _) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0);
+    let targets: Vec<_> = t
+        .engine
+        .seen_of("DELETE /v1/snapshots/")
+        .iter()
+        .skip(tried.len())
+        .map(|r| r.target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        ["/v1/snapshots/snp_old", "/v1/snapshots/snp_older"],
+        "never host_unknown or the other backend's"
+    );
+}
+
+#[test]
+fn retention_skips_a_runtime_that_failed_the_run() {
+    let t = TestEnv::new();
+    t.engine
+        .script("POST /v1/instances", Reply::raw(200, "{}").without_api());
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(t.engine.seen_of("GET /v1/snapshots").is_empty(), "no tidying");
 }

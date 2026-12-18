@@ -64,19 +64,18 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
     let client = out.connect(&mut ui)?;
     let inst = find_box(&client, &a.target)?;
     let mut from = if a.boot { Some(0) } else { inst.log_offset };
-    if out.json {
-        let (text, next) = client.log_text(&inst.id, from)?;
-        let lines: Vec<String> = text.lines().map(strip_ansi).collect();
-        let tail = &lines[lines.len().saturating_sub(a.tail.unwrap_or(usize::MAX))..];
-        out.json_out(&json!({ "box": inst.handle(), "lines": tail, "next": next }));
-        return Ok(exit::PASS);
-    }
     let color = out.ctx.stdout_color();
     let show = |text: &str| out.line(&if color { text.to_owned() } else { strip_ansi(text) });
-    if let Some(n) = a.tail {
+    if out.json || a.tail.is_some() {
         let (text, next) = client.log_text(&inst.id, from)?;
         let lines: Vec<&str> = text.lines().collect();
-        for l in &lines[lines.len().saturating_sub(n)..] {
+        let last = &lines[lines.len().saturating_sub(a.tail.unwrap_or(usize::MAX))..];
+        if out.json {
+            let last: Vec<String> = last.iter().map(|l| strip_ansi(l)).collect();
+            out.json_out(&json!({ "box": inst.handle(), "lines": last, "next": next.unwrap_or(0) }));
+            return Ok(exit::PASS);
+        }
+        for l in last {
             show(l);
         }
         from = next;
@@ -122,7 +121,7 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
         }
         // A --no-cache box's snapshot goes with it.
         if i.snapshot_name.as_deref().is_some_and(crate::recipe::is_tmp_name) {
-            let _ = client.remove_snapshot(&i.snapshot, true);
+            let _ = client.remove_snapshot(&i.snapshot, true, crate::client::STORE_WAIT);
         }
         ui.success(&format!("Stopped {}", i.handle()), None);
         stopped.push(json!({ "id": i.id, "name": i.name }));

@@ -29,9 +29,10 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   repeatable runs, CI and repros are `propel box`.
 - **Room:** a build needs more RAM than the server it snapshots: a 6 GiB runtime builds one 2 GiB
   server at a time, or two with `--mem 1G`.
-- **Old snapshots go by themselves:** after each `run` and `start`, box snapshots that can't be
-  restored any more are removed, then the oldest while they take more than 10 GiB of disk
-  (`PROPEL_BOX_CACHE_MAX=5GiB`; `0`: no limit). Never one in use, never another tool's.
+- **Old snapshots go by themselves:** after each `run` and `start`, box snapshots that can never
+  be restored here again are removed, then the oldest while they take more than 10 GiB of disk
+  (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number is MiB; `0`: no limit). Never one in use, never
+  another tool's.
 
 ## `propel box run [SERVER] [OPTIONS] [-- COMMAND …]`
 
@@ -70,9 +71,9 @@ unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143`
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`, `reset BOX`, `stop BOX | --all`.
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.
-- `propel box ls`: boxes (exited ones too) and cached snapshots; `propel box prune [--keep N]
-  [--max-age DUR] [--all]` removes cached box snapshots (never one in use; `--keep N` keeps the N
-  newest of each server), and `propel box prune NAME…` just those.
+- `propel box ls`: boxes (exited ones too) and cached snapshots, with the disk each takes.
+- `propel box prune [--keep N] [--max-age DUR] [--all]` removes cached box snapshots (never one in
+  use; `--keep N` keeps the N newest of each server); `propel box prune NAME…` just those.
 - `propel box --doctor [--json]`: the checks `propel doctor` shows for Propel Box.
 
 ## Development

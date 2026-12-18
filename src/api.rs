@@ -148,13 +148,39 @@ impl Snapshot {
         self.eligible && self.state.as_deref().is_none_or(|s| s == "ready")
     }
 
-    /// The disk its removal frees: its disk tier (compressed memory; `0` while still being
-    /// written) and vmstate; without a disk tier (memory-only, or a manifest without
+    /// Whether it can never be restored on this host: not `ready`, or ineligible for good
+    /// (expired, its memory or an image lost, built for this host's old kernel or CPU). One that
+    /// may come back stays: the host's fingerprint unknown for now (`host_unknown`), built for
+    /// the other backend (`fingerprint.vmm.name`) or another object store, or for a newer Propel
+    /// (`unsupported`).
+    pub fn dead(&self) -> bool {
+        if self.state.as_deref().is_some_and(|s| s != "ready") {
+            return true;
+        }
+        !self.eligible
+            && !self.ineligible_reasons.iter().any(|r| {
+                matches!(r.kind.as_str(), "host_unknown" | "unsupported")
+                    || (r.kind == "mismatch"
+                        && matches!(
+                            r.field.as_str(),
+                            "fingerprint.vmm.name" | "artifacts.mem.tiers.remote.store"
+                        ))
+            })
+    }
+
+    /// The disk its removal frees: its disk tier (compressed memory) and vmstate; without a
+    /// written disk tier (memory-only, one still being compressed, or a manifest without
     /// `artifacts`), `bytes` less a present hot file. Images aren't counted: snapshots of one
     /// recipe share them, and only the runtime's sweep frees them.
     pub fn disk_bytes(&self) -> u64 {
         let a = &self.artifacts;
-        if let Some(d) = &a.mem.tiers.disk {
+        if let Some(d) = a
+            .mem
+            .tiers
+            .disk
+            .as_ref()
+            .filter(|d| d.state.as_deref() != Some("pending"))
+        {
             return d.bytes.saturating_add(a.vmstate.bytes);
         }
         let hot = if self.hot_state.as_deref() == Some("present") {
@@ -186,7 +212,16 @@ pub struct MemArtifact {
 #[serde(default)]
 pub struct MemTiers {
     /// Absent for a memory-only snapshot.
-    pub disk: Option<FileSize>,
+    pub disk: Option<DiskTier>,
+}
+
+/// `artifacts.mem.tiers.disk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct DiskTier {
+    pub bytes: u64,
+    /// `pending` while it is written in the background, `ready` after.
+    pub state: Option<String>,
 }
 
 /// Anything with a size.
@@ -393,9 +428,10 @@ mod tests {
         assert_eq!(s.bytes, Some(2_147_530_954));
         assert_eq!(
             s.disk_bytes(),
-            28_107,
-            "a pending disk tier and the vmstate, not the hot file"
+            47_306,
+            "its directory, not the hot file, while the disk tier is pending"
         );
+        assert!(!s.dead());
     }
 
     #[test]
@@ -413,6 +449,37 @@ mod tests {
         evicted["hot_state"] = "missing".into();
         assert_eq!(snap(evicted).disk_bytes(), 2100);
         assert_eq!(snap(serde_json::json!({"id": "c"})).disk_bytes(), 0);
+    }
+
+    #[test]
+    fn dead_is_for_good() {
+        let snap = |eligible: bool, reasons: serde_json::Value| {
+            serde_json::from_value::<Snapshot>(serde_json::json!({"id": "a", "state": "ready",
+                "eligible": eligible, "ineligible_reasons": reasons}))
+            .unwrap()
+        };
+        let r = |field: &str, kind: &str| serde_json::json!({"field": field, "kind": kind});
+        assert!(!snap(true, serde_json::json!([])).dead());
+        assert!(snap(false, serde_json::json!([])).dead());
+        assert!(snap(false, serde_json::json!([r("expires_at", "expired")])).dead());
+        assert!(
+            snap(
+                false,
+                serde_json::json!([r("fingerprint.host_kernel.release", "mismatch")])
+            )
+            .dead()
+        );
+        for keep in [
+            r("fingerprint", "host_unknown"),
+            r("fingerprint.vmm.name", "mismatch"),
+            r("artifacts.mem.tiers.remote.store", "mismatch"),
+            r("fingerprint.disk_mode", "unsupported"),
+        ] {
+            assert!(!snap(false, serde_json::json!([r("expires_at", "expired"), keep])).dead());
+        }
+        let mut broken = snap(true, serde_json::json!([]));
+        broken.state = Some("broken".into());
+        assert!(broken.dead());
     }
 
     #[test]
