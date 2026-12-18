@@ -81,8 +81,7 @@ pub struct ExecRequest {
     pub line: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
+    pub timeout_ms: u64,
 }
 
 /// `POST /v1/snapshots/prune` (`PruneRequest`) as Propel Box sends it: keep every expired and
@@ -403,7 +402,7 @@ mod tests {
         let e = ExecRequest {
             line: "list".into(),
             expect: None,
-            timeout_ms: Some(5),
+            timeout_ms: 5,
         };
         assert_eq!(
             serde_json::to_value(&e).unwrap(),

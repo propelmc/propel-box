@@ -10,6 +10,7 @@
 //! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
 //! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`].
 
+use crate::api::strip_ansi;
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -550,8 +551,10 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
             drop(s);
             let mut lines = Vec::new();
             let mut off = from;
+            // Like the engine: `text` without its line break, `next` past it.
             for l in text[from..].split_inclusive('\n') {
-                lines.push(json!({"offset": off, "next": off + l.len(), "text": l}).to_string());
+                let t = l.trim_end_matches('\n').trim_end_matches('\r');
+                lines.push(json!({"offset": off, "next": off + l.len(), "text": t}).to_string());
                 off += l.len();
             }
             if follow {
@@ -744,7 +747,9 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
     match req.get("expect").and_then(Value::as_str) {
         Some(re) => {
             let r = regex::Regex::new(re).expect("test regex");
-            if out.iter().any(|l| r.is_match(l)) {
+            // Like the engine: the lines up to the first match.
+            if let Some(at) = out.iter().position(|l| r.is_match(&strip_ansi(l))) {
+                let out: Vec<String> = out[..=at].iter().map(|l| strip_ansi(l)).collect();
                 Reply::json(
                     200,
                     &json!({"matched": true, "lines": out, "offset_from": from, "offset_to": to}),

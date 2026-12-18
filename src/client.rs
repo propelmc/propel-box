@@ -75,9 +75,7 @@ impl<'c> Client<'c> {
         if let Some(f) = self.features.borrow().as_ref() {
             return Ok(f.clone());
         }
-        let h: api::Health = self.json("GET", "/v1/health", None::<&()>)?;
-        *self.features.borrow_mut() = Some(h.features.clone());
-        Ok(h.features)
+        Ok(self.health(Duration::from_secs(60))?.features)
     }
 
     /// Fails unless the runtime has `feature`, which `what` needs.
@@ -218,6 +216,18 @@ impl<'c> Client<'c> {
         })
     }
 
+    /// `GET /v1/health`, silent for at most `wait`.
+    pub fn health(&self, wait: Duration) -> Result<api::Health> {
+        let r = self.send(&Request::new("GET", "/v1/health").idle(wait))?;
+        let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
+        let h: api::Health = serde_json::from_slice(&body).map_err(|e| {
+            Error::internal(format!("The Propel runtime's health isn't understood: {e}"))
+                .with_hint(engine::UPDATE)
+        })?;
+        *self.features.borrow_mut() = Some(h.features.clone());
+        Ok(h)
+    }
+
     /// Whether the blob `sha256` (bare hex) is stored.
     pub fn has_blob(&self, sha256: &str) -> Result<bool> {
         match self.send(&Request::new("HEAD", format!("/v1/blobs/sha256:{sha256}"))) {
@@ -343,7 +353,7 @@ impl<'c> Client<'c> {
 
     pub fn exec(&self, id: &str, body: &ExecRequest) -> Result<ExecResponse> {
         let bytes = serde_json::to_vec(body).map_err(|e| Error::internal(format!("encode request: {e}")))?;
-        let wait = Duration::from_millis(body.timeout_ms.unwrap_or(30_000));
+        let wait = Duration::from_millis(body.timeout_ms);
         let req = Request::new("POST", format!("/v1/instances/{}/exec", seg(id)))
             .header("Content-Type", "application/json")
             .body(Body::Bytes(&bytes))
@@ -395,13 +405,18 @@ impl<'c> Client<'c> {
     }
 
     /// The whole log text from `from`, without following.
-    pub fn log_text(&self, id: &str, from: Option<u64>) -> Result<String> {
+    /// The log from `from` as text, a line break after each line (an event's `text` has none),
+    /// and the offset after its last line (`from` when there was none).
+    pub fn log_text(&self, id: &str, from: Option<u64>) -> Result<(String, Option<u64>)> {
         let mut text = String::new();
+        let mut next = from;
         self.logs(id, from, false, &mut |ev| {
-            text.push_str(&ev.text);
+            text.push_str(ev.text.trim_end_matches(['\n', '\r']));
+            text.push('\n');
+            next = Some(ev.next);
             Ok(true)
         })?;
-        Ok(text)
+        Ok((text, next))
     }
 
     pub fn put_metadata(&self, id: &str, meta: &serde_json::Value) -> Result<()> {
@@ -589,7 +604,11 @@ mod tests {
 
         t.engine.add_instance("i-1", "box-x", "snp_1");
         t.engine.append_log("i-1", "line one\nline two\n");
-        assert_eq!(c.log_text("i-1", Some(0)).unwrap(), "line one\nline two\n");
+        assert_eq!(
+            c.log_text("i-1", Some(0)).unwrap(),
+            ("line one\nline two\n".to_owned(), Some(18))
+        );
+        assert_eq!(c.log_text("i-1", Some(18)).unwrap(), (String::new(), Some(18)));
         let mut n = 0;
         c.logs("i-1", None, false, &mut |_| {
             n += 1;

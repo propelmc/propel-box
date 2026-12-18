@@ -91,6 +91,9 @@ jobs:
           tool: cargo-zigbuild
       # The tests ran on the commit in ci.yml.
       - name: build
+        env:
+          # The MSVC runtime linked in: no VCRUNTIME140.dll needed next to propel-box.exe.
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
         run: |
           set -euo pipefail
           if [ "${{ matrix.zig }}" = true ]; then
@@ -134,6 +137,14 @@ jobs:
         if: matrix.zig
         run: |
           file target/${{ matrix.target }}/release/propel-box | grep -Eq 'statically linked|static-pie linked'
+      - name: no MSVC runtime DLL imported
+        if: contains(matrix.target, 'windows')
+        run: |
+          set -euo pipefail
+          if grep -qai 'vcruntime140' target/${{ matrix.target }}/release/propel-box.exe; then
+            echo "::error::propel-box.exe imports the MSVC runtime: build it with +crt-static"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}

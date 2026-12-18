@@ -203,27 +203,42 @@ pub struct PruneArgs {
     pub all: bool,
 }
 
+/// How long an `--exec` may take when no `--timeout` says.
+pub const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// One `--exec` and its checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub line: String,
     pub expect: Option<String>,
-    pub timeout: Option<Duration>,
+    pub timeout: Duration,
+}
+
+impl Step {
+    /// A checked step: one console line, a regex the engine takes, [`EXEC_TIMEOUT`] by default.
+    pub fn new(line: &str, expect: Option<&str>, timeout: Option<Duration>) -> Result<Step> {
+        if line.trim().is_empty() || line.contains(['\n', '\r']) {
+            return Err(Error::invalid(format!(
+                "--exec {line:?}: one console line, not blank"
+            )));
+        }
+        if let Some(re) = expect {
+            regex::Regex::new(re).map_err(|e| Error::invalid(format!("--expect {re:?}: {e}")))?;
+        }
+        Ok(Step {
+            line: line.to_owned(),
+            expect: expect.map(str::to_owned),
+            timeout: timeout.unwrap_or(EXEC_TIMEOUT),
+        })
+    }
 }
 
 /// Pairs `run`'s `--exec`, `--expect` and `--timeout` by position (see the module doc).
 pub fn steps(m: &ArgMatches, args: &RunArgs) -> Result<Vec<Step>> {
     let idx = |id: &str| -> Vec<usize> { m.indices_of(id).map(|i| i.collect()).unwrap_or_default() };
     let execs = idx("exec");
-    let mut out: Vec<Step> = args
-        .exec
-        .iter()
-        .map(|l| Step {
-            line: l.clone(),
-            expect: None,
-            timeout: None,
-        })
-        .collect();
+    let mut expects: Vec<Option<&str>> = vec![None; args.exec.len()];
+    let mut timeouts: Vec<Option<Duration>> = vec![None; args.exec.len()];
     let owner = |at: usize, flag: &str| -> Result<usize> {
         execs
             .iter()
@@ -232,35 +247,29 @@ pub fn steps(m: &ArgMatches, args: &RunArgs) -> Result<Vec<Step>> {
     };
     for (k, at) in idx("expect").into_iter().enumerate() {
         let i = owner(at, "--expect")?;
-        if out[i].expect.is_some() {
+        if expects[i].is_some() {
             return Err(Error::invalid(format!(
                 "--exec {:?} has two --expect",
-                out[i].line
+                args.exec[i]
             )));
         }
-        let re = &args.expect[k];
-        regex::Regex::new(re).map_err(|e| Error::invalid(format!("--expect {re:?}: {e}")))?;
-        out[i].expect = Some(re.clone());
+        expects[i] = Some(&args.expect[k]);
     }
     for (k, at) in idx("timeout").into_iter().enumerate() {
         let i = owner(at, "--timeout")?;
-        if out[i].timeout.is_some() {
+        if timeouts[i].is_some() {
             return Err(Error::invalid(format!(
                 "--exec {:?} has two --timeout",
-                out[i].line
+                args.exec[i]
             )));
         }
-        out[i].timeout = Some(units::parse_duration(&args.timeout[k])?);
+        timeouts[i] = Some(units::parse_duration(&args.timeout[k])?);
     }
-    for s in &out {
-        if s.line.trim().is_empty() || s.line.contains(['\n', '\r']) {
-            return Err(Error::invalid(format!(
-                "--exec {:?}: one console line, not blank",
-                s.line
-            )));
-        }
-    }
-    Ok(out)
+    args.exec
+        .iter()
+        .zip(expects.into_iter().zip(timeouts))
+        .map(|(l, (e, t))| Step::new(l, e, t))
+        .collect()
 }
 
 /// `KEY=VALUE` (`what` names the flag).
@@ -339,17 +348,17 @@ mod tests {
                 Step {
                     line: "list".into(),
                     expect: Some("players online".into()),
-                    timeout: Some(Duration::from_secs(5))
+                    timeout: Duration::from_secs(5)
                 },
                 Step {
                     line: "save-all".into(),
                     expect: None,
-                    timeout: None
+                    timeout: EXEC_TIMEOUT
                 },
                 Step {
                     line: "tps".into(),
                     expect: Some("TPS".into()),
-                    timeout: None
+                    timeout: EXEC_TIMEOUT
                 },
             ]
         );

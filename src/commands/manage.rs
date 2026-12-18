@@ -16,14 +16,11 @@ use serde_json::json;
 
 /// `propel box exec`.
 pub fn exec(out: &Out<'_>, a: &ExecArgs) -> Result<u8> {
-    let step = Step {
-        line: a.line.clone(),
-        expect: a.expect.clone(),
-        timeout: a.timeout.as_deref().map(units::parse_duration).transpose()?,
-    };
-    if let Some(re) = &step.expect {
-        regex::Regex::new(re).map_err(|e| Error::invalid(format!("--expect {re:?}: {e}")))?;
-    }
+    let step = Step::new(
+        &a.line,
+        a.expect.as_deref(),
+        a.timeout.as_deref().map(units::parse_duration).transpose()?,
+    )?;
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let inst = find_box(&client, &a.target)?;
@@ -65,12 +62,12 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
     let show = |text: &str| out.line(&if color { text.to_owned() } else { strip_ansi(text) });
     let mut from = inst.log_offset;
     if let Some(n) = a.tail {
-        let text = client.log_text(&inst.id, from)?;
+        let (text, next) = client.log_text(&inst.id, from)?;
         let lines: Vec<&str> = text.lines().collect();
         for l in &lines[lines.len().saturating_sub(n)..] {
             show(l);
         }
-        from = Some(from.unwrap_or(0) + text.len() as u64);
+        from = next;
         if !a.follow {
             return Ok(exit::PASS);
         }

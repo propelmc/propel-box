@@ -8,11 +8,13 @@
 
 use super::Out;
 use crate::client::Client;
-use crate::engine::{self, Located, Token};
+use crate::engine::{self, Located};
 use crate::error::Result;
-use crate::http::Endpoint;
 use crate::ui::{FAIL, OK, WARN};
 use serde::Serialize;
+
+/// How long the health request may wait: with `connect --no-start`'s 7 s, under `propel doctor`'s 10.
+const HEALTH_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
@@ -47,7 +49,9 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
     let ctx = out.ctx;
     let mut v = Vec::new();
 
-    // Where the runtime is.
+    // Where the runtime is. A `PROPEL_HOST` goes through `connect --no-start` too when there is
+    // an engine to ask (it passes `PROPEL_HOST` on): a socket-activated daemon would wake for the
+    // health request.
     let located: Option<Located> = match engine::direct(ctx) {
         Err(e) => {
             let mut c = check("box.runtime", "Propel runtime", "fail", e.message);
@@ -55,7 +59,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
             v.push(c);
             None
         }
-        Ok(Some(l)) => {
+        Ok(Some(l)) if engine::program(ctx).is_none() => {
             v.push(check(
                 "box.runtime",
                 "Propel runtime",
@@ -64,7 +68,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
             ));
             Some(l)
         }
-        Ok(None) => match engine::connect(ctx, true, &mut |_| {}) {
+        Ok(_) => match engine::connect(ctx, true, &mut |_| {}) {
             Err(e) => {
                 let mut c = check("box.runtime", "Propel runtime", "fail", e.message);
                 c.fix = fix(e.hint).or_else(|| Some(engine::UPDATE.to_owned()));
@@ -83,21 +87,20 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
             Ok(c) => {
                 let version = c.engine.as_ref().map_or("?", |e| e.version.as_str()).to_owned();
                 let backend = c.backend.clone().unwrap_or_else(|| "?".into());
-                v.push(check(
-                    "box.runtime",
-                    "Propel runtime",
-                    "pass",
-                    format!("{version} ({backend}) at {}", c.endpoint),
-                ));
-                Endpoint::parse(&c.endpoint).map(|endpoint| Located {
-                    token: match (&endpoint, &c.token_file) {
-                        (Endpoint::Unix(_), _) | (_, None) => Token::None,
-                        (_, Some(f)) => Token::File(f.into()),
-                    },
-                    endpoint,
-                    connect: Some(c),
-                    direct: false,
-                })
+                let summary = format!("{version} ({backend}) at {}", c.endpoint);
+                match engine::located(ctx, c) {
+                    Err(e) => {
+                        let mut c = check("box.runtime", "Propel runtime", "fail", e.message);
+                        c.fix = fix(e.hint);
+                        v.push(c);
+                        None
+                    }
+                    Ok(l) => {
+                        v.push(check("box.runtime", "Propel runtime", "pass", summary));
+                        // A refused connection or a `401` must not `connect` without `--no-start`.
+                        Some(Located { direct: true, ..l })
+                    }
+                }
             }
         },
     };
@@ -120,7 +123,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
         }
         Some(l) => {
             let client = Client::with(ctx, l);
-            match client.json::<crate::api::Health>("GET", "/v1/health", None::<&()>) {
+            match client.health(HEALTH_WAIT) {
                 Err(e) => {
                     let mut c = check("box.api", "Runtime API", "fail", e.message);
                     c.fix = fix(e.hint);
@@ -139,7 +142,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                         "pass",
                         format!("API {} answers", h.api),
                     ));
-                    let f = client.features().unwrap_or(h.features);
+                    let f = h.features;
                     let has = |x: &str| f.iter().any(|y| y == x);
                     let c = if !has("blobs") {
                         let mut c = check(
@@ -293,12 +296,7 @@ mod tests {
         let (code, out, _) = t.run(&["--doctor", "--json"]);
         assert_eq!(code, 1);
         assert_eq!(statuses(&out)[2].1, "fail");
-        t.engine_cli(
-            0,
-            &connect_json(&t.engine.url(), Some(&t.token_file.display().to_string()), true)
-                .replace("\"instances.metadata\",", ""),
-            "",
-        );
+        t.engine.set_features(&["blobs"]);
         let (code, out, _) = t.run(&["--doctor", "--json"]);
         assert_eq!(code, 0);
         assert_eq!(statuses(&out)[2].1, "warn");

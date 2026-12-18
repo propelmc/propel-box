@@ -108,7 +108,8 @@ pub struct Located {
     pub token: Token,
     /// `None` when the environment named it directly (`connect` wasn't asked).
     pub connect: Option<Connect>,
-    /// Whether it came from `PROPEL_HOST` (+ `PROPEL_API_TOKEN`), not `connect`.
+    /// Never asked again after a refused connection or a `401`: it came from `PROPEL_HOST` (+
+    /// `PROPEL_API_TOKEN`), or it is a `--doctor` look, which must not wake the runtime.
     pub direct: bool,
 }
 
@@ -171,8 +172,8 @@ pub fn connect(ctx: &Ctx, no_start: bool, progress: &mut dyn FnMut(&str)) -> Res
     }
     let mut cmd = Cmd::new(&engine).args(args).env("PROPEL_HOST", host(ctx));
     if no_start {
-        // `propel doctor` gives a module's checks 10 s in all.
-        cmd = cmd.timeout(Duration::from_secs(8));
+        // `propel doctor` gives a module's checks 10 s in all (see `commands::doctor`).
+        cmd = cmd.timeout(Duration::from_secs(7));
     }
     let out = ctx.runner.run(&cmd, &mut |line| {
         if !line.trim_start().starts_with("{\"error\"") {
@@ -234,6 +235,12 @@ pub fn locate(ctx: &Ctx, progress: &mut dyn FnMut(&str)) -> Result<Located> {
     if !c.running {
         return Err(Error::unreachable("The Propel runtime isn't running").with_hint(DOCTOR));
     }
+    located(ctx, c)
+}
+
+/// Where a running runtime's `connect` answer says it is, and the token it needs: its
+/// `token_file`, else `PROPEL_API_TOKEN` (`connect` names no file when that supplies it).
+pub fn located(ctx: &Ctx, c: Connect) -> Result<Located> {
     let endpoint = Endpoint::parse(&c.endpoint).ok_or_else(|| {
         Error::unreachable(format!(
             "The Propel runtime answers at {:?}, which Propel Box can't reach",

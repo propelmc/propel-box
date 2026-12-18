@@ -14,8 +14,9 @@
 //! after the plugin check and leaves the server running.
 //!
 //! **Cleanup always runs** (an error, a failed check, Ctrl-C or SIGTERM, which also stops the
-//! command): the server is killed; a `--no-cache` snapshot is removed, and so is one whose plugins
-//! failed (it would fail again). `--keep-on-fail` leaves both after a failure, for a look.
+//! command): the server is killed; a `--no-cache` snapshot is removed, and so is one this run built
+//! whose plugins failed (it would fail again; a cached one is never removed). `--keep-on-fail`
+//! leaves both after a failure, for a look.
 //!
 //! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
@@ -281,7 +282,7 @@ impl<'c> Session<'c> {
     /// Fails fast when a plugin didn't load or enable (from the first boot's log).
     fn check_plugins(&mut self, ui: &mut Ui) -> Result<()> {
         let inst = self.instance.as_ref().expect("spawned");
-        let text = self.client().log_text(&inst.id, Some(0))?;
+        let (text, _) = self.client().log_text(&inst.id, Some(0))?;
         let found = logscan::failures(&text);
         if found.is_empty() {
             return Ok(());
@@ -329,8 +330,9 @@ impl<'c> Session<'c> {
         {
             ui.warning(&format!("Couldn't stop {t}: {}", e.message));
         }
-        let remove = self.plan.layers.no_cache || self.broken;
-        if remove && let Some(s) = &self.snapshot {
+        // A broken snapshot goes only when this run built it: a cached one may be another run's.
+        let remove = |s: &Snapshot| self.plan.layers.no_cache || (self.broken && !s.cached);
+        if let Some(s) = self.snapshot.as_ref().filter(|s| remove(s)) {
             let r = client.delete_snapshot(&s.id, self.plan.layers.no_cache);
             if let Err(e) = r
                 && !self.broken
@@ -410,7 +412,7 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
     let req = ExecRequest {
         line: step.line.clone(),
         expect: step.expect.clone(),
-        timeout_ms: step.timeout.map(units::millis),
+        timeout_ms: units::millis(step.timeout),
     };
     let sp = ui.spin(&format!("> {}", step.line));
     let r = client.exec(id, &req);
@@ -436,10 +438,10 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
         x
     })?;
     let lines: Vec<String> = r.lines.iter().map(|l| strip_ansi(l)).collect();
-    let matched = step.expect.as_deref().and_then(|re| {
-        let re = regex::Regex::new(re).ok()?;
-        lines.iter().rev().find(|l| re.is_match(l)).cloned()
-    });
+    // The engine stops at the first matching line: the last one.
+    let matched = (r.matched && step.expect.is_some())
+        .then(|| lines.last().cloned())
+        .flatten();
     match &matched {
         Some(m) => {
             ui.success(
@@ -577,14 +579,15 @@ fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> R
     }
     ui.status("Following the server log; Ctrl-C stops the server and removes it");
     ui.end_block();
-    let color = ctx.stderr_tty;
+    let color = ctx.style().color;
     let mut from = inst.log_offset;
     loop {
         client.logs(&inst.id, from, true, &mut |ev| {
+            let text = ev.text.trim_end_matches(['\n', '\r']);
             out.err(&if color {
-                ev.text.clone()
+                format!("{text}\n")
             } else {
-                strip_ansi(&ev.text)
+                format!("{}\n", strip_ansi(text))
             });
             from = Some(ev.next);
             Ok(true)

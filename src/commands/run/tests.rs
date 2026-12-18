@@ -61,7 +61,10 @@ fn runs_checks_and_cleans_up() {
     assert!(spawn["name"].as_str().unwrap().starts_with("box-"));
     assert!(spawn.get("metadata").is_none());
     let exec = &t.engine.seen_of("POST /v1/instances/")[0].body;
-    assert_eq!(exec, &json!({"line": "list", "expect": "players online"}));
+    assert_eq!(
+        exec,
+        &json!({"line": "list", "expect": "players online", "timeout_ms": 30000})
+    );
 
     // Again: the snapshot is a cache hit.
     let (code, _, err) = t.run(&args(&["--exec", "list"]));
@@ -169,6 +172,11 @@ fn a_plugin_failure_is_exit_12_and_removes_the_snapshot() {
     let (code, _, err) = t.run(&args(&["--exec", "list", "--allow-plugin-errors"]));
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("plugin problem(s)"));
+
+    // A cached snapshot is never removed: this run didn't build it.
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 12, "{err}");
+    assert_eq!(t.engine.snapshots().len(), 1, "the cached snapshot stays");
 }
 
 #[test]
