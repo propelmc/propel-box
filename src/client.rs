@@ -7,8 +7,13 @@
 //!   (`daemon_unreachable`); another version is `version_mismatch`.
 //! - **Errors are the engine's** (`{"error": {...}}`), put in `propel` terms with a hint for their
 //!   code ([`crate::engine::from_engine`], [`crate::engine::remedy`]).
-//! - **Features gate what isn't everywhere** ([`Client::require`]): `blobs` for local inputs,
-//!   `instances.metadata` for `--meta`. They come from `connect --json`, else `GET /v1/health`.
+//! - **Features gate what isn't everywhere** ([`Client::require`], [`Client::has`]): `blobs` for
+//!   local inputs, `instances.metadata` for `--meta`, `snapshots.wait_capacity` for a build that
+//!   waits for room itself. They come from `connect --json`, else `GET /v1/health`.
+//! - **A build's keepalives are not progress:** the engine repeats the latest phase without `msg`
+//!   every 2 s; [`Client::build`] passes on only events with a `msg`.
+//! - **`Retry-After`** of a `503` lands in the error's `details.retry_after_s` when the body
+//!   doesn't carry it, so a caller that waits reads one place.
 //! - A stop signal closes the connection, which cancels a build or spawn on the engine's side.
 
 use crate::api::{self, BuildEvent, ExecRequest, ExecResponse, Instance, LogEvent, Removed, Snapshot};
@@ -26,6 +31,8 @@ use std::time::Duration;
 pub const BLOBS: &str = "blobs";
 /// What `--meta` needs.
 pub const METADATA: &str = "instances.metadata";
+/// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
+pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
 
 /// The biggest JSON answer read whole.
 const JSON_LIMIT: u64 = 64 << 20;
@@ -89,9 +96,14 @@ impl<'c> Client<'c> {
         Ok(self.health(Duration::from_secs(60))?.features)
     }
 
+    /// Whether the runtime has `feature`.
+    pub fn has(&self, feature: &str) -> Result<bool> {
+        Ok(self.features()?.iter().any(|f| f == feature))
+    }
+
     /// Fails unless the runtime has `feature`, which `what` needs.
     pub fn require(&self, feature: &str, what: &str) -> Result<()> {
-        if self.features()?.iter().any(|f| f == feature) {
+        if self.has(feature)? {
             return Ok(());
         }
         Err(Error::new(
@@ -186,8 +198,12 @@ impl<'c> Client<'c> {
             return Ok(r);
         }
         let status = r.status;
+        let retry_after = r
+            .header("Retry-After")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|_| status == 503);
         let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
-        let e = match serde_json::from_slice::<api::ErrorBody>(&body) {
+        let mut e = match serde_json::from_slice::<api::ErrorBody>(&body) {
             Ok(b) => engine::from_engine(b.error),
             Err(_) => Error::new(
                 match status {
@@ -198,6 +214,14 @@ impl<'c> Client<'c> {
                 format!("The Propel runtime answered HTTP {status}"),
             ),
         };
+        if let Some(s) = retry_after
+            && e.details.get("retry_after_s").is_none()
+        {
+            if !e.details.is_object() {
+                *e.details = serde_json::json!({});
+            }
+            e.details["retry_after_s"] = s.into();
+        }
         Err(engine::remedy(e, self.ctx.os))
     }
 
@@ -258,11 +282,13 @@ impl<'c> Client<'c> {
         Ok(())
     }
 
-    /// Builds a snapshot (or finds it cached), streaming its phases to `progress`.
+    /// Builds a snapshot (or finds it cached), streaming each phase's messages to `progress`
+    /// (`phase`, `msg`); keepalives (a phase without `msg`) are not passed on. Waits for room only
+    /// as long as `body.wait_capacity_ms` says (a runtime with [`SNAPSHOT_WAIT`]).
     pub fn build(
         &self,
         body: &api::CreateSnapshotRequest,
-        progress: &mut dyn FnMut(&str, Option<&str>),
+        progress: &mut dyn FnMut(&str, &str),
     ) -> Result<Snapshot> {
         let bytes = serde_json::to_vec(body).map_err(|e| Error::internal(format!("encode request: {e}")))?;
         let req = Request::new("POST", "/v1/snapshots")
@@ -286,7 +312,11 @@ impl<'c> Client<'c> {
                 continue;
             }
             match serde_json::from_str::<BuildEvent>(&line) {
-                Ok(BuildEvent::Progress { phase, msg }) => progress(&phase, msg.as_deref()),
+                Ok(BuildEvent::Progress { phase, msg }) => {
+                    if let Some(m) = msg.as_deref().filter(|m| !m.trim().is_empty()) {
+                        progress(&phase, m);
+                    }
+                }
                 Ok(BuildEvent::Result { snapshot }) => return Ok(*snapshot),
                 Ok(BuildEvent::Error { error }) => {
                     return Err(engine::remedy(engine::from_engine(error), self.ctx.os));
@@ -600,11 +630,28 @@ mod tests {
             lock: None,
             origin: None,
             inputs: None,
+            wait_capacity_ms: None,
         };
-        let mut phases = Vec::new();
-        let s = c.build(&req, &mut |p, _| phases.push(p.to_owned())).unwrap();
+        let mut events = Vec::new();
+        let s = c
+            .build(&req, &mut |p, m| events.push(format!("{p}: {m}")))
+            .unwrap();
         assert_eq!(s.name.as_deref(), Some("box-x"));
-        assert!(phases.contains(&"boot".to_owned()));
+        assert!(events.contains(&"boot: booting the snapshot VM".to_owned()));
+        assert_eq!(events.len(), 6, "keepalives aren't passed on: {events:?}");
+        t.engine.script(
+            "POST /v1/snapshots",
+            Reply::stream(&[
+                r#"{"event":"progress","phase":"settle","msg":"settling 3 s"}"#,
+                r#"{"event":"progress","phase":"settle"}"#,
+                r#"{"event":"progress","phase":"settle","msg":" "}"#,
+                r#"{"event":"result","snapshot":{"id":"snp_1"}}"#,
+            ]),
+        );
+        let mut events = Vec::new();
+        c.build(&req, &mut |p, m| events.push(format!("{p}: {m}")))
+            .unwrap();
+        assert_eq!(events, ["settle: settling 3 s"]);
         t.engine.script(
             "POST /v1/snapshots",
             Reply::stream(&[
@@ -683,6 +730,43 @@ mod tests {
         assert_eq!(c.instance("i-1").unwrap_err().code, "not_found");
         assert!(c.sweep(true).unwrap().is_object());
         assert_eq!(c.delete_snapshot("nope", true).unwrap_err().code, "not_found");
+    }
+
+    #[test]
+    fn retry_after_lands_in_the_details() {
+        let t = TestEnv::new();
+        let ctx = t.ctx();
+        let c = Client::open(&ctx, &mut |_| {}).unwrap();
+        t.engine.script_once(
+            "GET /v1/snapshots",
+            Reply::status(503, "capacity_exhausted", "full").header("Retry-After", "7"),
+        );
+        let e = c.snapshots().unwrap_err();
+        assert_eq!(e.details["retry_after_s"], 7);
+        t.engine.script_once(
+            "GET /v1/snapshots",
+            Reply::error(
+                503,
+                "capacity_exhausted",
+                "full",
+                serde_json::json!({"retry_after_s": 2}),
+            )
+            .header("Retry-After", "9"),
+        );
+        assert_eq!(
+            c.snapshots().unwrap_err().details["retry_after_s"],
+            2,
+            "the body's own"
+        );
+        t.engine.script_once(
+            "GET /v1/snapshots",
+            Reply::status(409, "in_use", "busy").header("Retry-After", "9"),
+        );
+        assert!(
+            c.snapshots().unwrap_err().details.get("retry_after_s").is_none(),
+            "503s only"
+        );
+        assert!(c.has("blobs").unwrap() && !c.has(SNAPSHOT_WAIT).unwrap());
     }
 
     #[test]

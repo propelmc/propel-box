@@ -5,7 +5,9 @@
 //! into a [`Ctx`] whose stdout and stderr are buffers, so `run` is tested in-process.
 //!
 //! Routes behave like the engine's (`docs/api-v1.md`) as far as Propel Box can tell: a build
-//! with the same name is a cache hit, a spawn appends its snapshot's first-boot log (set with
+//! with the same name is a cache hit, its stream sends each phase with a `msg` and then a
+//! keepalive (the phase again without one), `wait_capacity_ms` is a field only a runtime with
+//! `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a spawn appends its snapshot's first-boot log (set with
 //! [`FakeEngine::set_boot_log`]) to the instance's log, `exec` answers from
 //! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
 //! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`].
@@ -24,8 +26,21 @@ use std::time::Duration;
 /// The fake runtime's API token.
 pub const TOKEN: &str = "test-token-0123456789";
 
+/// The fake runtime's features unless a test says otherwise.
+pub const FEATURES: [&str; 3] = ["blobs", "instances.metadata", "plugins.resolve"];
+
 /// `connect --json`'s answer.
 pub fn connect_json(endpoint: &str, token_file: Option<&str>, running: bool) -> String {
+    connect_json_with(endpoint, token_file, running, &FEATURES)
+}
+
+/// `connect --json`'s answer, with `features`.
+pub fn connect_json_with(
+    endpoint: &str,
+    token_file: Option<&str>,
+    running: bool,
+    features: &[&str],
+) -> String {
     json!({
         "api": 1,
         "running": running,
@@ -33,7 +48,7 @@ pub fn connect_json(endpoint: &str, token_file: Option<&str>, running: bool) -> 
         "token_file": token_file,
         "engine": {"version": "0.2.0", "build_id": "test"},
         "backend": "firecracker",
-        "features": ["blobs", "instances.metadata", "plugins.resolve"],
+        "features": features,
     })
     .to_string()
 }
@@ -47,6 +62,10 @@ pub struct Reply {
     pub api: Option<String>,
     /// Sent until the connection closes, without `Content-Length`.
     pub to_eof: bool,
+    /// A stream's lines go out this far apart (zero: at once).
+    pub pace: Duration,
+    /// More headers.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
@@ -57,6 +76,8 @@ impl Reply {
             content_type: "application/json",
             api: Some("1".into()),
             to_eof: false,
+            pace: Duration::ZERO,
+            headers: Vec::new(),
         }
     }
 
@@ -87,7 +108,21 @@ impl Reply {
             content_type: "application/x-ndjson",
             api: Some("1".into()),
             to_eof: true,
+            pace: Duration::ZERO,
+            headers: Vec::new(),
         }
+    }
+
+    /// The same answer with header `k: v`.
+    pub fn header(mut self, k: &str, v: &str) -> Reply {
+        self.headers.push((k.to_owned(), v.to_owned()));
+        self
+    }
+
+    /// The same stream, a line every `d` (a client that leaves ends it).
+    pub fn paced(mut self, d: Duration) -> Reply {
+        self.pace = d;
+        self
     }
 
     pub fn without_api(mut self) -> Reply {
@@ -139,9 +174,7 @@ impl FakeEngine {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = l.local_addr().expect("addr").port();
         let state = Arc::new(Mutex::new(State {
-            features: ["blobs", "instances.metadata", "plugins.resolve"]
-                .map(String::from)
-                .to_vec(),
+            features: FEATURES.map(String::from).to_vec(),
             boot_log: "[12:00:00 INFO]: Starting minecraft server\n[12:00:02 INFO]: Done (2.0s)! For help, type \"help\"\n".into(),
             ..State::default()
         }));
@@ -361,13 +394,23 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
     if let Some(a) = &reply.api {
         head.push_str(&format!("Propel-Api: {a}\r\n"));
     }
+    for (k, v) in &reply.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
     if !reply.to_eof {
         head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
     }
     head.push_str("\r\n");
     let _ = w.write_all(head.as_bytes());
-    if method != "HEAD" {
+    if method != "HEAD" && reply.pace.is_zero() {
         let _ = w.write_all(&reply.body);
+    } else if method != "HEAD" {
+        for l in reply.body.split_inclusive(|b| *b == b'\n') {
+            if w.write_all(l).and_then(|()| w.flush()).is_err() {
+                return;
+            }
+            std::thread::sleep(reply.pace);
+        }
     }
     let _ = w.flush();
 }
@@ -569,20 +612,21 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
 }
 
 fn build(s: &mut State, req: &Value) -> Reply {
-    if let Some(r) = strict(
-        req,
-        &[
-            "recipe",
-            "name",
-            "store",
-            "force",
-            "max_age_s",
-            "locked",
-            "lock",
-            "origin",
-            "inputs",
-        ],
-    ) {
+    let mut fields = vec![
+        "recipe",
+        "name",
+        "store",
+        "force",
+        "max_age_s",
+        "locked",
+        "lock",
+        "origin",
+        "inputs",
+    ];
+    if s.features.iter().any(|f| f == "snapshots.wait_capacity") {
+        fields.push("wait_capacity_ms");
+    }
+    if let Some(r) = strict(req, &fields) {
         return r;
     }
     if let Some(inputs) = req.get("inputs") {
@@ -649,21 +693,28 @@ fn build(s: &mut State, req: &Value) -> Reply {
     let (kind, version) = ty.split_once('@').unwrap_or((&ty, ""));
     let name = req["name"].as_str().unwrap_or("unnamed").to_owned();
     let force = req["force"].as_bool().unwrap_or(false);
-    let mut lines =
-        vec![json!({"event": "progress", "phase": "resolve", "msg": "resolving the recipe"}).to_string()];
+    // Each phase's message, then a keepalive: the phase again without one.
+    let mut lines = Vec::new();
+    let mut phase = |phase: &str, msg: &str| {
+        lines.push(json!({"event": "progress", "phase": phase, "msg": msg}).to_string());
+        lines.push(json!({"event": "progress", "phase": phase}).to_string());
+    };
+    phase("resolve", "resolving the recipe");
     if !force && let Some(found) = s.snapshots.iter().find(|x| x["name"] == name.as_str()) {
         let mut v = found.clone();
         v["cached"] = json!(true);
-        lines.push(json!({"event": "progress", "phase": "commit"}).to_string());
+        phase("commit", v["id"].as_str().unwrap_or(""));
         lines.push(json!({"event": "result", "snapshot": v}).to_string());
     } else {
         s.next += 1;
         let id = format!("snp_{:016x}", s.next);
         let v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
         s.snapshots.push(v.clone());
-        for phase in ["bake", "boot", "warmup", "snapshot", "commit"] {
-            lines.push(json!({"event": "progress", "phase": phase}).to_string());
-        }
+        phase("bake", "baking the server image");
+        phase("boot", "booting the snapshot VM");
+        phase("warmup", "warmup join");
+        phase("snapshot", "pause + snapshot/create");
+        phase("commit", &id);
         lines.push(json!({"event": "result", "snapshot": v}).to_string());
     }
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -868,6 +919,13 @@ impl TestEnv {
     pub fn engine_cli_default(&self) {
         let tf = self.token_file.display().to_string();
         self.engine_cli(0, &connect_json(&self.engine.url(), Some(&tf), true), "");
+    }
+
+    /// The runtime's features, as `connect --json` and `GET /v1/health` say them.
+    pub fn set_features(&self, f: &[&str]) {
+        self.engine.set_features(f);
+        let tf = self.token_file.display().to_string();
+        self.engine_cli(0, &connect_json_with(&self.engine.url(), Some(&tf), true, f), "");
     }
 
     pub fn engine_cli(&self, code: i32, stdout: &str, stderr: &str) {

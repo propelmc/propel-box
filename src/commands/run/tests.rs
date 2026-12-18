@@ -625,3 +625,154 @@ fn a_recipe_keeps_its_own_max_age() {
     let build = &t.engine.seen_of("POST /v1/snapshots")[0].body;
     assert!(build.get("max_age_s").is_none(), "{build}");
 }
+
+/// A build refused for room, as a runtime without `snapshots.wait_capacity` streams it.
+fn no_room(retry_after_s: u64) -> Reply {
+    let e = json!({"event": "error", "error": {"code": "capacity_exhausted",
+        "message": "capacity exhausted: memory: needs 4624 MiB, 1280 MiB available", "retryable": true,
+        "details": {"resource": "memory", "unit": "MiB", "need": 4624, "available": 1280,
+                    "retry_after_s": retry_after_s}}});
+    Reply::stream(&[
+        r#"{"event":"progress","phase":"resolve","msg":"resolving the recipe"}"#,
+        &e.to_string(),
+    ])
+}
+
+#[test]
+fn progress_shows_messages_never_keepalives() {
+    let t = TestEnv::new();
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("  boot: booting the snapshot VM\n"), "{err}");
+    for bare in ["resolve", "bake", "boot", "warmup", "snapshot", "commit"] {
+        assert!(!err.contains(&format!("  {bare}\n")), "a keepalive shown: {err}");
+    }
+    // Off a terminal, a line that repeats the one before is dropped.
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&[
+            r#"{"event":"progress","phase":"settle","msg":"settling 3 s"}"#,
+            r#"{"event":"progress","phase":"settle"}"#,
+            r#"{"event":"progress","phase":"settle","msg":"settling 3 s"}"#,
+            r#"{"event":"result","snapshot":{"id":"snp_0000000000000001","eligible":true}}"#,
+        ]),
+    );
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("settle: settling 3 s").count(), 1, "{err}");
+}
+
+#[test]
+fn a_keepalive_never_replaces_the_spinners_detail() {
+    let t = TestEnv::new();
+    let mut ctx = t.ctx();
+    ctx.stderr_tty = true;
+    let mut lines = vec![r#"{"event":"progress","phase":"settle","msg":"settling 3 s"}"#; 1];
+    lines.extend([r#"{"event":"progress","phase":"settle"}"#; 6]);
+    lines.push(r#"{"event":"result","snapshot":{"id":"snp_0000000000000001","eligible":true}}"#);
+    t.engine.add_snapshot("snp_0000000000000001", "box-x");
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&lines).paced(Duration::from_millis(50)),
+    );
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    let detail = |d: &str| format!("  \x1b[2m{d}\x1b[0m");
+    assert!(err.contains(&detail("settle: settling 3 s")), "{err:?}");
+    assert!(!err.contains(&detail("settle")), "{err:?}");
+}
+
+#[test]
+fn a_build_waits_for_room_where_the_runtime_can() {
+    let t = TestEnv::new();
+    let mut f = crate::testkit::FEATURES.to_vec();
+    f.push("snapshots.wait_capacity");
+    t.set_features(&f);
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "90s"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        t.engine.seen_of("POST /v1/snapshots")[0].body["wait_capacity_ms"],
+        90_000
+    );
+    assert_eq!(
+        t.engine.seen_of("POST /v1/instances")[0].body["wait_capacity_ms"],
+        90_000,
+        "the start waits afresh"
+    );
+    // 0: refused at once, so the field isn't sent.
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "0"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        t.engine.seen_of("POST /v1/snapshots")[1]
+            .body
+            .get("wait_capacity_ms")
+            .is_none()
+    );
+    // The runtime's own wait running out is its error, sent once.
+    t.engine.script("POST /v1/snapshots", no_room(1));
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 3);
+}
+
+#[test]
+fn a_build_refused_for_room_is_sent_again() {
+    let t = TestEnv::new();
+    t.engine.script_once("POST /v1/snapshots", no_room(0));
+    t.engine.script_once("POST /v1/snapshots", no_room(0));
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    let builds = t.engine.seen_of("POST /v1/snapshots");
+    assert_eq!(builds.len(), 3);
+    assert!(
+        builds.iter().all(|b| b.body.get("wait_capacity_ms").is_none()),
+        "an older runtime doesn't know it"
+    );
+    assert_eq!(
+        err.matches("waiting for room: needs 4624 MiB, 1280 MiB available")
+            .count(),
+        1,
+        "one status line: {err}"
+    );
+}
+
+#[test]
+fn a_build_waits_only_until_the_deadline() {
+    let t = TestEnv::new();
+    t.engine.script("POST /v1/snapshots", no_room(1));
+    let t0 = std::time::Instant::now();
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "300ms"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(t0.elapsed() >= Duration::from_millis(300));
+    assert!(err.contains("Waited 300ms for room to build"), "{err}");
+    assert!(
+        err.contains("propel box stop") || err.contains("memory"),
+        "the hint: {err}"
+    );
+    // retry_after_s 1, cut to the 300ms left: twice.
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 2);
+    assert!(t.engine.seen_of("POST /v1/instances").is_empty());
+
+    // 0: today's instant failure.
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "0"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        !err.contains("waiting for room") && !err.contains("Waited"),
+        "{err}"
+    );
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 3, "sent once");
+}
+
+#[test]
+fn a_stop_signal_ends_the_wait_for_room() {
+    let t = TestEnv::new();
+    t.engine.script("POST /v1/snapshots", no_room(1));
+    let ctx = t.ctx();
+    let h = stop_later(ctx.signal, 2, 200);
+    let t0 = std::time::Instant::now();
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list", "--wait-capacity", "30s"]));
+    h.join().unwrap();
+    assert_eq!(code, 130, "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(t.engine.seen_of("POST /v1/instances").is_empty());
+}

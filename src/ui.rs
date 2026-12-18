@@ -10,7 +10,8 @@
 //!   preceded by one blank line ([`Ui::end_block`] starts a new block); [`Ui::end_view`] prints
 //!   the one trailing blank line before the shell prompt.
 //! - [`Spinner`]: braille frames every 80 ms in cyan with the message dim, on a terminal only;
-//!   elsewhere status updates degrade to plain lines, without cursor control.
+//!   elsewhere status updates degrade to plain lines, without cursor control, and a line that
+//!   repeats the one before it is dropped (a log captured from CI reads as a list of changes).
 //! - `--quiet` drops the header, spinners and info lines and keeps warnings and errors;
 //!   `--json` prints nothing here (the command prints its one JSON object).
 //! - [`Ui::cancelled`] is propel-dev's `  ⚠  Cancelled`.
@@ -301,7 +302,8 @@ pub fn print_error(sink: &Sink, style: Style, json: bool, e: &Error) {
 
 enum SpinKind {
     Silent,
-    Plain(Sink, Style),
+    /// Lines; the last one printed, so an exact repeat is dropped.
+    Plain(Sink, Style, Mutex<Option<String>>),
     Live {
         stop: mpsc::Sender<()>,
         thread: JoinHandle<()>,
@@ -325,7 +327,7 @@ impl Spinner {
 
     fn plain(sink: Sink, style: Style) -> Spinner {
         Spinner {
-            kind: SpinKind::Plain(sink, style),
+            kind: SpinKind::Plain(sink, style, Mutex::new(None)),
         }
     }
 
@@ -364,7 +366,8 @@ impl Spinner {
         }
     }
 
-    /// Detail after the message (the engine's latest progress line).
+    /// Detail after the message (the engine's latest progress line); off a terminal, a line
+    /// unless it repeats the previous one.
     pub fn substatus(&self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
@@ -372,7 +375,13 @@ impl Spinner {
         }
         match &self.kind {
             SpinKind::Silent => {}
-            SpinKind::Plain(sink, style) => write(sink, &format!("{}\n", style.status(text))),
+            SpinKind::Plain(sink, style, last) => {
+                let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if last.as_deref() != Some(text) {
+                    write(sink, &format!("{}\n", style.status(text)));
+                    *last = Some(text.to_owned());
+                }
+            }
             SpinKind::Live { sub, .. } => {
                 let short: String = if text.chars().count() > SUBSTATUS_MAX {
                     text.chars()
@@ -532,9 +541,15 @@ mod tests {
         let sp = ui.spin("Installing");
         sp.substatus("step one");
         sp.substatus("  ");
+        sp.substatus("step one ");
+        sp.substatus("step two");
+        sp.substatus("step one");
         sp.finish();
         let t = text(&b);
-        assert_eq!(t, "\n  Installing\n  step one\n");
+        assert_eq!(
+            t, "\n  Installing\n  step one\n  step two\n  step one\n",
+            "an exact repeat of the line before is dropped"
+        );
         assert!(!t.contains('\r'));
     }
 
