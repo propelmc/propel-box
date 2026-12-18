@@ -1,7 +1,10 @@
 //! Stopping cleanly: `SIGINT` and `SIGTERM` (on Windows Ctrl-C, Ctrl-Break and a console close)
 //! only set [`SIGNAL`]; every blocking wait looks at it ([`crate::ctx::Ctx::stopped`]) every
 //! `Ctx::poll` and unwinds through the normal error path, so the instance is killed and a
-//! `--no-cache` snapshot removed before the process exits (exit 130 or 143).
+//! `--no-cache` snapshot removed before the process exits (exit 130 or 143). Windows ends a
+//! process whose console closes once its handler returns, so that handler waits (at most the
+//! 5 s Windows allows) until `main` says it is [`finished`]. Cleanup itself ignores further
+//! signals, and none of its requests may stay silent longer than 30 s (`client::CALM_IDLE`).
 //!
 //! An HTTP request in flight is abandoned by closing its connection: the engine cancels a build
 //! or a spawn whose client went away (`docs/api-v1.md` "Client disconnect cancels"). A
@@ -12,6 +15,14 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The signal number that asked us to stop; 0 until one did.
 pub static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Set once the program has cleaned up (`main`): a Windows console close waits for it.
+pub static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says the program has cleaned up and is about to exit.
+pub fn finished() {
+    DONE.store(true, Ordering::SeqCst);
+}
 
 pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
@@ -50,10 +61,19 @@ mod win {
     }
 
     const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
 
     unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
         let sig = if kind == CTRL_C_EVENT { SIGINT } else { SIGTERM };
         SIGNAL.store(sig, Ordering::SeqCst);
+        if kind > CTRL_BREAK_EVENT {
+            // A console close, logoff or shutdown ends the process when this returns (Windows
+            // allows about 5 s): wait here for the cleanup.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !DONE.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         // Handled: the process lives on to clean up.
         1
     }
@@ -114,6 +134,12 @@ mod tests {
         assert_eq!(SIGNAL.load(Ordering::SeqCst), SIGTERM);
         reset();
         assert_eq!(SIGNAL.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn finished_is_said_once_done() {
+        finished();
+        assert!(DONE.load(Ordering::SeqCst));
     }
 
     #[test]

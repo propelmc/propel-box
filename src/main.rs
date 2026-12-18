@@ -9,5 +9,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    ExitCode::from(propel_box::run(args, &ctx))
+    let code = propel_box::run(args, &ctx);
+    propel_box::signals::finished();
+    ExitCode::from(code)
 }

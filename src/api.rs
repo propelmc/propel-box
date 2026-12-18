@@ -86,11 +86,16 @@ pub struct ExecRequest {
 
 /// `POST /v1/snapshots/prune` (`PruneRequest`) as Propel Box sends it: keep every expired and
 /// stale snapshot (they may be someone else's), so the engine sweeps only what nothing uses
-/// (unreferenced blobs and images, leftovers, broken snapshots).
+/// (unreferenced blobs and images, leftovers, broken snapshots). `expired`/`stale: false` say the
+/// same to a daemon older than `keep_*`. A `dry_run` first shows whether that would touch a
+/// snapshot that isn't Propel Box's (`commands::cache`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PruneRequest {
     pub keep_expired: bool,
     pub keep_stale: bool,
+    pub expired: bool,
+    pub stale: bool,
+    pub dry_run: bool,
 }
 
 /// `{"server": {type, version, build}}` of a snapshot's `guest`.
@@ -110,12 +115,6 @@ pub struct Guest {
     pub server: GuestServer,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct SnapshotStats {
-    pub boot_to_ready_ms: Option<f64>,
-}
-
 /// A Snapshot (the manifest's fields flattened, plus the API's view).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -127,14 +126,19 @@ pub struct Snapshot {
     pub expires_at: Option<String>,
     pub max_age_s: Option<u64>,
     pub guest: Guest,
-    pub stats: SnapshotStats,
     pub eligible: bool,
     pub ineligible_reasons: Vec<IneligibleReason>,
     pub cached: bool,
-    pub hot_state: Option<String>,
     pub bytes: Option<u64>,
     /// A `broken` listing's reason.
     pub error: Option<String>,
+}
+
+impl Snapshot {
+    /// Whether a box can restore from it: `ready` (or a listing without a state) and eligible.
+    pub fn usable(&self) -> bool {
+        self.eligible && self.state.as_deref().is_none_or(|s| s == "ready")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -326,7 +330,6 @@ mod tests {
         assert!(!s.cached);
         assert_eq!(s.max_age_s, Some(604_800));
         assert_eq!(s.bytes, Some(2_147_530_954));
-        assert_eq!(s.stats.boot_to_ready_ms, Some(12382.413));
     }
 
     #[test]

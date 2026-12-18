@@ -197,6 +197,7 @@ impl Stream {
             }
         };
         s.set_read_timeout(Some(poll))?;
+        s.set_write_timeout(Some(poll))?;
         Ok(s)
     }
 
@@ -205,6 +206,14 @@ impl Stream {
             Stream::Tcp(s) => s.set_read_timeout(d),
             #[cfg(unix)]
             Stream::Unix(s) => s.set_read_timeout(d),
+        }
+    }
+
+    fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_write_timeout(d),
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_write_timeout(d),
         }
     }
 }
@@ -241,7 +250,8 @@ impl Write for Stream {
 const STOPPED: &str = "propel-box: stopped";
 const IDLE: &str = "propel-box: idle";
 
-/// A stream whose reads wait in `poll` slices, looking at the signal in between.
+/// A stream whose reads and writes wait in `poll` slices, looking at the signal in between, and
+/// give up after `idle` without progress (an upload to a runtime that stopped reading too).
 struct Patient {
     inner: Stream,
     waiter: Waiter,
@@ -269,6 +279,33 @@ impl Read for Patient {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+impl Write for Patient {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            if self.waiter.signal.load(Ordering::SeqCst) != 0 {
+                return Err(io::Error::other(STOPPED));
+            }
+            match self.inner.write(buf) {
+                Ok(n) => {
+                    self.last = Instant::now();
+                    return Ok(n);
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if self.last.elapsed() >= self.idle {
+                        return Err(io::Error::other(IDLE));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -332,6 +369,9 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     body: BufReader<Box<dyn Read + Send>>,
+    /// What its reads wait for, to say why one failed.
+    waiter: Waiter,
+    idle: Duration,
 }
 
 impl std::fmt::Debug for Response {
@@ -358,7 +398,7 @@ impl Response {
         (&mut self.body)
             .take(limit + 1)
             .read_to_end(&mut out)
-            .map_err(classify)?;
+            .map_err(|e| classify(e, self.waiter, self.idle))?;
         if out.len() as u64 > limit {
             return Err(Failure::Io(io::Error::other(format!(
                 "the answer is larger than {limit} bytes"
@@ -370,7 +410,10 @@ impl Response {
     /// The next line of the body (`None` at its end), without its line break.
     pub fn line(&mut self) -> Result<Option<String>, Failure> {
         let mut buf = Vec::new();
-        let n = self.body.read_until(b'\n', &mut buf).map_err(classify)?;
+        let n = self
+            .body
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| classify(e, self.waiter, self.idle))?;
         if n == 0 {
             return Ok(None);
         }
@@ -381,11 +424,12 @@ impl Response {
     }
 }
 
-/// A read error as a [`Failure`]: our own stop and idle markers, or I/O.
-fn classify(e: io::Error) -> Failure {
+/// A read or write error as a [`Failure`]: our own stop and idle markers (the signal, `idle`), or
+/// I/O.
+fn classify(e: io::Error, w: Waiter, idle: Duration) -> Failure {
     match e.to_string().as_str() {
-        STOPPED => Failure::Stopped(0),
-        IDLE => Failure::Idle(Duration::ZERO),
+        STOPPED => Failure::Stopped(w.signal.load(Ordering::SeqCst)),
+        IDLE => Failure::Idle(idle),
         _ => Failure::Io(e),
     }
 }
@@ -401,7 +445,7 @@ pub fn send(
     if w.signal.load(Ordering::SeqCst) != 0 {
         return Err(stopped());
     }
-    let mut stream = Stream::connect(endpoint, w.poll).map_err(Failure::Connect)?;
+    let stream = Stream::connect(endpoint, w.poll).map_err(Failure::Connect)?;
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: propel-box/{}\r\n",
         req.method,
@@ -424,7 +468,7 @@ pub fn send(
         head.push_str(&format!("Content-Length: {len}\r\n"));
     }
     head.push_str("\r\n");
-    let write = |s: &mut Stream| -> io::Result<()> {
+    let write = |s: &mut Patient| -> io::Result<()> {
         s.write_all(head.as_bytes())?;
         match req.body {
             Body::Empty => {}
@@ -442,20 +486,15 @@ pub fn send(
         }
         s.flush()
     };
-    write(&mut stream).map_err(Failure::Io)?;
-    stream.set_read_timeout(Some(w.poll)).map_err(Failure::Io)?;
-    let patient = Patient {
+    let mut patient = Patient {
         inner: stream,
         waiter: w,
         idle: req.idle,
         last: Instant::now(),
     };
+    let fail = |e: io::Error| classify(e, w, req.idle);
+    write(&mut patient).map_err(fail)?;
     let mut r = BufReader::new(patient);
-    let fail = |e: io::Error| match classify(e) {
-        Failure::Stopped(_) => stopped(),
-        Failure::Idle(_) => Failure::Idle(req.idle),
-        f => f,
-    };
     let mut status_line = String::new();
     r.read_line(&mut status_line).map_err(fail)?;
     let mut parts = status_line.split_whitespace();
@@ -509,6 +548,8 @@ pub fn send(
         status,
         headers,
         body: BufReader::new(body),
+        waiter: w,
+        idle: req.idle,
     })
 }
 
@@ -765,8 +806,45 @@ mod tests {
         assert!(matches!(r.line(), Err(Failure::Stopped(_))));
         SIG.store(0, Ordering::SeqCst);
         h.join().unwrap();
-        let idle = classify(io::Error::other(IDLE));
-        assert!(matches!(idle, Failure::Idle(_)));
+        let idle = classify(io::Error::other(IDLE), w, Duration::from_secs(7));
+        assert!(matches!(idle, Failure::Idle(d) if d.as_secs() == 7));
+    }
+
+    #[test]
+    fn an_upload_nobody_reads_stops_on_a_signal_or_idles() {
+        static SIG: AtomicI32 = AtomicI32::new(0);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let e = Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: l.local_addr().unwrap().port(),
+        };
+        // Accepts, never reads.
+        let h = std::thread::spawn(move || {
+            let a = l.accept().unwrap();
+            let b = l.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            drop((a, b));
+        });
+        let big = vec![0u8; 64 << 20];
+        let w = Waiter {
+            signal: &SIG,
+            poll: Duration::from_millis(20),
+        };
+        let stop = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            SIG.store(15, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let r = send(&e, None, &Request::new("POST", "/").body(Body::Bytes(&big)), w);
+        assert!(matches!(r, Err(Failure::Stopped(15))), "{r:?}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        stop.join().unwrap();
+        SIG.store(0, Ordering::SeqCst);
+        let req = Request::new("POST", "/")
+            .body(Body::Bytes(&big))
+            .idle(Duration::from_millis(200));
+        assert!(matches!(send(&e, None, &req, w), Err(Failure::Idle(d)) if d.as_millis() == 200));
+        h.join().unwrap();
     }
 
     #[cfg(unix)]

@@ -192,7 +192,7 @@ pub struct StopArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct PruneArgs {
-    /// Keep the N newest box snapshots
+    /// Keep the N newest usable box snapshots of each server
     #[arg(long, value_name = "N")]
     pub keep: Option<usize>,
     /// Remove box snapshots older than this (default: only expired ones)

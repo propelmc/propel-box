@@ -25,6 +25,9 @@ use std::time::Duration;
 /// The biggest JSON answer read whole.
 const JSON_LIMIT: u64 = 64 << 20;
 
+/// The longest a cleanup request's answer may stay silent.
+const CALM_IDLE: Duration = Duration::from_secs(30);
+
 /// How long a snapshot's removal waits for a busy store.
 const STORE_WAIT: Duration = Duration::from_secs(60);
 
@@ -95,7 +98,16 @@ impl<'c> Client<'c> {
     }
 
     /// Sends `req`: an answer with `Propel-Api: 1` whose status is below 400, else the error.
+    /// Once calm (cleaning up), no answer may stay silent longer than [`CALM_IDLE`]: a stop
+    /// signal no longer cuts it short, so a hung runtime mustn't hold the exit for minutes.
     pub fn send(&self, req: &Request<'_>) -> Result<Response> {
+        let calm;
+        let req = if self.calm.get() && req.idle > CALM_IDLE {
+            calm = req.clone().idle(CALM_IDLE);
+            &calm
+        } else {
+            req
+        };
         let mut retried = false;
         loop {
             let (endpoint, token) = {
@@ -283,7 +295,19 @@ impl<'c> Client<'c> {
                 Ok(BuildEvent::Error { error }) => {
                     return Err(engine::remedy(engine::from_engine(error), self.ctx.os));
                 }
-                Err(_) => {} // an event a newer engine sends
+                Err(e) => {
+                    // An event a newer engine sends is skipped; one of ours we can't read is not.
+                    let kind = serde_json::from_str::<serde_json::Value>(&line)
+                        .ok()
+                        .and_then(|v| v["event"].as_str().map(str::to_owned));
+                    if matches!(kind.as_deref(), Some("progress" | "result" | "error")) {
+                        return Err(Error::internal(format!(
+                            "The Propel runtime's build {} isn't understood: {e}",
+                            kind.unwrap_or_default()
+                        ))
+                        .with_hint(engine::UPDATE));
+                    }
+                }
             }
         }
         Err(
@@ -323,14 +347,18 @@ impl<'c> Client<'c> {
         }
     }
 
-    /// Sweeps store files nothing references; every snapshot that is usable stays.
-    pub fn sweep(&self) -> Result<serde_json::Value> {
+    /// Sweeps store files nothing references; every snapshot that is usable stays. `dry_run`:
+    /// only what it would remove (the prune report).
+    pub fn sweep(&self, dry_run: bool) -> Result<serde_json::Value> {
         self.json(
             "POST",
             "/v1/snapshots/prune",
             Some(&api::PruneRequest {
                 keep_expired: true,
                 keep_stale: true,
+                expired: false,
+                stale: false,
+                dry_run,
             }),
         )
     }
@@ -589,13 +617,28 @@ mod tests {
         assert!(phases.contains(&"boot".to_owned()));
         t.engine.script(
             "POST /v1/snapshots",
-            Reply::stream(&[r#"{"event":"progress","phase":"resolve"}"#, "junk", ""]),
+            Reply::stream(&[
+                r#"{"event":"progress","phase":"resolve"}"#,
+                "junk",
+                r#"{"event":"later","x":1}"#,
+                "",
+            ]),
         );
         assert!(
             c.build(&req, &mut |_, _| {})
                 .unwrap_err()
                 .message
                 .contains("without a result")
+        );
+        t.engine.script(
+            "POST /v1/snapshots",
+            Reply::stream(&[r#"{"event":"result","snapshot":7}"#]),
+        );
+        let e = c.build(&req, &mut |_, _| {}).unwrap_err();
+        assert!(
+            e.message.contains("build result isn't understood"),
+            "{}",
+            e.message
         );
         t.engine.script(
             "POST /v1/snapshots",
@@ -649,7 +692,7 @@ mod tests {
         c.kill("i-1").unwrap();
         c.kill("i-1").unwrap();
         assert_eq!(c.instance("i-1").unwrap_err().code, "not_found");
-        assert!(c.sweep().unwrap().is_object());
+        assert!(c.sweep(true).unwrap().is_object());
         assert_eq!(c.delete_snapshot("nope", true).unwrap_err().code, "not_found");
     }
 

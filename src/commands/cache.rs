@@ -1,17 +1,21 @@
 //! The box cache: `propel box ls` and `propel box prune`.
 //!
-//! Propel Box's snapshots are the runtime's snapshots named `box-…` (`recipe.rs`); each lives a
-//! day (`max_age_s` 86400) unless used again. `ls` lists them and the running boxes (on stdout:
-//! it's what was asked for). `prune` removes box snapshots, never one a live instance restores
-//! from and never anyone else's:
+//! Propel Box's snapshots are the runtime's snapshots named `box-…` (`recipe.rs`); each expires a
+//! day after it was built (`max_age_s` 86400; using it doesn't extend that). `ls` lists them and
+//! the boxes, exited ones too (on stdout: it's what was asked for). `prune` removes box
+//! snapshots, never one a live instance restores from and never anyone else's:
 //!
 //! - by default the ones that can't be restored any more (expired, or ineligible on this host);
 //! - `--max-age DUR`: also those created longer ago than that;
-//! - `--keep N`: also all but the N newest;
+//! - `--keep N`: also all but the N newest usable ones of each server (`box-<server>-<tag>`,
+//!   so a rebuild loop keeps its latest N and a server matrix keeps N of each);
 //! - `--all`: every one.
 //!
-//! Each goes by `DELETE /v1/snapshots/{id}`; then the runtime sweeps what nothing references any
-//! more (uploaded blobs, images), keeping every usable snapshot (`api::PruneRequest`).
+//! Each goes by `DELETE /v1/snapshots/{id}`. Then the runtime sweeps what nothing references any
+//! more (images, uploaded blobs), keeping every usable snapshot (`api::PruneRequest`), but only
+//! when a dry run of it removes no snapshot Propel Box didn't make (the sweep also takes other
+//! tools' broken, invalid or lost ones): otherwise it is skipped with a warning. The sweep also
+//! drops blobs uploaded for a build that hasn't started yet, so prune when no box is starting.
 
 use super::{Out, PREFIX, is_box};
 use crate::api::Snapshot;
@@ -155,7 +159,7 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
         for s in &snapshots {
             let status = if in_use(s) {
                 "in use"
-            } else if s.eligible {
+            } else if s.usable() {
                 "ready"
             } else {
                 "unusable"
@@ -175,6 +179,11 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
     Ok(exit::PASS)
 }
 
+/// The server a box snapshot is of: its name without the trailing `-<tag>`.
+fn server_of(name: &str) -> String {
+    name.rsplit_once('-').map_or(name, |(s, _)| s).to_owned()
+}
+
 /// `propel box prune`.
 pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
     let max_age = a.max_age.as_deref().map(units::parse_duration).transpose()?;
@@ -183,22 +192,29 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
     let live: Vec<String> = client.instances(false)?.into_iter().map(|i| i.snapshot).collect();
     let mut snaps: Vec<Snapshot> = client.snapshots()?.into_iter().filter(is_box_snapshot).collect();
     snaps.sort_by_key(|s| std::cmp::Reverse(s.created_at.as_deref().and_then(epoch).unwrap_or(0)));
+    let ours: Vec<String> = snaps.iter().map(|s| s.id.clone()).collect();
     let now = now();
     let mut removed = Vec::new();
     let mut kept = Vec::new();
     let mut freed = 0u64;
-    for (rank, s) in snaps.iter().enumerate() {
+    // Usable snapshots kept so far, per server.
+    let mut newest: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in &snaps {
         let age = s.created_at.as_deref().and_then(epoch).map(|c| now - c);
         let reason = if a.all {
             Some("all")
-        } else if !s.eligible || s.state.as_deref().is_some_and(|st| st != "ready") {
+        } else if !s.usable() {
             Some("unusable")
         } else if max_age
             .is_some_and(|m| age.is_some_and(|age| age > i64::try_from(m.as_secs()).unwrap_or(i64::MAX)))
         {
             Some("max_age")
-        } else if a.keep.is_some_and(|k| rank >= k) {
-            Some("keep")
+        } else if let Some(k) = a.keep {
+            let n = newest
+                .entry(server_of(s.name.as_deref().unwrap_or("")))
+                .or_default();
+            *n += 1;
+            (*n > k).then_some("keep")
         } else {
             None
         };
@@ -222,8 +238,27 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
         }
     }
     let mut warnings = Vec::new();
-    match client.sweep() {
-        Ok(v) => freed += v["freed_bytes"].as_u64().unwrap_or(0),
+    match client.sweep(true) {
+        Ok(plan) => {
+            // A report entry naming a snapshot (not a store path) that isn't ours.
+            let foreign = plan["details"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d["what"].as_str())
+                .filter(|w| !w.contains('/') && !ours.iter().any(|o| o == w))
+                .count();
+            if foreign > 0 {
+                warnings.push(format!(
+                    "Skipped the runtime's sweep: it would also remove {foreign} snapshot(s) Propel Box didn't make"
+                ));
+            } else {
+                match client.sweep(false) {
+                    Ok(v) => freed += v["freed_bytes"].as_u64().unwrap_or(0),
+                    Err(e) => warnings.push(format!("The runtime's own sweep didn't run: {}", e.message)),
+                }
+            }
+        }
         Err(e) => warnings.push(format!("The runtime's own sweep didn't run: {}", e.message)),
     }
     if out.json {
@@ -315,7 +350,9 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(v["removed"].as_array().unwrap().is_empty());
         let sweep = t.engine.seen_of("POST /v1/snapshots/prune");
-        assert_eq!(sweep[0].body, json!({"keep_expired": true, "keep_stale": true}));
+        let body = |dry: bool| json!({"keep_expired": true, "keep_stale": true, "expired": false, "stale": false, "dry_run": dry});
+        assert_eq!(sweep[0].body, body(true), "a dry run first");
+        assert_eq!(sweep[1].body, body(false));
         // --keep 0 would leave none; in use stays.
         let (code, _, err) = t.run(&["prune", "--all"]);
         assert_eq!(code, 0);
@@ -353,6 +390,66 @@ mod tests {
         assert_eq!(v["removed"].as_array().unwrap().len(), 1);
         assert_eq!(v["removed"][0]["reason"], "max_age");
         assert_eq!(t.run(&["prune", "--max-age", "soon"]).0, 14);
+    }
+
+    #[test]
+    fn keep_counts_usable_snapshots_of_each_server() {
+        let t = TestEnv::new();
+        for (id, name) in [
+            ("snp_1", "box-paper-1.21.4-aaaa0001"),
+            ("snp_2", "box-paper-1.21.4-aaaa0002"),
+            ("snp_3", "box-paper-1.21.4-aaaa0003"),
+            ("snp_4", "box-purpur-26.2-bbbb0001"),
+        ] {
+            t.engine.add_snapshot(id, name);
+        }
+        let mut snaps = t.engine.snapshots();
+        for (i, at) in ["04", "03", "02", "01"].iter().enumerate() {
+            snaps[i]["created_at"] = json!(format!("2026-01-{at}T00:00:00Z"));
+        }
+        // The newest paper one can't be restored: it doesn't count towards --keep.
+        snaps[0]["eligible"] = json!(false);
+        t.engine
+            .script("GET /v1/snapshots", Reply::json(200, &Value::Array(snaps)));
+        let (code, out, _) = t.run(&["prune", "--keep", "1", "--json"]);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let removed: Vec<_> = v["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["id"].as_str().unwrap(), r["reason"].as_str().unwrap()))
+            .collect();
+        assert_eq!(removed, [("snp_1", "unusable"), ("snp_3", "keep")]);
+    }
+
+    #[test]
+    fn the_sweep_is_skipped_when_it_would_touch_another_snapshot() {
+        let t = TestEnv::new();
+        t.engine.add_snapshot("snp_1", "box-a");
+        t.engine.script(
+            "POST /v1/snapshots/prune",
+            Reply::json(
+                200,
+                &json!({"removed": ["snp_9", "images/x"], "freed_bytes": 5, "dry_run": true,
+                        "details": [{"what": "snp_9", "reason": "invalid", "bytes": 1},
+                                    {"what": "images/x", "reason": "unreferenced", "bytes": 4}]}),
+            ),
+        );
+        let (code, out, _) = t.run(&["prune", "--json"]);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            v["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("1 snapshot(s) Propel Box didn't make")
+        );
+        assert_eq!(
+            t.engine.seen_of("POST /v1/snapshots/prune").len(),
+            1,
+            "only the dry run"
+        );
     }
 
     #[test]
