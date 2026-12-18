@@ -1237,7 +1237,8 @@ mod tests {
         merge(&mut v, &json!({"a": {"c": 3, "e": {"f": 4}}, "d": [2]}));
         assert_eq!(v, json!({"a": {"b": 1, "c": 3, "e": {"f": 4}}, "d": [2]}));
         let at = |s: u64, n: u32| rfc3339(std::time::UNIX_EPOCH + Duration::new(s, n));
-        assert_eq!(at(1_797_588_000, 5), "2026-12-18T10:00:00.000000005Z");
+        // Nanoseconds Windows can hold too (its clock counts in 100 ns).
+        assert_eq!(at(1_797_588_000, 123_456_700), "2026-12-18T10:00:00.123456700Z");
         assert_eq!(at(951_782_400, 0), "2000-02-29T00:00:00.000000000Z");
         assert_eq!(at(0, 0), "1970-01-01T00:00:00.000000000Z");
         let now = std::time::SystemTime::now();
