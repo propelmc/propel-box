@@ -3,9 +3,17 @@
 //! `-- <COMMAND>`, or follow its log; and always clean up.
 //!
 //! **The steps:** recipe ([`crate::recipe`]) → find the runtime → upload host inputs
-//! ([`crate::inputs`]) → build or find the snapshot (`POST /v1/snapshots`, streamed) → restore
-//! (`POST /v1/instances`, named before it is sent, so a cancelled spawn can still be removed) →
-//! scan the log for plugin failures ([`crate::logscan`]) → work → clean up.
+//! ([`crate::inputs`]) → build or find the snapshot (`POST /v1/snapshots`, streamed; its
+//! phases' messages under the spinner, keepalives never) → restore (`POST /v1/instances`, named
+//! before it is sent, so a cancelled spawn can still be removed) → scan the log for plugin
+//! failures ([`crate::logscan`]) → work → clean up.
+//!
+//! **Waiting for room:** `--wait-capacity` bounds the build's wait and then, afresh, the restore's
+//! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
+//! one refuses it at once (`capacity_exhausted`), so it is sent again after the error's
+//! `retry_after_s` until the time is up, the spinner saying what it waits for (off a terminal one
+//! line, and not again what a refused attempt already said). Running out says how long it
+//! waited. `0` never waits.
 //!
 //! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
 //! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
@@ -195,13 +203,9 @@ impl<'c> Session<'c> {
             lock: built.lock.clone(),
             origin: built.origin.clone(),
             inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
+            wait_capacity_ms: None,
         };
-        let snap = client.build(&req, &mut |phase, msg| {
-            sp.substatus(&match msg {
-                Some(m) => format!("{phase}: {m}"),
-                None => phase.to_owned(),
-            });
-        });
+        let snap = build_snapshot(ctx, client, req, self.plan.wait_capacity, &sp);
         sp.finish();
         self.built = Some(built);
         let snap = snap.map_err(|e| self.build_failure(e))?;
@@ -241,13 +245,14 @@ impl<'c> Session<'c> {
             // someone else's live instance.
             self.instance_name = None;
         }
+        let wait = self.plan.wait_capacity;
         let inst = inst.map_err(|e| {
             if e.code == code::NAME_CONFLICT {
                 e.with_hint(format!(
                     "'propel box stop {name}' first, or choose another --label"
                 ))
             } else {
-                e
+                out_of_room(e, wait, "start the server")
             }
         })?;
         let restore = inst
@@ -351,6 +356,68 @@ impl<'c> Session<'c> {
             ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
         }
     }
+}
+
+/// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc).
+fn build_snapshot(
+    ctx: &crate::ctx::Ctx,
+    client: &Client<'_>,
+    mut req: api::CreateSnapshotRequest,
+    wait: Duration,
+    sp: &ui::Spinner,
+) -> Result<Snapshot> {
+    let native = !wait.is_zero() && client.has(crate::client::SNAPSHOT_WAIT)?;
+    req.wait_capacity_ms = native.then(|| units::millis(wait));
+    let deadline = Instant::now().checked_add(wait);
+    let mut waited = false;
+    loop {
+        // Off a terminal, the spinner drops what a refused attempt already printed.
+        let r = client.build(&req, &mut |phase, msg| sp.substatus(&format!("{phase}: {msg}")));
+        let e = match r {
+            Err(e) if !native && e.code == code::CAPACITY_EXHAUSTED => e,
+            r => return r.map_err(|e| out_of_room(e, wait, "build")),
+        };
+        let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            return Err(out_of_room(e, wait, "build"));
+        }
+        // One line off a terminal; on one, the latest numbers.
+        if !waited || sp.animated() {
+            sp.substatus(&waiting_for(&e));
+            waited = true;
+        }
+        ctx.pause(retry_after(&e).max(ctx.poll).min(left))?;
+    }
+}
+
+/// A `capacity_exhausted` after waiting `wait` to `what` (`build`, `start`) says so.
+fn out_of_room(e: Error, wait: Duration, what: &str) -> Error {
+    if e.code != code::CAPACITY_EXHAUSTED || wait.is_zero() {
+        return e;
+    }
+    e.with_detail(format!(
+        "Waited {} for room to {what}",
+        units::human_duration(wait)
+    ))
+}
+
+/// What a `capacity_exhausted` build waits for: `waiting for room: needs 4624 MiB, 1280 MiB
+/// available`.
+fn waiting_for(e: &Error) -> String {
+    let d = &e.details;
+    let unit = d["unit"].as_str().map_or(String::new(), |u| format!(" {u}"));
+    match (d["need"].as_u64(), d["available"].as_u64()) {
+        (Some(need), Some(avail)) => {
+            format!("waiting for room: needs {need}{unit}, {avail}{unit} available")
+        }
+        _ => "waiting for room".to_owned(),
+    }
+}
+
+/// How long the runtime asks to wait before asking again (`details.retry_after_s`, which a 503's
+/// `Retry-After` fills in; 1 s when neither says).
+fn retry_after(e: &Error) -> Duration {
+    Duration::from_secs(e.details["retry_after_s"].as_u64().unwrap_or(1))
 }
 
 /// Whether a recipe sets `snapshot.max_age`.

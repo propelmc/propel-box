@@ -32,6 +32,10 @@ pub struct CreateSnapshotRequest {
     pub origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inputs: Option<UploadedInputs>,
+    /// How long the build may queue for room (absent or `0`: refused at once with
+    /// `capacity_exhausted`). Only a runtime with `snapshots.wait_capacity` knows the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_capacity_ms: Option<u64>,
 }
 
 /// A recipe's local inputs, uploaded as blobs (`UploadedInputs`): array indexes (as JSON object
@@ -391,6 +395,7 @@ mod tests {
             lock: None,
             origin: None,
             inputs: Some(inputs),
+            wait_capacity_ms: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(
@@ -398,6 +403,12 @@ mod tests {
             serde_json::json!({"recipe": "[server]\n", "name": "box-x", "store": "memory", "force": true,
                 "max_age_s": 86400, "inputs": {"plugins": {"2": [{"name": "A.jar", "sha256": "ab"}]}, "world": "cd"}})
         );
+        let w = CreateSnapshotRequest {
+            wait_capacity_ms: Some(5000),
+            inputs: None,
+            ..r
+        };
+        assert_eq!(serde_json::to_value(&w).unwrap()["wait_capacity_ms"], 5000);
         let i = CreateInstanceRequest {
             snapshot: "snp_1".into(),
             name: "b".into(),

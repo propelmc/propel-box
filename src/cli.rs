@@ -112,7 +112,7 @@ pub struct ServerArgs {
     /// The box's name (default: box-<random>)
     #[arg(long, value_name = "NAME")]
     pub label: Option<String>,
-    /// How long to wait for room for the server
+    /// How long to wait for room to build the snapshot, and again to start the server (0: fail at once)
     #[arg(long, value_name = "DURATION", default_value = "60s")]
     pub wait_capacity: String,
     /// Go on when a plugin fails to load or enable

@@ -28,7 +28,7 @@ m=$d/module.json
 [ "$(jq -r '.targets["x86_64-pc-windows-msvc"].file' "$m")" = propel-box-1.2.3-x86_64-pc-windows-msvc.zip ] || fail "windows file"
 [ "$(jq -r '.targets["x86_64-unknown-linux-musl"].entry // "none"' "$m")" = none ] || fail "linux entry override"
 (cd "$d" && sha256sum -c --quiet SHA256SUMS) || fail "SHA256SUMS"
-[ "$(wc -l < "$d/SHA256SUMS")" = 4 ] || fail "SHA256SUMS lines"
+[ "$(($(wc -l < "$d/SHA256SUMS")))" = 4 ] || fail "SHA256SUMS lines" # BSD wc pads the count
 
 echo stray > "$d/propel-box-1.2.3-riscv64gc-unknown-linux-gnu.tar.gz"
 scripts/module-manifest.sh "$d" 1.2.3 2> /dev/null && fail "an archive of another target passed"

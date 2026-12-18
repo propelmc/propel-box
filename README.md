@@ -41,7 +41,7 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--no-cache` | build a fresh snapshot, and remove it afterwards |
 | `--keep-on-fail` | leave a failed server (and its snapshot) for a look |
 | `--label NAME` | the server's name |
-| `--wait-capacity DUR` | how long to wait for room (default `60s`) |
+| `--wait-capacity DUR` | how long to wait for room to build the snapshot, and again to start the server (default `60s`; `0` fails at once) |
 | `--allow-plugin-errors` | go on when a plugin fails to load or enable |
 | `--json` | one JSON object on stdout (on stderr when a `COMMAND` owns stdout) |
 

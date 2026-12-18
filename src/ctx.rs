@@ -281,6 +281,21 @@ impl Ctx {
         }
     }
 
+    /// Sleeps `d` in steps of [`Ctx::poll`]; a stop signal cuts it short (`cancelled`).
+    pub fn pause(&self, d: Duration) -> crate::error::Result<()> {
+        let until = Instant::now().checked_add(d);
+        loop {
+            if let Some(sig) = self.stopped() {
+                return Err(crate::error::Error::cancelled(sig));
+            }
+            let left = until.map_or(self.poll, |u| u.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(self.poll));
+        }
+    }
+
     /// Colors for stderr: a terminal, and `NO_COLOR` unset or empty.
     pub fn style(&self) -> Style {
         Style {
@@ -296,6 +311,18 @@ impl Ctx {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pause_ends_on_time_or_on_a_signal() {
+        let t = crate::testkit::TestEnv::new();
+        let ctx = t.ctx();
+        let t0 = std::time::Instant::now();
+        ctx.pause(std::time::Duration::from_millis(30)).unwrap();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(30));
+        ctx.signal.store(15, std::sync::atomic::Ordering::SeqCst);
+        let e = ctx.pause(std::time::Duration::MAX).unwrap_err();
+        assert_eq!(e.exit_code(), 143);
+    }
+
     #[test]
     fn names_are_case_insensitive_on_windows_only() {
         let mut e = super::Env::from_pairs([("Path", "/bin")]);
