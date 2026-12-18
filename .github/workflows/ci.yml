@@ -1,0 +1,137 @@
+# Every push and pull request: the checks scripts/pre-push.sh runs locally, on Linux, macOS and
+# Windows, plus the static musl build, the coverage gate and a pull request's title.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: scripts/privacy-check.sh
+      - name: commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BASE" ] && [ "$BASE" != 0000000000000000000000000000000000000000 ] && git cat-file -e "$BASE^{commit}" 2> /dev/null; then
+            scripts/privacy-check.sh --commits "$BASE..HEAD"
+          else
+            scripts/privacy-check.sh --commits HEAD
+          fi
+
+  pr-title:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      # The title becomes the squash commit's subject: a Conventional Commit (AGENTS.md).
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: scripts/check-commit-msg.sh --title "$TITLE"
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+      # bash -n, shellcheck (preinstalled on the runner), the commit-msg and module-manifest tests.
+      - run: scripts/pre-push.sh --shell-only --strict
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Unit tests against the fake runtime, and the built binary end to end.
+      - run: cargo test --locked
+
+  # The release build of the Linux targets: static, and runs anywhere.
+  musl:
+    name: musl (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+      - name: statically linked
+        run: |
+          set -euo pipefail
+          bin=target/${{ matrix.target }}/release/propel-box
+          file "$bin" | tee "$RUNNER_TEMP/file.txt"
+          grep -Eq 'statically linked|static-pie linked' "$RUNNER_TEMP/file.txt"
+          ls -l "$bin"
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            "$bin" --version
+            # The doctor answers in its schema even with no runtime installed (exit 1: it failed).
+            PATH=/nonexistent "$bin" --doctor --json | tee "$RUNNER_TEMP/doctor.json" || true
+            jq -e '.checks | length > 0 and all(.status | IN("pass", "warn", "fail", "skip"))' "$RUNNER_TEMP/doctor.json"
+          fi
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      # Every source file covers at least 90% of its lines (AGENTS.md "Testing Standards").
+      - run: scripts/coverage-gate.sh

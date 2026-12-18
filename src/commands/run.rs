@@ -1,0 +1,750 @@
+//! `propel box run` (also `propel run`) and `propel box start`: build (or find) the snapshot,
+//! restore a server from it, check its plugins, then run the `--exec` steps and the
+//! `-- <COMMAND>`, or follow its log; and always clean up.
+//!
+//! **The steps:** recipe ([`crate::recipe`]) → find the runtime → upload host inputs
+//! ([`crate::inputs`]) → build or find the snapshot (`POST /v1/snapshots`, streamed) → restore
+//! (`POST /v1/instances`, named before it is sent, so a cancelled spawn can still be removed) →
+//! scan the log for plugin failures ([`crate::logscan`]) → work → clean up.
+//!
+//! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
+//! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
+//! `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` (unset on a Unix socket) set, whose exit
+//! code becomes ours. With neither, the server's log is followed until Ctrl-C. `start` stops
+//! after the plugin check and leaves the server running.
+//!
+//! **Cleanup always runs** (an error, a failed check, Ctrl-C or SIGTERM, which also stops the
+//! command): the server is killed; a `--no-cache` snapshot is removed, and so is one this run built
+//! whose plugins failed (it would fail again; a cached one is never removed). `--keep-on-fail`
+//! leaves both after a failure, for a look.
+//!
+//! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
+//! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
+//! unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped.
+
+use super::{Out, instance_json};
+use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
+use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
+use crate::client::Client;
+use crate::error::{Error, Result, code, exit};
+use crate::recipe::{self, Built, Layers, Spec};
+use crate::ui::{self, Ui};
+use crate::{inputs, logscan, signals, units};
+use clap::ArgMatches;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+/// Log lines shown under a failure.
+const TAIL: usize = 15;
+
+/// What to start, from the command line.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub layers: Layers,
+    pub meta: Option<Value>,
+    pub label: Option<String>,
+    pub wait_capacity: Duration,
+    pub keep_on_fail: bool,
+    pub allow_plugin_errors: bool,
+}
+
+impl Plan {
+    /// `players`: whether something will log in (else no warmup join).
+    pub fn from_args(s: &ServerArgs, players: bool) -> Result<Plan> {
+        let spec = s.server.as_deref().map(Spec::parse).transpose()?;
+        if spec.is_none() && s.recipe.is_none() {
+            return Err(Error::invalid(
+                "Name a server (paper@1.21.4) or a recipe (--recipe propel.toml)",
+            ));
+        }
+        let files = s
+            .files
+            .iter()
+            .map(|f| cli::pair(f, "--file").map(|(d, p)| (d, std::path::PathBuf::from(p))))
+            .collect::<Result<Vec<_>>>()?;
+        let props = s
+            .props
+            .iter()
+            .map(|p| cli::pair(p, "--prop"))
+            .collect::<Result<Vec<_>>>()?;
+        let meta = s
+            .meta
+            .as_deref()
+            .map(|m| {
+                serde_json::from_str::<Value>(m).map_err(|e| Error::invalid(format!("--meta: not JSON: {e}")))
+            })
+            .transpose()?;
+        if let Some(l) = &s.label
+            && !cli::valid_name(l)
+        {
+            return Err(Error::invalid(format!(
+                "--label {l:?}: lowercase letters, digits, '.', '_' and '-', at most 63, starting with a letter or digit"
+            )));
+        }
+        let bake = match (s.bake, s.no_bake) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        };
+        Ok(Plan {
+            layers: Layers {
+                spec,
+                recipe: s.recipe.clone(),
+                eula: s.eula,
+                plugins: s.plugins.clone(),
+                files,
+                props,
+                world: s.world.clone(),
+                mem_mib: s.mem.as_deref().map(units::parse_mib).transpose()?,
+                bake,
+                players,
+                no_cache: s.no_cache,
+            },
+            meta,
+            label: s.label.clone(),
+            wait_capacity: units::parse_duration(&s.wait_capacity)?,
+            keep_on_fail: s.keep_on_fail,
+            allow_plugin_errors: s.allow_plugin_errors,
+        })
+    }
+}
+
+/// A server being brought up, and what cleaning it up needs.
+struct Session<'c> {
+    out: &'c Out<'c>,
+    plan: Plan,
+    client: Option<Client<'c>>,
+    built: Option<Built>,
+    snapshot: Option<Snapshot>,
+    /// Set before the spawn is sent: what to remove whatever came of it.
+    instance_name: Option<String>,
+    instance: Option<Instance>,
+    /// Its plugins failed: the snapshot goes too.
+    broken: bool,
+    /// What the summary says.
+    summary: Value,
+}
+
+impl<'c> Session<'c> {
+    fn new(out: &'c Out<'c>, plan: Plan) -> Session<'c> {
+        Session {
+            out,
+            plan,
+            client: None,
+            built: None,
+            snapshot: None,
+            instance_name: None,
+            instance: None,
+            broken: false,
+            summary: json!({}),
+        }
+    }
+
+    fn client(&self) -> &Client<'c> {
+        self.client.as_ref().expect("connected")
+    }
+
+    /// Recipe → runtime → uploads → snapshot → server → plugin check.
+    fn up(&mut self, ui: &mut Ui) -> Result<()> {
+        let ctx = self.out.ctx;
+        let sp = ui.spin("Preparing the recipe");
+        let built = recipe::build(&self.plan.layers, &ctx.temp);
+        sp.finish();
+        let built = built?;
+        if self.out.verbose > 0 {
+            for l in built.toml.lines() {
+                ui.detail(l);
+            }
+        }
+        self.summary["server"] = json!({ "label": built.label, "type": built.software });
+        self.client = Some(self.out.connect(ui)?);
+        let client = self.client();
+        if !built.inputs.is_empty() {
+            client.require(crate::client::BLOBS, "local plugins, files or worlds")?;
+        }
+        if self.plan.meta.is_some() {
+            client.require(crate::client::METADATA, "--meta")?;
+        }
+        if !built.inputs.is_empty() {
+            let sp = ui.spin("Uploading local files");
+            let sent = inputs::upload(client, &built.inputs, &mut |i| sp.substatus(&i.name));
+            sp.finish();
+            let sent = sent?;
+            if sent > 0 {
+                ui.status(&format!("Uploaded {}", units::human_bytes(sent)));
+            }
+        }
+        if let Some(n) = &built.bake_note {
+            ui.status(n);
+        }
+
+        let started = Instant::now();
+        let sp = ui.spin(&format!("Building {}", built.label));
+        let req = api::CreateSnapshotRequest {
+            recipe: built.toml.clone(),
+            name: Some(built.name.clone()),
+            store: if self.plan.layers.no_cache {
+                "memory"
+            } else {
+                "disk"
+            },
+            force: self.plan.layers.no_cache,
+            // A day, unless the recipe says how long itself.
+            max_age_s: (!has_max_age(&built.toml)).then_some(86_400),
+            lock: built.lock.clone(),
+            origin: built.origin.clone(),
+            inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
+        };
+        let snap = client.build(&req, &mut |phase, msg| {
+            sp.substatus(&match msg {
+                Some(m) => format!("{phase}: {m}"),
+                None => phase.to_owned(),
+            });
+        });
+        sp.finish();
+        self.built = Some(built);
+        let snap = snap.map_err(|e| self.build_failure(e))?;
+        let build_time = started.elapsed();
+        self.summary["snapshot"] = json!({ "id": snap.id, "name": snap.name, "cached": snap.cached });
+        let g = &snap.guest.server;
+        if !g.kind.is_empty() {
+            self.summary["server"]["type"] = json!(g.kind);
+            self.summary["server"]["version"] = json!(g.version);
+            self.summary["server"]["build"] = json!(g.build);
+        }
+        self.snapshot = Some(snap);
+
+        let name = self
+            .plan
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("{}{}", recipe::PREFIX, recipe::random_hex()));
+        self.instance_name = Some(name.clone());
+        let started = Instant::now();
+        let sp = ui.spin("Starting the server");
+        let snapshot = self.snapshot.as_ref().expect("built");
+        let inst = self.client().spawn(&CreateInstanceRequest {
+            snapshot: snapshot.id.clone(),
+            name: name.clone(),
+            wait_capacity_ms: units::millis(self.plan.wait_capacity),
+            metadata: self.plan.meta.clone(),
+        });
+        sp.finish();
+        if let Err(e) = &inst
+            && !matches!(
+                e.code.as_str(),
+                code::CANCELLED | code::DAEMON_UNREACHABLE | code::INTERNAL
+            )
+        {
+            // The engine answered: a refused spawn leaves nothing behind, and the name may be
+            // someone else's live instance.
+            self.instance_name = None;
+        }
+        let inst = inst.map_err(|e| {
+            if e.code == code::NAME_CONFLICT {
+                e.with_hint(format!(
+                    "'propel box stop {name}' first, or choose another --label"
+                ))
+            } else {
+                e
+            }
+        })?;
+        let restore = inst
+            .timings_ms
+            .api_to_ready
+            .map_or_else(|| started.elapsed(), |ms| Duration::from_secs_f64(ms / 1000.0));
+        self.summary["instance"] = instance_json(&inst);
+        let built = self.built.as_ref().expect("built");
+        let cache = if snapshot.cached {
+            "cache hit".to_owned()
+        } else {
+            format!("built in {}", units::human_duration(build_time))
+        };
+        ui.success(
+            &format!("{} · {cache} · {} restore", built.label, ui::duration(restore)),
+            None,
+        );
+        self.instance = Some(inst);
+        self.check_plugins(ui).map_err(gone)
+    }
+
+    /// Whether the bake boot was left out automatically (no `--no-bake`).
+    fn auto_no_bake(&self) -> bool {
+        self.built.as_ref().is_some_and(|b| b.auto_no_bake)
+    }
+
+    /// A build error: a plugin failure when its log tail says so.
+    fn build_failure(&mut self, e: Error) -> Error {
+        let e = e.in_build();
+        let found = logscan::failures(&e.detail.join("\n"));
+        if found.is_empty() || self.plan.allow_plugin_errors {
+            return e;
+        }
+        let tail = e.detail[e.detail.len().saturating_sub(TAIL)..].to_vec();
+        plugin_failure(
+            "A plugin failed while the snapshot was built",
+            found,
+            tail,
+            self.auto_no_bake(),
+        )
+    }
+
+    /// Fails fast when a plugin didn't load or enable (from the first boot's log).
+    fn check_plugins(&mut self, ui: &mut Ui) -> Result<()> {
+        let inst = self.instance.as_ref().expect("spawned");
+        let (text, _) = self.client().log_text(&inst.id, Some(0))?;
+        let found = logscan::failures(&text);
+        if found.is_empty() {
+            return Ok(());
+        }
+        if self.plan.allow_plugin_errors {
+            ui.warning(&format!(
+                "{} plugin problem(s) in the log (--allow-plugin-errors)",
+                found.len()
+            ));
+            for l in &found {
+                ui.detail(l);
+            }
+            return Ok(());
+        }
+        self.broken = true;
+        Err(plugin_failure(
+            "A plugin failed to load or enable",
+            found,
+            logscan::tail(&text, TAIL),
+            self.auto_no_bake(),
+        ))
+    }
+
+    /// Kills the server and removes what must go. `failed`: the run failed (a stop signal is not
+    /// a failure: it always cleans up).
+    fn cleanup(&mut self, ui: &mut Ui, failed: bool) {
+        let Some(client) = &self.client else { return };
+        client.calm();
+        if failed && self.plan.keep_on_fail && self.instance.is_some() {
+            if let Some(n) = &self.instance_name {
+                ui.warning(&format!("Left {n} running for a look (--keep-on-fail)"));
+                ui.detail(&format!("'propel box logs {n}', then 'propel box stop {n}'"));
+            }
+            return;
+        }
+        let target = match (&self.instance, &self.instance_name, &self.snapshot) {
+            (Some(i), ..) => Some(i.id.clone()),
+            // A spawn whose answer never came: ours only if it restores our snapshot.
+            (None, Some(n), Some(s)) => match client.instance(n) {
+                Ok(i) if i.snapshot == s.id => Some(i.id),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(t) = target
+            && let Err(e) = client.kill(&t)
+        {
+            ui.warning(&format!("Couldn't stop {t}: {}", e.message));
+        }
+        // A broken snapshot goes only when this run built it: a cached one may be another run's.
+        let remove = |s: &Snapshot| self.plan.layers.no_cache || (self.broken && !s.cached);
+        if let Some(s) = self.snapshot.as_ref().filter(|s| remove(s))
+            && let Err(e) = client.remove_snapshot(&s.id, self.plan.layers.no_cache)
+        {
+            ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
+        }
+    }
+}
+
+/// Whether a recipe sets `snapshot.max_age`.
+fn has_max_age(toml: &str) -> bool {
+    toml.parse::<toml::Table>()
+        .ok()
+        .and_then(|t| t.get("snapshot")?.get("max_age").cloned())
+        .is_some()
+}
+
+/// Our own server answering `not_found` mid-run: it exited (the runtime forgets an exited
+/// instance's log), which is a crash, not a configuration problem.
+fn gone(e: Error) -> Error {
+    if e.code != code::NOT_FOUND {
+        return e;
+    }
+    let mut g = Error::new(
+        code::GUEST_CRASHED,
+        "The server is gone (it exited or was stopped)",
+    );
+    g.details = e.details;
+    g
+}
+
+/// A plugin failure: the failing lines, then the log's tail; `details.lines` the failing lines.
+/// `auto_no_bake`: the snapshot was built without the bake boot (offline) on our own say, so a
+/// plugin that downloads what it needs at its first start may only need `--bake`.
+fn plugin_failure(message: &str, found: Vec<String>, tail: Vec<String>, auto_no_bake: bool) -> Error {
+    let hint = if auto_no_bake {
+        "Fix the plugin, pass --bake if it downloads what it needs at its first start (this \
+         snapshot was built offline), or pass --allow-plugin-errors to go on without it"
+    } else {
+        "Fix the plugin, or pass --allow-plugin-errors to go on without it"
+    };
+    let mut e = Error::new(code::PLUGIN_FAILED, message)
+        .with_hint(hint)
+        .with_details(json!({ "lines": found }));
+    e.detail = found;
+    e.detail.push("── log tail ──".into());
+    e.detail.extend(tail);
+    e
+}
+
+/// Whether a result counts as a failure for `--keep-on-fail`; a signal makes it a stop.
+fn outcome(ctx: &crate::ctx::Ctx, result: Result<u8>) -> (Result<u8>, bool) {
+    let result = match (ctx.stopped(), result) {
+        (Some(sig), Err(_) | Ok(1..)) => Err(Error::cancelled(sig)),
+        (_, r) => r,
+    };
+    let failed = match &result {
+        Ok(c) => *c != 0,
+        Err(e) => e.code != code::CANCELLED,
+    };
+    (result, failed)
+}
+
+/// `propel box run`.
+pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
+    let steps = cli::steps(m, args)?;
+    let players = steps.is_empty() || !args.command.is_empty();
+    let plan = Plan::from_args(&args.server, players)?;
+    let mut ui = out.ui();
+    ui.header(&out.ctx.version);
+    let mut s = Session::new(out, plan);
+    s.summary["execs"] = json!([]);
+    let result = s
+        .up(&mut ui)
+        .and_then(|()| work(&mut s, &mut ui, &steps, &args.command).map_err(gone));
+    let (result, failed) = outcome(out.ctx, result);
+    s.cleanup(&mut ui, failed);
+    ui.end_view();
+    match &result {
+        Ok(c) => {
+            s.summary["ok"] = json!(*c == 0);
+            s.summary["exit"] = json!(c);
+        }
+        Err(e) => {
+            s.summary["ok"] = json!(false);
+            s.summary["exit"] = json!(e.exit_code());
+            s.summary["error"] = e.to_json()["error"].clone();
+        }
+    }
+    if out.json {
+        if args.command.is_empty() {
+            out.json_out(&s.summary);
+        } else {
+            // stdout belongs to the command.
+            out.err(&format!("{}\n", s.summary));
+        }
+    }
+    result
+}
+
+/// The `--exec` steps, then the command (or the log, followed).
+fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) -> Result<u8> {
+    let out = s.out;
+    let inst = s.instance.clone().expect("spawned");
+    for step in steps {
+        let r = exec_step(out, s.client(), &inst.id, step, ui);
+        let entry = match &r {
+            Ok(v) => v.clone(),
+            Err(e) => json!({ "line": step.line, "expect": step.expect, "error": e.to_json() }),
+        };
+        if let Some(a) = s.summary["execs"].as_array_mut() {
+            a.push(entry);
+        }
+        r?;
+    }
+    if !command.is_empty() {
+        let env = command_env(s.client(), &inst);
+        let code = run_command(out, command, &env)?;
+        s.summary["command"] = json!({ "argv": command, "exit": code });
+        return Ok(code);
+    }
+    if steps.is_empty() {
+        return follow(out, s.client(), &inst, ui);
+    }
+    Ok(exit::PASS)
+}
+
+/// Runs one console line; the matched line goes to stdout. The step as `--json` shows it.
+pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: &mut Ui) -> Result<Value> {
+    let req = ExecRequest {
+        line: step.line.clone(),
+        expect: step.expect.clone(),
+        timeout_ms: units::millis(step.timeout),
+    };
+    let sp = ui.spin(&format!("> {}", step.line));
+    let r = client.exec(id, &req);
+    sp.finish();
+    let r = r.map_err(|e| {
+        if e.code != code::EXPECT_NOT_MATCHED {
+            return e;
+        }
+        let lines: Vec<String> = e.details["lines"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|l| l.as_str()).map(strip_ansi).collect())
+            .unwrap_or_default();
+        let mut x = Error::new(
+            code::EXPECT_NOT_MATCHED,
+            format!(
+                "{:?} printed nothing matching {:?}",
+                step.line,
+                step.expect.as_deref().unwrap_or("")
+            ),
+        );
+        x.details = e.details;
+        x.detail = lines[lines.len().saturating_sub(TAIL)..].to_vec();
+        x
+    })?;
+    let lines: Vec<String> = r.lines.iter().map(|l| strip_ansi(l)).collect();
+    // The engine stops at the first matching line: the last one.
+    let matched = (r.matched && step.expect.is_some())
+        .then(|| lines.last().cloned())
+        .flatten();
+    match &matched {
+        Some(m) => {
+            ui.success(
+                &format!("{} ✓ {}", step.line, step.expect.as_deref().unwrap_or("")),
+                None,
+            );
+            if !out.json {
+                out.line(m);
+            }
+        }
+        None => {
+            ui.status(&format!("> {}", step.line));
+            for l in &lines {
+                ui.detail(l);
+            }
+        }
+    }
+    Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
+}
+
+/// What a `-- <COMMAND>` gets: the server's address, the instance, and the API. Every other
+/// `PROPEL_*` it could inherit wrongly is removed: an outer run's server, the front door's
+/// `--json`/`--quiet`/`-v` (meant for us, not for a `propel` the command runs).
+fn command_env(client: &Client<'_>, inst: &Instance) -> Vec<(String, Option<String>)> {
+    let set = |k: &str, v: Option<String>| (k.to_owned(), v);
+    let (host, port, addr) = match inst.address() {
+        Some(addr) => {
+            let (host, port) = addr.rsplit_once(':').unwrap_or((addr, "25565"));
+            (
+                Some(host.trim_matches(['[', ']']).to_owned()),
+                Some(port.to_owned()),
+                Some(addr.to_owned()),
+            )
+        }
+        None => (None, None, None),
+    };
+    let l = client.located();
+    vec![
+        set("PROPEL_SERVER_HOST", host),
+        set("PROPEL_SERVER_PORT", port),
+        set("PROPEL_SERVER_ADDR", addr),
+        set("PROPEL_INSTANCE_ID", Some(inst.id.clone())),
+        set("PROPEL_API_ENDPOINT", Some(l.endpoint.to_string())),
+        // `locate` gives a Unix socket no token: no file either.
+        set(
+            "PROPEL_API_TOKEN_FILE",
+            l.token.file().map(|p| p.display().to_string()),
+        ),
+        set("PROPEL_JSON", None),
+        set("PROPEL_QUIET", None),
+        set("PROPEL_VERBOSE", None),
+    ]
+}
+
+/// The command's program. On Windows `Command` finds only `.exe` files on `PATH`, and `npm`,
+/// `npx` or `gradlew` are `.cmd`/`.bat`: a bare name is looked up with `PATHEXT`, as a shell would.
+fn program(ctx: &crate::ctx::Ctx, name: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(name);
+    if ctx.os != crate::ctx::Os::Windows || p.extension().is_some() || p.components().count() != 1 {
+        return p.into();
+    }
+    let exts = ctx.env.non_empty("PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let Some(path) = ctx.env.non_empty("PATH") else {
+        return p.into();
+    };
+    std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .flat_map(|d| {
+            exts.split(';')
+                .filter(|e| !e.is_empty())
+                .map(move |e| d.join(format!("{name}{}", e.to_ascii_lowercase())))
+        })
+        .find(|c| c.is_file())
+        .unwrap_or_else(|| p.into())
+}
+
+/// Runs the command; a stop signal stops it too. Its exit code (128 + a signal that ended it).
+fn run_command(out: &Out<'_>, argv: &[String], env: &[(String, Option<String>)]) -> Result<u8> {
+    use std::process::{Command, Stdio};
+    let ctx = out.ctx;
+    let mut c = Command::new(program(ctx, &argv[0]));
+    c.args(&argv[1..]);
+    for (k, v) in env {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    if !ctx.inherit_stdio {
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    let mut child = c.spawn().map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        };
+        Error::invalid(format!("Can't run {:?}: {e}", argv[0])).exit_as(code)
+    })?;
+    let copy = |r: Option<Box<dyn Read + Send>>, sink: ui::Sink| {
+        r.map(|mut r| {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    ui::write(&sink, &String::from_utf8_lossy(&buf[..n]));
+                }
+            })
+        })
+    };
+    let t1 = copy(
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ctx.stdout.clone(),
+    );
+    let t2 = copy(
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ctx.stderr.clone(),
+    );
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| Error::io("wait for the command", &e))?
+        {
+            break st;
+        }
+        if let Some(sig) = ctx.stopped() {
+            signals::terminate(child.id());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+                std::thread::sleep(ctx.poll);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::cancelled(sig));
+        }
+        std::thread::sleep(ctx.poll);
+    };
+    for t in [t1, t2].into_iter().flatten() {
+        let _ = t.join();
+    }
+    Ok(exit_of(status))
+}
+
+fn exit_of(st: std::process::ExitStatus) -> u8 {
+    if let Some(c) = st.code() {
+        return exit_code(c);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(s) = st.signal() {
+            return u8::try_from(128 + s).unwrap_or(exit::INTERNAL);
+        }
+    }
+    exit::INTERNAL
+}
+
+/// A command's exit code as ours: never 0 for a failure (Windows codes are 32-bit, so 256 or an
+/// NTSTATUS would wrap to 0); a Windows Ctrl-C exit (`STATUS_CONTROL_C_EXIT`) is 130.
+fn exit_code(c: i32) -> u8 {
+    const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
+    match c {
+        STATUS_CONTROL_C_EXIT => exit::SIGINT,
+        0 => exit::PASS,
+        c => match (c & 0xff) as u8 {
+            0 => exit::INTERNAL,
+            b => b,
+        },
+    }
+}
+
+/// Interactive: the address, then the log until Ctrl-C.
+fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> Result<u8> {
+    let ctx = out.ctx;
+    if let Some(a) = inst.address() {
+        ui.info("Join", a);
+    }
+    ui.status("Following the server log; Ctrl-C stops the server and removes it");
+    ui.end_block();
+    let color = ctx.style().color;
+    let mut from = inst.log_offset;
+    loop {
+        client.logs(&inst.id, from, true, &mut |ev| {
+            let text = ev.text.trim_end_matches(['\n', '\r']);
+            out.err(&if color {
+                format!("{text}\n")
+            } else {
+                format!("{}\n", strip_ansi(text))
+            });
+            from = Some(ev.next);
+            Ok(true)
+        })?;
+        if let Some(sig) = ctx.stopped() {
+            return Err(Error::cancelled(sig));
+        }
+        let now = client.instance(&inst.id)?;
+        if !now.is_live() {
+            return Err(Error::new(
+                code::GUEST_CRASHED,
+                format!("The server stopped ({})", now.state),
+            ));
+        }
+        std::thread::sleep(ctx.poll);
+    }
+}
+
+/// `propel box start`.
+pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
+    let plan = Plan::from_args(&args.server, true)?;
+    let mut ui = out.ui();
+    ui.header(&out.ctx.version);
+    let mut s = Session::new(out, plan);
+    if let Err(e) = s.up(&mut ui) {
+        let (result, failed) = outcome(out.ctx, Err(e));
+        s.cleanup(&mut ui, failed);
+        ui.end_view();
+        return result;
+    }
+    let inst = s.instance.clone().expect("spawned");
+    let name = inst.handle().to_owned();
+    let addr = inst.address().unwrap_or("").to_owned();
+    if out.json {
+        s.summary["ok"] = json!(true);
+        out.json_out(&s.summary);
+    } else {
+        ui.info("Name", &name);
+        ui.info("Join", &addr);
+        ui.end_block();
+        ui.status(&format!("propel box exec {name} \"list\""));
+        ui.status(&format!("propel box stop {name}"));
+        ui.end_view();
+        out.line(&format!("{name} {addr}"));
+    }
+    Ok(exit::PASS)
+}
+
+#[cfg(test)]
+mod tests;

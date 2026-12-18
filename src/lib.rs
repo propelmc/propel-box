@@ -1,0 +1,226 @@
+//! Propel Box: disposable Minecraft servers for tests and quick checks, as a `propel` module
+//! (`propel box …`, `propel run …`) over the Propel runtime's HTTP `/v1` API.
+//!
+//! [`run`] is the whole program, with the machine injected ([`ctx::Ctx`]) so tests run it
+//! in-process against a fake runtime (`testkit.rs`). `main.rs` installs the signal handlers and
+//! exits with what [`run`] returns.
+//!
+//! Exit codes (`error.rs`): 0 success; a `-- <COMMAND>`'s own; 1 internal; 10 an `--expect`
+//! didn't match; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime
+//! is unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped by
+//! SIGINT/SIGTERM.
+
+pub mod api;
+pub mod cli;
+pub mod client;
+pub mod commands;
+pub mod ctx;
+pub mod engine;
+pub mod error;
+pub mod http;
+pub mod inputs;
+pub mod logscan;
+pub mod plugins;
+pub mod recipe;
+pub mod signals;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
+pub mod ui;
+pub mod units;
+pub mod world;
+
+use clap::{CommandFactory, FromArgMatches};
+use cli::{Cli, Command};
+use commands::Out;
+use ctx::Ctx;
+use error::{Error, exit};
+
+/// Runs `propel-box <args>` (the program name first) on `ctx`; the exit code.
+pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
+    let style = ctx.style();
+    // Help and the version go to stdout: colored only when it is a terminal.
+    let stdout_color = ctx.stdout_color();
+    let mut cmd = Cli::command().styles(ui::clap_styles());
+    if ctx.env.non_empty("PROPEL_BIN").is_some() {
+        cmd = cmd.bin_name("propel box");
+    }
+    let json = ctx.env.flag("PROPEL_JSON")
+        || args
+            .iter()
+            .skip(1)
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--json");
+    let m = match cmd.clone().try_get_matches_from(args) {
+        Ok(m) => m,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            let render = |color: bool| {
+                if color {
+                    e.render().ansi().to_string()
+                } else {
+                    e.render().to_string()
+                }
+            };
+            return match e.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    ui::write(&ctx.stdout, &render(stdout_color));
+                    exit::PASS
+                }
+                // `--json` asked for errors as JSON: clap's first line, as `invalid_argument`.
+                _ if json => {
+                    let text = render(false);
+                    let first = text.lines().next().unwrap_or("").trim();
+                    let msg = first.strip_prefix("error: ").unwrap_or(first);
+                    let err = Error::invalid(msg).with_hint("Run 'propel box --help' for the options");
+                    ui::print_error(&ctx.stderr, style, true, &err);
+                    err.exit_code()
+                }
+                _ => {
+                    ui::write(&ctx.stderr, &render(style.color));
+                    exit::CONFIG
+                }
+            };
+        }
+    };
+    let cli = match Cli::from_arg_matches(&m) {
+        Ok(c) => c,
+        Err(e) => {
+            ui::write(&ctx.stderr, &e.to_string());
+            return exit::CONFIG;
+        }
+    };
+    let verbose = ctx
+        .env
+        .non_empty("PROPEL_VERBOSE")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0)
+        .max(cli.verbose);
+    let out = Out {
+        ctx,
+        json: cli.json || ctx.env.flag("PROPEL_JSON"),
+        quiet: cli.quiet || ctx.env.flag("PROPEL_QUIET"),
+        verbose,
+    };
+    let result = if cli.doctor {
+        commands::doctor::run(&out)
+    } else {
+        match &cli.command {
+            None => {
+                let help = cmd.render_help();
+                ui::write(
+                    &ctx.stdout,
+                    &if stdout_color {
+                        help.ansi().to_string()
+                    } else {
+                        help.to_string()
+                    },
+                );
+                Ok(exit::PASS)
+            }
+            Some(Command::Run(a)) => commands::run::run(&out, a, m.subcommand_matches("run").expect("run")),
+            Some(Command::Start(a)) => commands::run::start(&out, a),
+            Some(Command::Exec(a)) => commands::manage::exec(&out, a),
+            Some(Command::Reset(a)) => commands::manage::reset(&out, a),
+            Some(Command::Logs(a)) => commands::manage::logs(&out, a),
+            Some(Command::Stop(a)) => commands::manage::stop(&out, a),
+            Some(Command::Ls) => commands::cache::ls(&out),
+            Some(Command::Prune(a)) => commands::cache::prune(&out, a),
+        }
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => report(&out, &e),
+    }
+}
+
+/// Prints `e` on stderr (its JSON body under `--json`); its exit code.
+fn report(out: &Out<'_>, e: &Error) -> u8 {
+    let e = engine::remedy(e.clone(), out.ctx.os);
+    if e.code == error::code::CANCELLED && !out.json {
+        out.ui().cancelled();
+    } else {
+        ui::print_error(&out.ctx.stderr, out.ctx.style(), out.json, &e);
+    }
+    e.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testkit::TestEnv;
+
+    #[test]
+    fn help_version_and_usage() {
+        let t = TestEnv::new();
+        let (code, out, _) = t.run(&[]);
+        assert_eq!(code, 0);
+        assert!(out.contains("Usage: propel-box"));
+        let mut ctx = t.ctx();
+        ctx.env.set("PROPEL_BIN", "/usr/local/bin/propel");
+        let (code, out, _) = t.run_with(&ctx, &["--help"]);
+        assert_eq!(code, 0);
+        assert!(out.contains("Usage: propel box"), "{out}");
+        let (code, out, _) = t.run(&["--version"]);
+        assert_eq!(code, 0);
+        assert!(out.starts_with("propel-box "));
+        let (code, _, err) = t.run(&["frobnicate"]);
+        assert_eq!(code, 14);
+        assert!(err.contains("frobnicate"));
+    }
+
+    #[test]
+    fn errors_print_as_json_under_propel_json() {
+        let t = TestEnv::new();
+        let mut ctx = t.ctx();
+        ctx.env.set("PROPEL_JSON", "1");
+        let (code, _, err) = t.run_with(&ctx, &["exec", "nope", "list"]);
+        assert_eq!(code, 14);
+        let v: serde_json::Value = serde_json::from_str(err.trim()).unwrap();
+        assert_eq!(v["error"]["code"], "not_found");
+        let (code, _, err) = t.run(&["exec", "nope", "list"]);
+        assert_eq!(code, 14);
+        assert!(err.contains("No box is called"));
+
+        // Usage errors too, under --json or PROPEL_JSON.
+        for (c, a) in [
+            (&ctx, vec!["run", "--bogus"]),
+            (&t.ctx(), vec!["--json", "run", "--bogus"]),
+        ] {
+            let (code, out, err) = t.run_with(c, &a);
+            assert_eq!(code, 14, "{a:?}");
+            assert_eq!(out, "");
+            let v: serde_json::Value = serde_json::from_str(err.trim()).unwrap();
+            assert_eq!(v["error"]["code"], "invalid_argument");
+            assert!(v["error"]["message"].as_str().unwrap().contains("--bogus"), "{v}");
+        }
+        // A --json after `--` is the command's.
+        let (code, _, err) = t.run(&["run", "--bogus", "--", "x", "--json"]);
+        assert_eq!(code, 14);
+        assert!(serde_json::from_str::<serde_json::Value>(err.trim()).is_err());
+    }
+
+    #[test]
+    fn help_is_colored_only_on_a_terminal_stdout() {
+        let t = TestEnv::new();
+        let mut ctx = t.ctx();
+        ctx.stderr_tty = true;
+        let (_, out, _) = t.run_with(&ctx, &["--help"]);
+        assert!(!out.contains('\x1b'), "stdout isn't a terminal");
+        ctx.stdout_tty = true;
+        let (_, out, _) = t.run_with(&ctx, &["--help"]);
+        assert!(out.contains('\x1b'));
+        ctx.env.set("NO_COLOR", "1");
+        let (_, out, _) = t.run_with(&ctx, &[]);
+        assert!(!out.contains('\x1b'));
+    }
+
+    #[test]
+    fn quiet_and_verbose_come_from_the_front_door() {
+        let t = TestEnv::new();
+        let mut ctx = t.ctx();
+        ctx.env.set("PROPEL_QUIET", "1");
+        ctx.env.set("PROPEL_VERBOSE", "2");
+        let (code, _, err) = t.run_with(&ctx, &["ls"]);
+        assert_eq!(code, 0);
+        assert_eq!(err, "");
+    }
+}

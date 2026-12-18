@@ -1,0 +1,993 @@
+//! A fake Propel runtime for tests (feature `testkit`): the engine's HTTP `/v1` routes Propel
+//! Box uses, served on loopback TCP (and a Unix socket), with the engine's strictness (unknown
+//! request fields refused, `Propel-Api: 1` on every answer, a bearer token checked), plus a
+//! scripted [`Runner`] standing in for `propel-engine connect --json`. [`TestEnv`] wires both
+//! into a [`Ctx`] whose stdout and stderr are buffers, so `run` is tested in-process.
+//!
+//! Routes behave like the engine's (`docs/api-v1.md`) as far as Propel Box can tell: a build
+//! with the same name is a cache hit, a spawn appends its snapshot's first-boot log (set with
+//! [`FakeEngine::set_boot_log`]) to the instance's log, `exec` answers from
+//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
+//! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`].
+
+use crate::api::strip_ansi;
+use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicI32;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The fake runtime's API token.
+pub const TOKEN: &str = "test-token-0123456789";
+
+/// `connect --json`'s answer.
+pub fn connect_json(endpoint: &str, token_file: Option<&str>, running: bool) -> String {
+    json!({
+        "api": 1,
+        "running": running,
+        "endpoint": endpoint,
+        "token_file": token_file,
+        "engine": {"version": "0.2.0", "build_id": "test"},
+        "backend": "firecracker",
+        "features": ["blobs", "instances.metadata", "plugins.resolve"],
+    })
+    .to_string()
+}
+
+/// A canned answer.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub content_type: &'static str,
+    pub api: Option<String>,
+    /// Sent until the connection closes, without `Content-Length`.
+    pub to_eof: bool,
+}
+
+impl Reply {
+    pub fn raw(status: u16, body: &str) -> Reply {
+        Reply {
+            status,
+            body: body.as_bytes().to_vec(),
+            content_type: "application/json",
+            api: Some("1".into()),
+            to_eof: false,
+        }
+    }
+
+    pub fn json(status: u16, v: &Value) -> Reply {
+        Reply::raw(status, &v.to_string())
+    }
+
+    /// An engine error.
+    pub fn status(status: u16, code: &str, message: &str) -> Reply {
+        Reply::error(status, code, message, Value::Null)
+    }
+
+    pub fn error(status: u16, code: &str, message: &str, details: Value) -> Reply {
+        let mut e = json!({"code": code, "message": message, "retryable": false});
+        if !details.is_null() {
+            e["details"] = details;
+        }
+        Reply::json(status, &json!({ "error": e }))
+    }
+
+    /// NDJSON lines.
+    pub fn stream(lines: &[&str]) -> Reply {
+        let mut body = lines.join("\n");
+        body.push('\n');
+        Reply {
+            status: 200,
+            body: body.into_bytes(),
+            content_type: "application/x-ndjson",
+            api: Some("1".into()),
+            to_eof: true,
+        }
+    }
+
+    pub fn without_api(mut self) -> Reply {
+        self.api = None;
+        self
+    }
+
+    pub fn api(mut self, v: &str) -> Reply {
+        self.api = Some(v.into());
+        self
+    }
+}
+
+/// A request the fake runtime saw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub method: String,
+    pub target: String,
+    pub body: Value,
+}
+
+#[derive(Default)]
+struct State {
+    features: Vec<String>,
+    scripts: Vec<(String, Reply, bool)>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    blob_posts: usize,
+    snapshots: Vec<Value>,
+    instances: Vec<Value>,
+    logs: BTreeMap<String, String>,
+    seen: Vec<Seen>,
+    boot_log: String,
+    exec: BTreeMap<String, Vec<String>>,
+    next: u32,
+    spawn_delay: Duration,
+}
+
+/// The fake runtime.
+#[derive(Clone)]
+pub struct FakeEngine {
+    port: u16,
+    state: Arc<Mutex<State>>,
+    #[cfg(unix)]
+    socket: Option<PathBuf>,
+}
+
+impl FakeEngine {
+    pub fn start() -> FakeEngine {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let state = Arc::new(Mutex::new(State {
+            features: ["blobs", "instances.metadata", "plugins.resolve"]
+                .map(String::from)
+                .to_vec(),
+            boot_log: "[12:00:00 INFO]: Starting minecraft server\n[12:00:02 INFO]: Done (2.0s)! For help, type \"help\"\n".into(),
+            ..State::default()
+        }));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(s) = s else { continue };
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    let r = s.try_clone().expect("clone");
+                    serve(&st, BufReader::new(r), s, true);
+                });
+            }
+        });
+        FakeEngine {
+            port,
+            state,
+            #[cfg(unix)]
+            socket: None,
+        }
+    }
+
+    /// Also serve on a Unix socket at `path` (no token).
+    #[cfg(unix)]
+    pub fn serve_unix(&mut self, path: &std::path::Path) {
+        let l = std::os::unix::net::UnixListener::bind(path).expect("bind unix");
+        let st = self.state.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(s) = s else { continue };
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    let r = s.try_clone().expect("clone");
+                    serve(&st, BufReader::new(r), s, false);
+                });
+            }
+        });
+        self.socket = Some(path.to_path_buf());
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn st(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Answers requests starting with `key` (`"POST /v1/snapshots"`; ending in `$`: exactly that
+    /// path, any query) with `reply`, every time.
+    pub fn script(&self, key: &str, reply: Reply) {
+        let mut s = self.st();
+        s.scripts.retain(|(k, _, _)| k != key);
+        s.scripts.push((key.to_owned(), reply, false));
+    }
+
+    /// The same, once.
+    pub fn script_once(&self, key: &str, reply: Reply) {
+        self.st().scripts.push((key.to_owned(), reply, true));
+    }
+
+    pub fn set_features(&self, f: &[&str]) {
+        self.st().features = f.iter().map(|s| (*s).to_owned()).collect();
+    }
+
+    /// The log a snapshot's first boot left (every spawned instance's log starts with it).
+    pub fn set_boot_log(&self, text: &str) {
+        self.st().boot_log = text.to_owned();
+    }
+
+    /// What the console prints for `line`.
+    pub fn on_exec(&self, line: &str, output: &[&str]) {
+        self.st()
+            .exec
+            .insert(line.to_owned(), output.iter().map(|s| (*s).to_owned()).collect());
+    }
+
+    pub fn set_spawn_delay(&self, d: Duration) {
+        self.st().spawn_delay = d;
+    }
+
+    pub fn append_log(&self, id: &str, text: &str) {
+        self.st().logs.entry(id.to_owned()).or_default().push_str(text);
+    }
+
+    pub fn add_snapshot(&self, id: &str, name: &str) {
+        self.st().snapshots.push(snapshot(id, name, "paper", "1.21.4"));
+    }
+
+    pub fn add_instance(&self, id: &str, name: &str, snapshot: &str) {
+        let mut s = self.st();
+        let snap_name = s
+            .snapshots
+            .iter()
+            .find(|x| x["id"] == snapshot)
+            .and_then(|x| x["name"].as_str())
+            .unwrap_or(name)
+            .to_owned();
+        s.instances
+            .push(instance(id, Some(name), snapshot, &snap_name, 0));
+    }
+
+    pub fn snapshots(&self) -> Vec<Value> {
+        self.st().snapshots.clone()
+    }
+
+    pub fn instances(&self) -> Vec<Value> {
+        self.st().instances.clone()
+    }
+
+    pub fn seen(&self) -> Vec<Seen> {
+        self.st().seen.clone()
+    }
+
+    /// The requests whose `METHOD target` starts with `key`.
+    pub fn seen_of(&self, key: &str) -> Vec<Seen> {
+        self.seen()
+            .into_iter()
+            .filter(|s| format!("{} {}", s.method, s.target).starts_with(key))
+            .collect()
+    }
+
+    pub fn blob_posts(&self) -> usize {
+        self.st().blob_posts
+    }
+}
+
+fn snapshot(id: &str, name: &str, kind: &str, version: &str) -> Value {
+    json!({
+        "id": id, "name": name, "state": "ready", "eligible": true, "cached": false,
+        "created_at": "2026-12-18T10:00:00Z", "expires_at": "2026-12-19T10:00:00Z",
+        "max_age_s": 86400, "bytes": 123_456_789,
+        "guest": {"server": {"type": kind, "version": version, "build": 100}},
+        "stats": {"boot_to_ready_ms": 2000.0},
+    })
+}
+
+fn instance(id: &str, name: Option<&str>, snap: &str, snap_name: &str, log_offset: u64) -> Value {
+    json!({
+        "id": id, "name": name, "snapshot": snap, "snapshot_name": snap_name, "state": "ready",
+        "ports": [{"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:30001"}],
+        "timings_ms": {"api_to_ready": 95.5},
+        "created_at": "2026-12-18T10:00:00Z", "log_offset": log_offset,
+    })
+}
+
+/// Refuses keys outside `allowed`, as `deny_unknown_fields` does.
+fn strict(body: &Value, allowed: &[&str]) -> Option<Reply> {
+    let o = body.as_object()?;
+    o.keys().find(|k| !allowed.contains(&k.as_str())).map(|k| {
+        Reply::status(
+            400,
+            "invalid_argument",
+            &format!("unknown field `{k}`, expected one of {}", allowed.join(", ")),
+        )
+    })
+}
+
+fn find<'a>(list: &'a mut [Value], key: &str) -> Option<&'a mut Value> {
+    list.iter_mut().find(|v| v["id"] == key || v["name"] == key)
+}
+
+fn not_found(kind: &str, id: &str) -> Reply {
+    Reply::error(
+        404,
+        "not_found",
+        &format!("{kind} {id} not found"),
+        json!({"kind": kind, "id": id}),
+    )
+}
+
+fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp: bool) {
+    let mut line = String::new();
+    if r.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let target = parts.next().unwrap_or("").to_owned();
+    let mut len = 0usize;
+    let mut auth = None;
+    let mut sha = None;
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+            break;
+        }
+        let (k, v) = h.split_once(':').unwrap_or((&h, ""));
+        let v = v.trim().to_owned();
+        match k.to_ascii_lowercase().as_str() {
+            "content-length" => len = v.parse().unwrap_or(0),
+            "authorization" => auth = Some(v),
+            "propel-sha256" => sha = Some(v),
+            _ => {}
+        }
+    }
+    let mut body = vec![0u8; len];
+    if r.read_exact(&mut body).is_err() {
+        return;
+    }
+    let reply = if tcp && auth.as_deref() != Some(&format!("Bearer {TOKEN}")) {
+        Reply::status(401, "unauthorized", "missing or wrong API token")
+    } else {
+        route(state, &method, &target, &body, sha.as_deref())
+    };
+    let reason = match reply.status {
+        200 => "OK",
+        201 => "Created",
+        _ => "X",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nConnection: close\r\n",
+        reply.status, reply.content_type
+    );
+    if let Some(a) = &reply.api {
+        head.push_str(&format!("Propel-Api: {a}\r\n"));
+    }
+    if !reply.to_eof {
+        head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+    }
+    head.push_str("\r\n");
+    let _ = w.write_all(head.as_bytes());
+    if method != "HEAD" {
+        let _ = w.write_all(&reply.body);
+    }
+    let _ = w.flush();
+}
+
+/// The answer to one request.
+fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: Option<&str>) -> Reply {
+    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    s.seen.push(Seen {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        body: if target.starts_with("/v1/blobs") {
+            Value::Null
+        } else {
+            parsed.clone()
+        },
+    });
+    let key = format!("{method} {target}");
+    let exact = format!("{method} {}$", target.split('?').next().unwrap_or(""));
+    if let Some(i) = s.scripts.iter().position(|(k, _, _)| {
+        if k.ends_with('$') {
+            *k == exact
+        } else {
+            key.starts_with(k.as_str())
+        }
+    }) {
+        let (_, reply, once) = s.scripts[i].clone();
+        if once {
+            s.scripts.remove(i);
+        }
+        return reply;
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let q = |k: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .map(str::to_owned)
+    };
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method, segs.as_slice()) {
+        ("GET", ["v1", "health"]) => Reply::json(
+            200,
+            &json!({"version": "0.2.0", "api": 1, "backend": "firecracker", "features": s.features}),
+        ),
+        ("HEAD", ["v1", "blobs", d]) => {
+            let d = d.trim_start_matches("sha256:");
+            if d.len() != 64 {
+                Reply::raw(400, "")
+            } else if s.blobs.contains_key(d) {
+                Reply::raw(200, "")
+            } else {
+                Reply::raw(404, "")
+            }
+        }
+        ("POST", ["v1", "blobs"]) => {
+            use sha2::Digest;
+            let want = sha.unwrap_or("").trim_start_matches("sha256:").to_owned();
+            let got = hex::encode(sha2::Sha256::digest(body));
+            if want != got {
+                Reply::status(400, "invalid_argument", "the body doesn't hash to Propel-Sha256")
+            } else {
+                s.blob_posts += 1;
+                s.blobs.insert(got.clone(), body.to_vec());
+                Reply::json(201, &json!({"sha256": got, "bytes": body.len()}))
+            }
+        }
+        ("POST", ["v1", "snapshots", "prune"]) => strict(
+            &parsed,
+            &[
+                "expired",
+                "stale",
+                "keep_expired",
+                "keep_stale",
+                "keep_last",
+                "dry_run",
+                "verify",
+                "remote",
+            ],
+        )
+        .unwrap_or_else(|| Reply::json(200, &json!({"removed": [], "freed_bytes": 0}))),
+        ("POST", ["v1", "snapshots"]) => build(&mut s, &parsed),
+        ("GET", ["v1", "snapshots"]) => Reply::json(200, &Value::Array(s.snapshots.clone())),
+        ("DELETE", ["v1", "snapshots", id]) => {
+            let force = q("force").as_deref() == Some("true");
+            match s
+                .snapshots
+                .iter()
+                .position(|x| x["id"] == *id || x["name"] == *id)
+            {
+                None => not_found("snapshot", id),
+                Some(i) => {
+                    let sid = s.snapshots[i]["id"].clone();
+                    if !force && s.instances.iter().any(|x| x["snapshot"] == sid) {
+                        Reply::status(409, "in_use", "live instances restore from it")
+                    } else {
+                        s.snapshots.remove(i);
+                        Reply::json(200, &json!({"removed": [sid], "freed_bytes": 1000}))
+                    }
+                }
+            }
+        }
+        ("POST", ["v1", "instances"]) => {
+            let delay = s.spawn_delay;
+            if !delay.is_zero() {
+                drop(s);
+                std::thread::sleep(delay);
+                s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            spawn(&mut s, &parsed)
+        }
+        ("GET", ["v1", "instances"]) => Reply::json(200, &Value::Array(s.instances.clone())),
+        ("GET", ["v1", "instances", id]) => match find(&mut s.instances, id) {
+            Some(v) => Reply::json(200, v),
+            None => not_found("instance", id),
+        },
+        ("DELETE", ["v1", "instances", id]) => {
+            match s
+                .instances
+                .iter()
+                .position(|x| x["id"] == *id || x["name"] == *id)
+            {
+                Some(i) => {
+                    let v = s.instances.remove(i);
+                    Reply::json(200, &json!({"id": v["id"], "state": "gone"}))
+                }
+                None if q("ignore_missing").as_deref() == Some("true") => {
+                    Reply::json(200, &json!({"id": id, "state": "gone"}))
+                }
+                None => not_found("instance", id),
+            }
+        }
+        ("POST", ["v1", "instances", id, "reset"]) => {
+            if let Some(r) = strict(&parsed, &["timeout_ms"]) {
+                return r;
+            }
+            s.next += 1;
+            let new = format!("i-{}", s.next);
+            match s
+                .instances
+                .iter()
+                .position(|x| x["id"] == *id || x["name"] == *id)
+            {
+                None => not_found("instance", id),
+                Some(i) => {
+                    let old = s.instances.remove(i);
+                    let log = s
+                        .logs
+                        .get(old["id"].as_str().unwrap_or(""))
+                        .cloned()
+                        .unwrap_or_default();
+                    let v = instance(
+                        &new,
+                        old["name"].as_str(),
+                        old["snapshot"].as_str().unwrap_or(""),
+                        old["snapshot_name"].as_str().unwrap_or(""),
+                        log.len() as u64,
+                    );
+                    s.logs.insert(new.clone(), log);
+                    s.instances.push(v.clone());
+                    Reply::json(200, &v)
+                }
+            }
+        }
+        ("PUT", ["v1", "instances", id, "metadata"]) => match find(&mut s.instances, id) {
+            Some(_) => Reply::json(200, &json!({"version": 1})),
+            None => not_found("instance", id),
+        },
+        ("POST", ["v1", "instances", id, "exec"]) => exec(&mut s, id, &parsed),
+        ("GET", ["v1", "instances", id, "logs"]) => {
+            let Some(inst) = find(&mut s.instances, id).cloned() else {
+                return not_found("instance", id);
+            };
+            let iid = inst["id"].as_str().unwrap_or("").to_owned();
+            let text = s.logs.get(&iid).cloned().unwrap_or_default();
+            let from = q("from")
+                .and_then(|f| f.parse::<usize>().ok())
+                .unwrap_or_else(|| inst["log_offset"].as_u64().unwrap_or(0) as usize)
+                .min(text.len());
+            let follow = q("follow").as_deref() == Some("true");
+            drop(s);
+            let mut lines = Vec::new();
+            let mut off = from;
+            // Like the engine: `text` without its line break, `next` past it.
+            for l in text[from..].split_inclusive('\n') {
+                let t = l.trim_end_matches('\n').trim_end_matches('\r');
+                lines.push(json!({"offset": off, "next": off + l.len(), "text": t}).to_string());
+                off += l.len();
+            }
+            if follow {
+                // A keepalive, as the engine sends after 10 s of quiet.
+                lines.push(String::new());
+            }
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            Reply::stream(&refs)
+        }
+        _ => Reply::status(404, "not_found", &format!("no route {method} {path}")),
+    }
+}
+
+fn build(s: &mut State, req: &Value) -> Reply {
+    if let Some(r) = strict(
+        req,
+        &[
+            "recipe",
+            "name",
+            "store",
+            "force",
+            "max_age_s",
+            "locked",
+            "lock",
+            "origin",
+            "inputs",
+        ],
+    ) {
+        return r;
+    }
+    if let Some(inputs) = req.get("inputs") {
+        if let Some(r) = strict(
+            inputs,
+            &[
+                "plugins",
+                "files",
+                "world",
+                "mods",
+                "server_jar",
+                "forwarding_secret",
+            ],
+        ) {
+            return r;
+        }
+        let mut digests = Vec::new();
+        for k in ["plugins", "mods"] {
+            for list in inputs
+                .get(k)
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|o| o.values())
+            {
+                for f in list.as_array().into_iter().flatten() {
+                    if let Some(r) = strict(f, &["name", "sha256"]) {
+                        return r;
+                    }
+                    digests.push(f["sha256"].as_str().unwrap_or("").to_owned());
+                }
+            }
+        }
+        for d in inputs
+            .get("files")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|o| o.values())
+        {
+            digests.push(d.as_str().unwrap_or("").to_owned());
+        }
+        for k in ["world", "server_jar", "forwarding_secret"] {
+            if let Some(d) = inputs.get(k).and_then(Value::as_str) {
+                digests.push(d.to_owned());
+            }
+        }
+        if let Some(d) = digests.iter().find(|d| !s.blobs.contains_key(*d)) {
+            return Reply::status(
+                400,
+                "invalid_argument",
+                &format!("blob sha256:{d} was not uploaded (POST /v1/blobs first)"),
+            );
+        }
+    }
+    let recipe: toml::Table = match req["recipe"].as_str().unwrap_or("").parse() {
+        Ok(t) => t,
+        Err(e) => return Reply::status(422, "recipe_invalid", &format!("invalid recipe: {e}")),
+    };
+    let ty = recipe
+        .get("server")
+        .and_then(|s| s.get("type"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("paper")
+        .to_owned();
+    let (kind, version) = ty.split_once('@').unwrap_or((&ty, ""));
+    let name = req["name"].as_str().unwrap_or("unnamed").to_owned();
+    let force = req["force"].as_bool().unwrap_or(false);
+    let mut lines =
+        vec![json!({"event": "progress", "phase": "resolve", "msg": "resolving the recipe"}).to_string()];
+    if !force && let Some(found) = s.snapshots.iter().find(|x| x["name"] == name.as_str()) {
+        let mut v = found.clone();
+        v["cached"] = json!(true);
+        lines.push(json!({"event": "progress", "phase": "commit"}).to_string());
+        lines.push(json!({"event": "result", "snapshot": v}).to_string());
+    } else {
+        s.next += 1;
+        let id = format!("snp_{:016x}", s.next);
+        let v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
+        s.snapshots.push(v.clone());
+        for phase in ["bake", "boot", "warmup", "snapshot", "commit"] {
+            lines.push(json!({"event": "progress", "phase": phase}).to_string());
+        }
+        lines.push(json!({"event": "result", "snapshot": v}).to_string());
+    }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    Reply::stream(&refs)
+}
+
+fn spawn(s: &mut State, req: &Value) -> Reply {
+    if let Some(r) = strict(
+        req,
+        &[
+            "snapshot",
+            "name",
+            "count",
+            "clock_offset_ms",
+            "wait",
+            "timeout_ms",
+            "wait_capacity_ms",
+            "rebuild_stale",
+            "replace",
+            "inject_entropy",
+            "auto_name",
+            "volume",
+            "wake",
+            "metadata",
+        ],
+    ) {
+        return r;
+    }
+    let snap = req["snapshot"].as_str().unwrap_or("");
+    let Some(found) = s
+        .snapshots
+        .iter()
+        .find(|x| x["id"] == snap || x["name"] == snap)
+        .cloned()
+    else {
+        return not_found("snapshot", snap);
+    };
+    let name = req["name"].as_str();
+    if let Some(n) = name
+        && s.instances.iter().any(|x| x["name"] == n)
+    {
+        return Reply::status(409, "name_conflict", &format!("an instance is already named {n}"));
+    }
+    s.next += 1;
+    let id = format!("i-{}", s.next);
+    let log = format!("{}[12:00:05 INFO]: restored\n", s.boot_log);
+    let offset = s.boot_log.len() as u64;
+    let v = instance(
+        &id,
+        name,
+        found["id"].as_str().unwrap_or(""),
+        found["name"].as_str().unwrap_or(""),
+        offset,
+    );
+    s.logs.insert(id, log);
+    s.instances.push(v.clone());
+    Reply::json(201, &v)
+}
+
+fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
+    if let Some(r) = strict(req, &["line", "expect", "idle_ms", "timeout_ms"]) {
+        return r;
+    }
+    let Some(inst) = find(&mut s.instances, id).cloned() else {
+        return not_found("instance", id);
+    };
+    let line = req["line"].as_str().unwrap_or("");
+    if line.is_empty() || line.chars().any(char::is_control) {
+        return Reply::status(400, "invalid_argument", "line must be one console line");
+    }
+    let out = s
+        .exec
+        .get(line)
+        .cloned()
+        .unwrap_or_else(|| vec![format!("[12:00:10 INFO]: ran {line}")]);
+    let iid = inst["id"].as_str().unwrap_or("").to_owned();
+    let log = s.logs.entry(iid).or_default();
+    let from = log.len();
+    for l in &out {
+        log.push_str(l);
+        log.push('\n');
+    }
+    let to = log.len();
+    match req.get("expect").and_then(Value::as_str) {
+        Some(re) => {
+            let r = regex::Regex::new(re).expect("test regex");
+            // Like the engine: the lines up to the first match.
+            if let Some(at) = out.iter().position(|l| r.is_match(&strip_ansi(l))) {
+                let out: Vec<String> = out[..=at].iter().map(|l| strip_ansi(l)).collect();
+                Reply::json(
+                    200,
+                    &json!({"matched": true, "lines": out, "offset_from": from, "offset_to": to}),
+                )
+            } else {
+                Reply::error(
+                    422,
+                    "expect_not_matched",
+                    &format!("no line matched {re:?}"),
+                    json!({"expect": re, "lines": out}),
+                )
+            }
+        }
+        None => Reply::json(
+            200,
+            &json!({"matched": false, "lines": out, "offset_from": from, "offset_to": to}),
+        ),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CliReply {
+    Out {
+        code: i32,
+        stdout: String,
+        stderr: String,
+    },
+    Timeout,
+    Fail,
+}
+
+/// Plays `propel-engine connect --json`.
+pub struct ScriptedRunner {
+    reply: Mutex<CliReply>,
+    calls: Mutex<Vec<Cmd>>,
+}
+
+impl ScriptedRunner {
+    pub fn calls(&self) -> Vec<Cmd> {
+        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+}
+
+impl Runner for ScriptedRunner {
+    fn run(&self, cmd: &Cmd, progress: &mut dyn FnMut(&str)) -> std::io::Result<Output> {
+        if let Ok(mut c) = self.calls.lock() {
+            c.push(cmd.clone());
+        }
+        let reply = self.reply.lock().map(|r| r.clone()).unwrap_or(CliReply::Fail);
+        match reply {
+            CliReply::Fail => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such file")),
+            CliReply::Timeout => Ok(Output {
+                timed_out: true,
+                ..Output::default()
+            }),
+            CliReply::Out { code, stdout, stderr } => {
+                for l in stderr.lines() {
+                    progress(l);
+                }
+                Ok(Output {
+                    code: Some(code),
+                    stdout: stdout.into_bytes(),
+                    stderr: stderr.into_bytes(),
+                    timed_out: false,
+                })
+            }
+        }
+    }
+}
+
+/// A buffer sink.
+pub type Buf = Arc<Mutex<Vec<u8>>>;
+
+/// A fake runtime, a scripted engine CLI and captured output.
+pub struct TestEnv {
+    pub engine: FakeEngine,
+    pub runner: Arc<ScriptedRunner>,
+    pub dir: tempfile::TempDir,
+    pub out: Buf,
+    pub err: Buf,
+    pub token_file: PathBuf,
+}
+
+impl Default for TestEnv {
+    fn default() -> Self {
+        TestEnv::new()
+    }
+}
+
+impl TestEnv {
+    pub fn new() -> TestEnv {
+        let engine = FakeEngine::start();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_file = dir.path().join("api-token");
+        std::fs::write(&token_file, format!("{TOKEN}\n")).expect("token");
+        std::fs::create_dir_all(dir.path().join("tmp")).expect("tmp");
+        let t = TestEnv {
+            runner: Arc::new(ScriptedRunner {
+                reply: Mutex::new(CliReply::Fail),
+                calls: Mutex::new(Vec::new()),
+            }),
+            engine,
+            dir,
+            out: Arc::default(),
+            err: Arc::default(),
+            token_file,
+        };
+        t.engine_cli_default();
+        t
+    }
+
+    /// `connect --json` answers as the runtime would: this fake runtime, running.
+    pub fn engine_cli_default(&self) {
+        let tf = self.token_file.display().to_string();
+        self.engine_cli(0, &connect_json(&self.engine.url(), Some(&tf), true), "");
+    }
+
+    pub fn engine_cli(&self, code: i32, stdout: &str, stderr: &str) {
+        if let Ok(mut r) = self.runner.reply.lock() {
+            *r = CliReply::Out {
+                code,
+                stdout: stdout.to_owned(),
+                stderr: stderr.to_owned(),
+            };
+        }
+    }
+
+    pub fn engine_cli_timeout(&self) {
+        if let Ok(mut r) = self.runner.reply.lock() {
+            *r = CliReply::Timeout;
+        }
+    }
+
+    pub fn engine_cli_fails(&self) {
+        if let Ok(mut r) = self.runner.reply.lock() {
+            *r = CliReply::Fail;
+        }
+    }
+
+    /// A [`Ctx`] on this environment, with a signal flag of its own.
+    pub fn ctx(&self) -> Ctx {
+        let signal: &'static AtomicI32 = Box::leak(Box::new(AtomicI32::new(0)));
+        Ctx {
+            env: Env::from_pairs([("PROPEL_ENGINE", "/opt/propel/bin/propel-engine"), ("PATH", "")]),
+            stdout: self.out.clone(),
+            stderr: self.err.clone(),
+            stdout_tty: false,
+            stderr_tty: false,
+            os: Os::Linux,
+            runner: self.runner.clone(),
+            signal,
+            inherit_stdio: false,
+            poll: Duration::from_millis(10),
+            temp: self.dir.path().join("tmp"),
+            version: "0.1.0".into(),
+        }
+    }
+
+    /// Runs `propel-box <args>` on `ctx`: its exit code, stdout and stderr.
+    pub fn run_with(&self, ctx: &Ctx, args: &[&str]) -> (u8, String, String) {
+        self.out.lock().map(|mut b| b.clear()).ok();
+        self.err.lock().map(|mut b| b.clear()).ok();
+        let mut argv = vec!["propel-box".to_owned()];
+        argv.extend(args.iter().map(|s| (*s).to_owned()));
+        let code = crate::run(argv, ctx);
+        let text =
+            |b: &Buf| String::from_utf8_lossy(&b.lock().map(|b| b.clone()).unwrap_or_default()).into_owned();
+        (code, text(&self.out), text(&self.err))
+    }
+
+    pub fn run(&self, args: &[&str]) -> (u8, String, String) {
+        self.run_with(&self.ctx(), args)
+    }
+
+    /// A file under the test directory.
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    /// A plugin jar with `plugin_yml` as its descriptor.
+    pub fn jar(&self, rel: &str, plugin_yml: &str) -> PathBuf {
+        let p = self.path(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).expect("jar"));
+        z.start_file("plugin.yml", zip::write::SimpleFileOptions::default())
+            .expect("entry");
+        z.write_all(plugin_yml.as_bytes()).expect("write");
+        z.finish().expect("finish");
+        p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fake_refuses_unknown_fields_and_bad_tokens() {
+        let t = TestEnv::new();
+        let ctx = t.ctx();
+        let c = crate::client::Client::open(&ctx, &mut |_| {}).unwrap();
+        let e = c
+            .json::<Value>(
+                "POST",
+                "/v1/instances",
+                Some(&json!({"snapshot": "x", "bogus": 1})),
+            )
+            .unwrap_err();
+        assert!(e.message.contains("unknown field `bogus`"));
+        let e = c
+            .json::<Value>(
+                "POST",
+                "/v1/snapshots",
+                Some(
+                    &json!({"recipe": "", "inputs": {"plugins": {"0": [{"name": "a.jar", "sha256": "00"}]}}}),
+                ),
+            )
+            .unwrap_err();
+        assert!(e.message.contains("was not uploaded"));
+        std::fs::write(&t.token_file, "wrong").unwrap();
+        assert_eq!(c.snapshots().unwrap_err().code, "unauthorized");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serves_a_unix_socket_without_a_token() {
+        let mut t = TestEnv::new();
+        let sock = t.path("propel.sock");
+        t.engine.serve_unix(&sock);
+        let mut ctx = t.ctx();
+        ctx.env.set("PROPEL_HOST", &format!("unix:{}", sock.display()));
+        let c = crate::client::Client::open(&ctx, &mut |_| {}).unwrap();
+        assert!(c.snapshots().unwrap().is_empty());
+        assert_eq!(c.features().unwrap().len(), 3);
+    }
+}

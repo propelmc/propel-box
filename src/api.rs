@@ -1,0 +1,445 @@
+//! The engine's HTTP `/v1` objects Propel Box sends and reads (`docs/api-v1.md`; the engine's
+//! `propel-proto` `api.rs` is the source of truth).
+//!
+//! **Requests are exact.** The engine rejects unknown fields in every request object
+//! (`deny_unknown_fields`), so each request here has only fields the engine has, named as it names
+//! them, and leaves out what it doesn't set (an absent field is the engine's default).
+//! `testkit.rs`'s fake engine refuses unknown fields the same way.
+//!
+//! **Responses are lenient.** Only the fields Propel Box reads are typed; each has a default, and
+//! anything else is ignored, so a newer engine's additions never break it.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// `POST /v1/snapshots` (`CreateSnapshotRequest`). The recipe goes as `propel.toml` text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CreateSnapshotRequest {
+    pub recipe: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `"disk"` or `"memory"`.
+    pub store: &'static str,
+    pub force: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_age_s: Option<u64>,
+    /// The base recipe's `propel.lock` text, which pins its remote inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
+    /// The base recipe's path, for the engine's messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<UploadedInputs>,
+}
+
+/// A recipe's local inputs, uploaded as blobs (`UploadedInputs`): array indexes (as JSON object
+/// keys) to digests (bare hex).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UploadedInputs {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<u32, Vec<UploadedFile>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<u32, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mods: BTreeMap<u32, Vec<UploadedFile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_jar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarding_secret: Option<String>,
+}
+
+impl UploadedInputs {
+    pub fn is_empty(&self) -> bool {
+        *self == UploadedInputs::default()
+    }
+}
+
+/// One jar of a `path` plugin (`UploadedFile`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UploadedFile {
+    pub name: String,
+    pub sha256: String,
+}
+
+/// `POST /v1/instances` (`CreateInstanceRequest`): the fields Propel Box sets.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CreateInstanceRequest {
+    pub snapshot: String,
+    pub name: String,
+    pub wait_capacity_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// `POST /v1/instances/{id}/exec` (`ExecRequest`), a console line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExecRequest {
+    pub line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
+    pub timeout_ms: u64,
+}
+
+/// `POST /v1/snapshots/prune` (`PruneRequest`) as Propel Box sends it: keep every expired and
+/// stale snapshot (they may be someone else's), so the engine sweeps only what nothing uses
+/// (unreferenced blobs and images, leftovers, broken snapshots). `expired`/`stale: false` say the
+/// same to a daemon older than `keep_*`. A `dry_run` first shows whether that would touch a
+/// snapshot that isn't Propel Box's (`commands::cache`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PruneRequest {
+    pub keep_expired: bool,
+    pub keep_stale: bool,
+    pub expired: bool,
+    pub stale: bool,
+    pub dry_run: bool,
+}
+
+/// `{"server": {type, version, build}}` of a snapshot's `guest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct GuestServer {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub version: String,
+    pub build: Option<u64>,
+    pub loader: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Guest {
+    pub server: GuestServer,
+}
+
+/// A Snapshot (the manifest's fields flattened, plus the API's view).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    pub id: String,
+    pub name: Option<String>,
+    pub state: Option<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub max_age_s: Option<u64>,
+    pub guest: Guest,
+    pub eligible: bool,
+    pub ineligible_reasons: Vec<IneligibleReason>,
+    pub cached: bool,
+    pub bytes: Option<u64>,
+    /// A `broken` listing's reason.
+    pub error: Option<String>,
+}
+
+impl Snapshot {
+    /// Whether a box can restore from it: `ready` (or a listing without a state) and eligible.
+    pub fn usable(&self) -> bool {
+        self.eligible && self.state.as_deref().is_none_or(|s| s == "ready")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct IneligibleReason {
+    pub field: String,
+    pub kind: String,
+}
+
+/// One line of a streamed build (`BuildEvent`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BuildEvent {
+    Progress {
+        phase: String,
+        #[serde(default)]
+        msg: Option<String>,
+    },
+    Result {
+        snapshot: Box<Snapshot>,
+    },
+    Error {
+        error: ErrorObject,
+    },
+}
+
+/// The engine's error object.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ErrorObject {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub details: Value,
+}
+
+/// `{"error": {...}}`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ErrorBody {
+    pub error: ErrorObject,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Port {
+    pub guest: u16,
+    pub proto: String,
+    pub role: Option<String>,
+    pub host: Option<String>,
+    pub direct: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Timings {
+    pub api_to_ready: Option<f64>,
+    pub load_to_slp: Option<f64>,
+}
+
+/// An Instance.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Instance {
+    pub id: String,
+    pub name: Option<String>,
+    pub snapshot: String,
+    pub snapshot_name: Option<String>,
+    pub state: String,
+    pub ports: Vec<Port>,
+    pub timings_ms: Timings,
+    pub created_at: Option<String>,
+    pub log_offset: Option<u64>,
+    pub error: Option<ErrorObject>,
+}
+
+impl Instance {
+    /// Whether its server is (or is about to be) up: `ready` or `starting`.
+    pub fn is_live(&self) -> bool {
+        matches!(self.state.as_str(), "ready" | "starting")
+    }
+
+    /// The game port's address for clients: its `host` (`127.0.0.1:<port>`). Never `direct`, the
+    /// guest itself, which only the runtime's own host (inside the VM on macOS) can reach.
+    pub fn address(&self) -> Option<&str> {
+        let game = self
+            .ports
+            .iter()
+            .find(|p| p.role.as_deref() == Some("game"))
+            .or_else(|| self.ports.first())?;
+        game.host.as_deref()
+    }
+
+    /// What people call it: its name, else its id.
+    pub fn handle(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// `POST /v1/instances/{id}/exec`'s console answer (`ExecResponse`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ExecResponse {
+    pub matched: bool,
+    pub lines: Vec<String>,
+}
+
+/// One line of `GET /v1/instances/{id}/logs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LogEvent {
+    pub offset: u64,
+    pub next: u64,
+    pub text: String,
+}
+
+/// `DELETE /v1/snapshots/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Removed {
+    pub removed: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+/// `GET /v1/health` (the fields Propel Box reads).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Health {
+    pub version: String,
+    pub api: u32,
+    pub backend: Option<String>,
+    pub features: Vec<String>,
+}
+
+/// `text` without ANSI escape sequences (log lines keep them; `exec` strips them).
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// Captured daemon output, verbatim from `docs/api-v1.md` ("Captured" examples of a KVM
+    /// integration run): the source of truth for these shapes.
+    #[test]
+    fn parses_real_instance_response_shape() {
+        let i: Instance = serde_json::from_str(&fixture("instance.json")).unwrap();
+        assert_eq!(i.id, "ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG");
+        assert_eq!(i.state, "ready");
+        assert_eq!(i.address(), Some("127.0.0.1:25600"));
+        assert_eq!(i.log_offset, Some(15764));
+        assert_eq!(i.timings_ms.api_to_ready, Some(154.960803));
+        assert_eq!(i.handle(), "ins_01M9FRDT7Y3FJ3MH3JDZP0XMJG");
+        let crashed: Instance = serde_json::from_str(&fixture("instance-crashed.json")).unwrap();
+        assert_eq!(crashed.state, "crashed");
+        assert_eq!(crashed.error.unwrap().code, "guest_crashed");
+        assert_eq!(crashed.ports.len(), 2);
+    }
+
+    #[test]
+    fn parses_real_snapshot_response_shape() {
+        let s: Snapshot = serde_json::from_str(&fixture("snapshot.json")).unwrap();
+        assert_eq!(s.id, "snp_01M9FRCN4W4823QYAN6T0J7J6E");
+        assert_eq!(s.name.as_deref(), Some("lp-demo"));
+        assert_eq!(s.guest.server.kind, "paper");
+        assert_eq!(s.guest.server.version, "26.3");
+        assert_eq!(s.guest.server.build, Some(273));
+        assert!(s.eligible);
+        assert!(!s.cached);
+        assert_eq!(s.max_age_s, Some(604_800));
+        assert_eq!(s.bytes, Some(2_147_530_954));
+    }
+
+    #[test]
+    fn parses_real_error_and_health_shapes() {
+        let e: ErrorBody = serde_json::from_str(&fixture("capacity-exhausted.json")).unwrap();
+        assert_eq!(e.error.code, "capacity_exhausted");
+        assert!(e.error.retryable);
+        assert_eq!(e.error.details["retry_after_s"], 1);
+        let h: Health = serde_json::from_str(&fixture("health.json")).unwrap();
+        assert_eq!((h.api, h.backend.as_deref()), (1, Some("firecracker")));
+        assert!(h.features.is_empty(), "the captured daemon predates features");
+    }
+
+    #[test]
+    fn parses_build_stream_events() {
+        let lines = [
+            r#"{"event":"progress","phase":"resolve","msg":"resolving the recipe"}"#,
+            r#"{"event":"progress","phase":"settle"}"#,
+            r#"{"event":"result","snapshot":{"id":"snp_1","name":"box-x","eligible":true,"ineligible_reasons":[],"cached":true}}"#,
+            r#"{"event":"error","error":{"code":"boot_failed","message":"no","retryable":false,"details":{"log_tail":["a"]}}}"#,
+        ];
+        let ev: Vec<BuildEvent> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(
+            ev[0],
+            BuildEvent::Progress {
+                phase: "resolve".into(),
+                msg: Some("resolving the recipe".into())
+            }
+        );
+        assert!(matches!(&ev[1], BuildEvent::Progress { msg: None, .. }));
+        assert!(matches!(&ev[2], BuildEvent::Result { snapshot } if snapshot.cached));
+        assert!(matches!(&ev[3], BuildEvent::Error { error } if error.code == "boot_failed"));
+    }
+
+    #[test]
+    fn requests_serialize_as_the_engine_reads_them() {
+        let mut inputs = UploadedInputs::default();
+        assert!(inputs.is_empty());
+        inputs.plugins.insert(
+            2,
+            vec![UploadedFile {
+                name: "A.jar".into(),
+                sha256: "ab".into(),
+            }],
+        );
+        inputs.world = Some("cd".into());
+        let r = CreateSnapshotRequest {
+            recipe: "[server]\n".into(),
+            name: Some("box-x".into()),
+            store: "memory",
+            force: true,
+            max_age_s: Some(86_400),
+            lock: None,
+            origin: None,
+            inputs: Some(inputs),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"recipe": "[server]\n", "name": "box-x", "store": "memory", "force": true,
+                "max_age_s": 86400, "inputs": {"plugins": {"2": [{"name": "A.jar", "sha256": "ab"}]}, "world": "cd"}})
+        );
+        let i = CreateInstanceRequest {
+            snapshot: "snp_1".into(),
+            name: "b".into(),
+            wait_capacity_ms: 60_000,
+            metadata: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&i).unwrap(),
+            serde_json::json!({"snapshot": "snp_1", "name": "b", "wait_capacity_ms": 60000})
+        );
+        let e = ExecRequest {
+            line: "list".into(),
+            expect: None,
+            timeout_ms: 5,
+        };
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({"line": "list", "timeout_ms": 5})
+        );
+    }
+
+    #[test]
+    fn instance_addresses() {
+        let mut i = Instance::default();
+        assert_eq!(i.address(), None);
+        i.ports.push(Port {
+            guest: 8123,
+            direct: Some("10.201.0.2:8123".into()),
+            ..Port::default()
+        });
+        assert_eq!(i.address(), None, "direct is never handed out");
+        i.ports[0].host = Some("127.0.0.1:25601".into());
+        assert_eq!(i.address(), Some("127.0.0.1:25601"));
+        i.name = Some("n".into());
+        assert_eq!(i.handle(), "n");
+    }
+
+    #[test]
+    fn strips_ansi() {
+        assert_eq!(strip_ansi("\x1b[33m[INFO]\x1b[0m hi"), "[INFO] hi");
+        assert_eq!(strip_ansi("a\x1b7b"), "ab");
+        assert_eq!(strip_ansi("end\x1b"), "end");
+        assert_eq!(strip_ansi("plain"), "plain");
+    }
+}

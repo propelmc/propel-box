@@ -1,0 +1,31 @@
+{
+  "id": "ins_01M9FRKCYWB56AES4HY2BM66GV",
+  "name": null,
+  "snapshot": "snp_01M9FRC9K5MJZ5WYC6SNAZ4T7T",
+  "state": "crashed",
+  "slot": 3,
+  "backend": "firecracker",
+  "memory_backing": "hugetlb-2m",
+  "ports": [
+    {"guest": 25565, "proto": "tcp", "role": "game", "host": "127.0.0.1:25660", "direct": "10.201.3.2:25565"},
+    {"guest": 8123, "proto": "tcp", "host": "127.0.0.1:25661", "direct": "10.201.3.2:8123"}
+  ],
+  "clock": {"offset_ms": 0, "target_ns": 1796899190002759504, "guest_wall_delta_ms": -1, "steps": 1,
+            "rng_injected": 32, "first_delta_ms": -1.916349, "ur0": "5d1e293b2f303fb7f31b3a6c63201de1"},
+  "timings_ms": {"vmm_spawn": 0.679, "load": 20.644, "step": 5.77, "slp": 105.86,
+                 "api_to_ready": 386.784611, "load_to_slp": 132.356, "admit": 245.459},
+  "pid": 12242,
+  "created_at": "2026-12-10T10:39:49.724094742Z",
+  "error": {
+    "code": "guest_crashed",
+    "message": "guest crashed: firecracker exited (signal: 9 (SIGKILL))",
+    "retryable": false,
+    "details": {
+      "log_tail": [
+        "fc: 2026-12-10T10:39:49.989719363 [anonymous-instance:fc_vcpu 1] Received a VcpuEvent…",
+        "fc: 2026-12-10T10:39:49.990936681 [anonymous-instance:fc_vcpu 0] Received a VcpuEvent…"
+      ]
+    }
+  },
+  "log_offset": 5464
+}

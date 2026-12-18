@@ -1,0 +1,2 @@
+# Files the coverage gate (scripts/coverage-gate.sh) reports but doesn't fail, one per line:
+# `src/path.rs  # why no test can reach the rest`. Keep it empty when you can.

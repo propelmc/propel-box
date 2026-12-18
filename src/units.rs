@@ -1,0 +1,170 @@
+//! The values flags take: durations (`--timeout 30s`, `--wait-capacity 2m`, `--max-age 1d12h`)
+//! and memory sizes (`--mem 4G`), plus their display.
+//!
+//! A **duration** is one or more `<integer><unit>` parts in descending order, units `d`, `h`,
+//! `m`, `s`, `ms` (the recipe's own syntax, `docs/recipe.md` "Durations"), or a bare integer of
+//! seconds. A **size** is MiB: a bare integer, or `<integer>` with `M`/`MiB`/`MB` or
+//! `G`/`GiB`/`GB` (any case; binary units either way, as the recipe's `java.heap`).
+
+use crate::error::{Error, Result};
+use std::time::Duration;
+
+/// `s` as a duration.
+pub fn parse_duration(s: &str) -> Result<Duration> {
+    let bad = || {
+        Error::invalid(format!(
+            "{s:?} is not a duration (e.g. 30s, 2m, 1h30m, 500ms; a bare number is seconds)"
+        ))
+    };
+    let t = s.trim();
+    if t.is_empty() {
+        return Err(bad());
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<u64>().map(Duration::from_secs).map_err(|_| bad());
+    }
+    const UNITS: [(&str, u64); 5] = [
+        ("d", 86_400_000),
+        ("h", 3_600_000),
+        ("m", 60_000),
+        ("s", 1000),
+        ("ms", 1),
+    ];
+    let mut rest = t;
+    let mut total: u64 = 0;
+    let mut last = usize::MAX;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Err(bad());
+        }
+        let n: u64 = rest[..digits].parse().map_err(|_| bad())?;
+        rest = &rest[digits..];
+        let unit_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let unit = &rest[..unit_len];
+        rest = &rest[unit_len..];
+        let i = UNITS.iter().position(|(u, _)| *u == unit).ok_or_else(bad)?;
+        if last != usize::MAX && i <= last {
+            return Err(bad());
+        }
+        last = i;
+        total = n
+            .checked_mul(UNITS[i].1)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(bad)?;
+    }
+    Ok(Duration::from_millis(total))
+}
+
+/// `s` as MiB.
+pub fn parse_mib(s: &str) -> Result<u32> {
+    let bad = || Error::invalid(format!("{s:?} is not a memory size (e.g. 2048, 2048M, 4G)"));
+    let t = s.trim();
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return Err(bad());
+    }
+    let n: u64 = t[..digits].parse().map_err(|_| bad())?;
+    let factor = match t[digits..].to_ascii_lowercase().as_str() {
+        "" | "m" | "mb" | "mib" => 1,
+        "g" | "gb" | "gib" => 1024,
+        _ => return Err(bad()),
+    };
+    n.checked_mul(factor)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(bad)
+}
+
+/// `d` for people: `350ms`, `2.1s`, `3m05s`, `2h10m`, `1d4h`.
+pub fn human_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    let s = d.as_secs();
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if s < 60 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else if s < 86_400 {
+        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    } else {
+        format!("{}d{}h", s / 86_400, (s % 86_400) / 3600)
+    }
+}
+
+/// `n` bytes for people: `512 B`, `12.0 MiB`, `1.5 GiB`.
+pub fn human_bytes(n: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let f = n as f64;
+    if f < KIB {
+        format!("{n} B")
+    } else if f < KIB * KIB {
+        format!("{:.1} KiB", f / KIB)
+    } else if f < KIB * KIB * KIB {
+        format!("{:.1} MiB", f / (KIB * KIB))
+    } else {
+        format!("{:.1} GiB", f / (KIB * KIB * KIB))
+    }
+}
+
+/// `d` in whole milliseconds, saturating.
+pub fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        let ms = |s: &str| parse_duration(s).map(|d| d.as_millis());
+        assert_eq!(ms("30").unwrap(), 30_000);
+        assert_eq!(ms("250ms").unwrap(), 250);
+        assert_eq!(ms("1m30s").unwrap(), 90_000);
+        assert_eq!(ms(" 2h ").unwrap(), 7_200_000);
+        assert_eq!(ms("1d2h3m4s5ms").unwrap(), 93_784_005);
+        assert_eq!(ms("0s").unwrap(), 0);
+        for bad in [
+            "",
+            "s",
+            "1.5s",
+            "-1s",
+            "1s1m",
+            "1s1s",
+            "10x",
+            "99999999999999999999",
+            "99999999999999999d",
+        ] {
+            let e = parse_duration(bad).unwrap_err();
+            assert_eq!(e.code, "invalid_argument", "{bad}");
+        }
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_mib("2048").unwrap(), 2048);
+        assert_eq!(parse_mib("1536M").unwrap(), 1536);
+        assert_eq!(parse_mib("4G").unwrap(), 4096);
+        assert_eq!(parse_mib("4gib").unwrap(), 4096);
+        assert_eq!(parse_mib("2GB").unwrap(), 2048);
+        for bad in ["", "G", "4T", "0", "9999999G", "1.5G"] {
+            assert!(parse_mib(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn displays() {
+        assert_eq!(human_duration(Duration::from_millis(350)), "350ms");
+        assert_eq!(human_duration(Duration::from_millis(2100)), "2.1s");
+        assert_eq!(human_duration(Duration::from_secs(185)), "3m05s");
+        assert_eq!(human_duration(Duration::from_secs(7800)), "2h10m");
+        assert_eq!(human_duration(Duration::from_secs(100_800)), "1d4h");
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.0 KiB");
+        assert_eq!(human_bytes(12 << 20), "12.0 MiB");
+        assert_eq!(human_bytes(3 << 29), "1.5 GiB");
+        assert_eq!(millis(Duration::from_secs(2)), 2000);
+    }
+}

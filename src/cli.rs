@@ -1,0 +1,489 @@
+//! The command line (clap): `propel box <command>`, run by the front door as the `box` module
+//! (`bin/propel-box`), or directly as `propel-box`.
+//!
+//! **`--exec` pairs with what follows it.** `--expect` and `--timeout` belong to the nearest
+//! `--exec` before them, so `--exec "list" --expect "players online" --exec "save-all"` is two
+//! steps, the first checked. One before any `--exec`, or a second for the same `--exec`, is a
+//! usage error. clap keeps each repeated option's values apart, so [`steps`] pairs them by their
+//! positions on the command line ([`clap::ArgMatches::indices_of`]).
+//!
+//! Global flags follow the front door's conventions: `--json` (also `PROPEL_JSON=1`), `-q`
+//! (`PROPEL_QUIET=1`), `-v` (`PROPEL_VERBOSE=<n>`), and `propel box --doctor [--json]` for
+//! `propel doctor`'s module checks.
+
+use crate::error::{Error, Result};
+use crate::units;
+use clap::{ArgAction, ArgMatches, Args, Parser, Subcommand};
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const ONENABLE_NOTE: &str =
+    "Plugins load and run onEnable() once, when the snapshot is built, not on every restore.";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "propel-box",
+    version,
+    about = "Disposable Minecraft servers for tests and quick checks, restored in a blink",
+    disable_help_subcommand = true,
+    arg_required_else_help = false
+)]
+pub struct Cli {
+    /// Check that Propel Box can work here (for 'propel doctor')
+    #[arg(long, global = false)]
+    pub doctor: bool,
+    /// Print one JSON object (stdout) instead of the human view
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Print only errors and results
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+    /// Say more (repeat for more)
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    pub verbose: u8,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Start a throwaway server, run commands or checks against it, then remove it
+    #[command(after_help = ONENABLE_NOTE)]
+    Run(RunArgs),
+    /// Start a server and leave it running (stop it with 'propel box stop')
+    #[command(after_help = ONENABLE_NOTE)]
+    Start(StartArgs),
+    /// Send a console command to a running box
+    Exec(ExecArgs),
+    /// Put a running box back to its snapshot (a fresh server in a blink)
+    Reset(TargetArgs),
+    /// Print a box's server log
+    Logs(LogsArgs),
+    /// Stop a box and remove it
+    Stop(StopArgs),
+    /// List running boxes and cached box snapshots
+    Ls,
+    /// Remove cached box snapshots
+    Prune(PruneArgs),
+}
+
+/// What a server is made of (shared by `run` and `start`).
+#[derive(Debug, Clone, Args)]
+pub struct ServerArgs {
+    /// The server: paper@1.21.4, purpur@1.21.4#2400, folia@…, velocity@…, fabric@…
+    #[arg(value_name = "SERVER")]
+    pub server: Option<String>,
+    /// A propel.toml (or its directory) to start from; a SERVER replaces its [server]
+    #[arg(long, value_name = "PATH")]
+    pub recipe: Option<PathBuf>,
+    /// Accept the Minecraft EULA (https://aka.ms/MinecraftEULA)
+    #[arg(long)]
+    pub eula: bool,
+    /// A plugin jar, a directory of jars, or modrinth:<project>@<version> (repeatable)
+    #[arg(long = "plugin", value_name = "PATH")]
+    pub plugins: Vec<String>,
+    /// A file to put in the server directory, as DEST=PATH (repeatable)
+    #[arg(long = "file", value_name = "DEST=PATH")]
+    pub files: Vec<String>,
+    /// A server.properties entry, as KEY=VALUE (repeatable)
+    #[arg(long = "prop", value_name = "KEY=VALUE")]
+    pub props: Vec<String>,
+    /// A world: a directory, or a .zip, .tar or .tar.gz of one
+    #[arg(long, value_name = "PATH")]
+    pub world: Option<PathBuf>,
+    /// The server's memory (2G, 3072M; MiB without a unit)
+    #[arg(long, value_name = "SIZE")]
+    pub mem: Option<String>,
+    /// Metadata the server's plugins can read, as JSON
+    #[arg(long, value_name = "JSON")]
+    pub meta: Option<String>,
+    /// Always start the server once before snapshotting it
+    #[arg(long, overrides_with = "no_bake")]
+    pub bake: bool,
+    /// Never: build the snapshot from the first start (plugins get no network then)
+    #[arg(long, overrides_with = "bake")]
+    pub no_bake: bool,
+    /// Build a fresh snapshot, and remove it afterwards
+    #[arg(long)]
+    pub no_cache: bool,
+    /// On a failure, leave the server (and its snapshot) for a look
+    #[arg(long)]
+    pub keep_on_fail: bool,
+    /// The box's name (default: box-<random>)
+    #[arg(long, value_name = "NAME")]
+    pub label: Option<String>,
+    /// How long to wait for room for the server
+    #[arg(long, value_name = "DURATION", default_value = "60s")]
+    pub wait_capacity: String,
+    /// Go on when a plugin fails to load or enable
+    #[arg(long)]
+    pub allow_plugin_errors: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    #[command(flatten)]
+    pub server: ServerArgs,
+    /// A console command to run, in order (repeatable)
+    #[arg(long = "exec", value_name = "COMMAND")]
+    pub exec: Vec<String>,
+    /// A regex the output of the --exec before it must match
+    #[arg(long = "expect", value_name = "REGEX")]
+    pub expect: Vec<String>,
+    /// How long the --exec before it may take (default 30s)
+    #[arg(long = "timeout", value_name = "DURATION")]
+    pub timeout: Vec<String>,
+    /// A program to run once the server is up (its exit code is ours)
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct StartArgs {
+    #[command(flatten)]
+    pub server: ServerArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct TargetArgs {
+    /// The box: its name (--label) or id
+    #[arg(value_name = "BOX")]
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ExecArgs {
+    /// The box: its name (--label) or id
+    #[arg(value_name = "BOX")]
+    pub target: String,
+    /// The console command
+    #[arg(value_name = "COMMAND")]
+    pub line: String,
+    /// A regex the output must match
+    #[arg(long, value_name = "REGEX")]
+    pub expect: Option<String>,
+    /// How long it may take (default 30s)
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct LogsArgs {
+    /// The box: its name (--label) or id
+    #[arg(value_name = "BOX")]
+    pub target: String,
+    /// Keep printing new lines until Ctrl-C
+    #[arg(short, long)]
+    pub follow: bool,
+    /// Only the last N lines
+    #[arg(long, value_name = "N")]
+    pub tail: Option<usize>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct StopArgs {
+    /// The box: its name (--label) or id
+    #[arg(value_name = "BOX", required_unless_present = "all")]
+    pub target: Option<String>,
+    /// Every box
+    #[arg(long, conflicts_with = "target")]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PruneArgs {
+    /// Keep the N newest usable box snapshots of each server
+    #[arg(long, value_name = "N")]
+    pub keep: Option<usize>,
+    /// Remove box snapshots older than this (default: only expired ones)
+    #[arg(long, value_name = "DURATION")]
+    pub max_age: Option<String>,
+    /// Remove every box snapshot not in use
+    #[arg(long, conflicts_with_all = ["keep", "max_age"])]
+    pub all: bool,
+}
+
+/// How long an `--exec` may take when no `--timeout` says.
+pub const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One `--exec` and its checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub line: String,
+    pub expect: Option<String>,
+    pub timeout: Duration,
+}
+
+impl Step {
+    /// A checked step: one console line, a regex the engine takes, [`EXEC_TIMEOUT`] by default.
+    pub fn new(line: &str, expect: Option<&str>, timeout: Option<Duration>) -> Result<Step> {
+        // The engine refuses any control character: the console splits lines on more than `\n`.
+        if line.trim().is_empty() || line.chars().any(char::is_control) {
+            return Err(Error::invalid(format!(
+                "--exec {line:?}: one console line, not blank, without control characters"
+            )));
+        }
+        if let Some(re) = expect {
+            regex::Regex::new(re).map_err(|e| Error::invalid(format!("--expect {re:?}: {e}")))?;
+        }
+        Ok(Step {
+            line: line.to_owned(),
+            expect: expect.map(str::to_owned),
+            timeout: timeout.unwrap_or(EXEC_TIMEOUT),
+        })
+    }
+}
+
+/// Pairs `run`'s `--exec`, `--expect` and `--timeout` by position (see the module doc).
+pub fn steps(m: &ArgMatches, args: &RunArgs) -> Result<Vec<Step>> {
+    let idx = |id: &str| -> Vec<usize> { m.indices_of(id).map(|i| i.collect()).unwrap_or_default() };
+    let execs = idx("exec");
+    let mut expects: Vec<Option<&str>> = vec![None; args.exec.len()];
+    let mut timeouts: Vec<Option<Duration>> = vec![None; args.exec.len()];
+    let owner = |at: usize, flag: &str| -> Result<usize> {
+        execs
+            .iter()
+            .rposition(|e| *e < at)
+            .ok_or_else(|| Error::invalid(format!("{flag} must follow the --exec it checks")))
+    };
+    for (k, at) in idx("expect").into_iter().enumerate() {
+        let i = owner(at, "--expect")?;
+        if expects[i].is_some() {
+            return Err(Error::invalid(format!(
+                "--exec {:?} has two --expect",
+                args.exec[i]
+            )));
+        }
+        expects[i] = Some(&args.expect[k]);
+    }
+    for (k, at) in idx("timeout").into_iter().enumerate() {
+        let i = owner(at, "--timeout")?;
+        if timeouts[i].is_some() {
+            return Err(Error::invalid(format!(
+                "--exec {:?} has two --timeout",
+                args.exec[i]
+            )));
+        }
+        timeouts[i] = Some(units::parse_duration(&args.timeout[k])?);
+    }
+    args.exec
+        .iter()
+        .zip(expects.into_iter().zip(timeouts))
+        .map(|(l, (e, t))| Step::new(l, e, t))
+        .collect()
+}
+
+/// `KEY=VALUE` (`what` names the flag).
+pub fn pair(s: &str, what: &str) -> Result<(String, String)> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.trim().is_empty() => Ok((k.trim().to_owned(), v.to_owned())),
+        _ => Err(Error::invalid(format!(
+            "{what} {s:?}: expected {}",
+            if what == "--file" {
+                "DEST=PATH"
+            } else {
+                "KEY=VALUE"
+            }
+        ))),
+    }
+}
+
+/// An instance or snapshot name the engine takes: `[a-z0-9][a-z0-9._-]{0,62}`.
+pub fn valid_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+        && !s.starts_with("snp_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, FromArgMatches};
+
+    fn parse(args: &[&str]) -> std::result::Result<(Cli, ArgMatches), clap::Error> {
+        let m = Cli::command().try_get_matches_from(args)?;
+        Ok((Cli::from_arg_matches(&m)?, m))
+    }
+
+    fn run_steps(args: &[&str]) -> Result<Vec<Step>> {
+        let (cli, m) = parse(args).unwrap();
+        let Some(Command::Run(r)) = cli.command else {
+            panic!()
+        };
+        steps(m.subcommand_matches("run").unwrap(), &r)
+    }
+
+    #[test]
+    fn the_command_tree_is_sound() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn pairs_exec_expect_and_timeout_by_position() {
+        let s = run_steps(&[
+            "propel-box",
+            "run",
+            "paper@1.21.4",
+            "--eula",
+            "--exec",
+            "list",
+            "--expect",
+            "players online",
+            "--timeout",
+            "5s",
+            "--exec",
+            "save-all",
+            "--exec",
+            "tps",
+            "--expect",
+            "TPS",
+        ])
+        .unwrap();
+        assert_eq!(
+            s,
+            [
+                Step {
+                    line: "list".into(),
+                    expect: Some("players online".into()),
+                    timeout: Duration::from_secs(5)
+                },
+                Step {
+                    line: "save-all".into(),
+                    expect: None,
+                    timeout: EXEC_TIMEOUT
+                },
+                Step {
+                    line: "tps".into(),
+                    expect: Some("TPS".into()),
+                    timeout: EXEC_TIMEOUT
+                },
+            ]
+        );
+        // Flags of one step in any order.
+        let s = run_steps(&[
+            "propel-box",
+            "run",
+            "paper@1",
+            "--exec",
+            "a",
+            "--timeout",
+            "1s",
+            "--expect",
+            "x",
+        ])
+        .unwrap();
+        assert_eq!(s[0].expect.as_deref(), Some("x"));
+        assert!(
+            run_steps(&["propel-box", "run", "--expect", "x", "--exec", "a"])
+                .unwrap_err()
+                .message
+                .contains("must follow")
+        );
+        assert!(run_steps(&["propel-box", "run", "--timeout", "1s", "--exec", "a"]).is_err());
+        assert!(
+            run_steps(&[
+                "propel-box",
+                "run",
+                "--exec",
+                "a",
+                "--expect",
+                "x",
+                "--expect",
+                "y"
+            ])
+            .unwrap_err()
+            .message
+            .contains("two --expect")
+        );
+        assert!(
+            run_steps(&[
+                "propel-box",
+                "run",
+                "--exec",
+                "a",
+                "--timeout",
+                "1s",
+                "--timeout",
+                "2s"
+            ])
+            .unwrap_err()
+            .message
+            .contains("two --timeout")
+        );
+        assert!(
+            run_steps(&["propel-box", "run", "--exec", "a", "--expect", "("])
+                .unwrap_err()
+                .message
+                .contains("--expect")
+        );
+        assert!(run_steps(&["propel-box", "run", "--exec", "a", "--timeout", "soon"]).is_err());
+        assert!(run_steps(&["propel-box", "run", "--exec", " "]).is_err());
+        assert!(run_steps(&["propel-box", "run", "--exec", "say a\nop b"]).is_err());
+        assert!(run_steps(&["propel-box", "run", "--exec", "say \x1b[31m"]).is_err());
+        assert!(Step::new("tell\tx", None, None).is_err());
+        assert!(Step::new("list", Some("("), None).is_err());
+        assert!(run_steps(&["propel-box", "run"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_command_follows_the_double_dash() {
+        let (cli, _) = parse(&[
+            "propel-box",
+            "run",
+            "paper@1.21.4",
+            "--eula",
+            "--",
+            "npm",
+            "test",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Command::Run(r)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(r.command, ["npm", "test", "--json"]);
+        assert!(!cli.json);
+        assert_eq!(r.server.wait_capacity, "60s");
+    }
+
+    #[test]
+    fn bake_flags_override_each_other() {
+        let (cli, _) = parse(&["propel-box", "start", "paper@1", "--bake", "--no-bake"]).unwrap();
+        let Some(Command::Start(s)) = cli.command else {
+            panic!()
+        };
+        assert!(s.server.no_bake && !s.server.bake);
+        assert!(parse(&["propel-box", "stop"]).is_err());
+        assert!(parse(&["propel-box", "stop", "--all"]).is_ok());
+        assert!(parse(&["propel-box", "prune", "--all", "--keep", "1"]).is_err());
+        let (cli, _) = parse(&["propel-box", "--doctor", "--json"]).unwrap();
+        assert!(cli.doctor && cli.json && cli.command.is_none());
+        let (cli, _) = parse(&["propel-box", "ls", "--json", "-vv"]).unwrap();
+        assert!(cli.json && cli.verbose == 2);
+    }
+
+    #[test]
+    fn the_run_help_says_when_plugins_enable() {
+        let help = Cli::command()
+            .find_subcommand_mut("run")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("onEnable() once"));
+    }
+
+    #[test]
+    fn pairs_and_names() {
+        assert_eq!(pair("a=b=c", "--prop").unwrap(), ("a".into(), "b=c".into()));
+        assert!(pair("=x", "--prop").unwrap_err().message.contains("KEY=VALUE"));
+        assert!(pair("x", "--file").unwrap_err().message.contains("DEST=PATH"));
+        assert!(valid_name("box-1.a_b"));
+        for bad in ["", "Box", "-a", "snp_x", "a b", &"a".repeat(64)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+}
