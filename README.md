@@ -32,8 +32,9 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 - **Old snapshots go by themselves:** after each `run` and `start`, box snapshots that can never
   be restored here again are removed, then the least recently used while they take
   more than 10 GiB of disk (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number is MiB; `0`: no limit).
-  Never one in use, one created or used in the last 10 minutes, or another tool's. The budget
-  counts box snapshots' own disk; server images and uploads are freed by `propel box prune`.
+  Never one in use, the one the run used, or another tool's; the budget never takes one created
+  or used in the last 10 minutes. The budget counts box snapshots' own disk; server images and
+  uploads are freed by `propel box prune`.
 
 ## `propel box run [SERVER] [OPTIONS] [-- COMMAND …]`
 
@@ -73,12 +74,14 @@ unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143`
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.
 - `propel box ls`: boxes (exited ones too) and cached snapshots, with the disk each takes and
-  whether it is `ready`, `in use`, `not here` (built for another host or backend; it may come
-  back) or `unusable` (it can't be restored any more).
+  whether it is `ready`, `in use`, `not here` (built for the other backend or by a newer Propel,
+  or the host's fingerprint isn't known yet; it may come back) or `unusable` (it can't be
+  restored any more).
 - `propel box prune [--keep N] [--max-age DUR] [--all]` removes cached box snapshots (by default
   only those that can't be restored any more; never one in use; `--keep N` keeps the N newest of
-  each server), then sweeps server images and uploads nothing uses; `propel box prune NAME…` just
-  those, without the sweep.
+  each server), then sweeps server images and uploads nothing uses (not while the runtime's store
+  stays busy, nor when the sweep would take another tool's snapshot); `propel box prune NAME…`
+  just those, without the sweep.
 - `propel box --doctor [--json]`: the checks `propel doctor` shows for Propel Box.
 
 ## Development

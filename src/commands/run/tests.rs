@@ -844,15 +844,6 @@ fn names(t: &TestEnv) -> Vec<String> {
         .collect()
 }
 
-fn store_busy() -> Reply {
-    Reply::error(
-        409,
-        "in_use",
-        "store is in use by a running `propel-engine snapshots rm`",
-        json!({"kind": "store", "id": "/x", "dependents": ["rm"]}),
-    )
-}
-
 #[test]
 fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget() {
     let t = TestEnv::new();
@@ -898,12 +889,12 @@ fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget(
     // Quiet when nothing goes; one line when something does.
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
-    assert!(!err.contains("old box snapshot"), "{err}");
+    assert!(!err.contains("box snapshot(s)"), "{err}");
     cached(&t, "snp_more", "box-more-1", 2, 6);
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains("Removed 1 old box snapshot(s), 6.0 GiB of disk"),
+        err.contains("Removed 1 box snapshot(s), 6.0 GiB of disk"),
         "{err}"
     );
 }
@@ -923,7 +914,7 @@ fn retention_keeps_the_snapshot_it_used_and_can_be_turned_off() {
     ctx.env.set("PROPEL_BOX_CACHE_MAX", "1");
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
-    assert_eq!(names(&t), [names(&t)[0].clone()]);
+    assert_eq!(names(&t).len(), 1);
     assert!(names(&t)[0].starts_with("box-paper-1.21.4-"));
     // start too (its recipe differs: a new snapshot). The run's, built just now, stays.
     cached(&t, "snp_b", "box-b-1", 1, 2);
@@ -977,7 +968,7 @@ fn retention_never_fails_a_run_nor_follows_a_stop() {
     let (code, _, err) = t.run(&args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains("Removed 1 old box snapshot(s), 1.0 GiB of disk")
+        err.contains("Removed 1 box snapshot(s), 1.0 GiB of disk")
             && err.contains("Couldn't tidy the box snapshots: disk on fire"),
         "what went, then why it stopped: {err}"
     );
@@ -1016,7 +1007,7 @@ fn a_stop_during_retention_ends_it_silently() {
         // The removal hangs; Ctrl-C comes meanwhile.
         t.engine.script(
             "DELETE /v1/snapshots/snp_dead",
-            Reply::stream(&["{}", "{}", "{}", "{}"]).paced(Duration::from_millis(500)),
+            Reply::stream(&["{}", "{}", "{}", "{}"]).paced(Duration::from_secs(1)),
         );
         let ctx = t.ctx();
         let flag = ctx.signal;
@@ -1037,20 +1028,34 @@ fn a_stop_during_retention_ends_it_silently() {
         let t0 = Instant::now();
         let (code, _, err) = t.run_with(&ctx, &argv);
         stopper.join().unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(1), "at once");
-        assert_eq!(code, 0, "the run itself passed: {err}");
+        assert!(t0.elapsed() < Duration::from_millis(2500), "at once");
         assert!(!err.contains("Couldn't tidy"), "{err}");
+        if start {
+            // Stopped before it said where its box is: the box goes.
+            assert_eq!(code, 130, "{err}");
+            assert_eq!(t.engine.seen_of("DELETE /v1/instances/").len(), 1);
+            assert!(t.engine.instances().is_empty());
+        } else {
+            assert_eq!(code, 0, "the run itself passed: {err}");
+        }
     }
 }
 
 #[test]
 fn a_snapshot_removed_before_the_spawn_is_built_again_once() {
     let t = TestEnv::new();
+    let jar = t.jar("p.jar", "name: P\nversion: 1\nmain: p.P\n");
+    let jar = jar.to_str().unwrap();
     t.engine.lose_spawns(1);
-    let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    let (code, out, err) = t.run(&args(&["--plugin", jar, "--exec", "list", "--json"]));
     assert_eq!(code, 0, "{err}");
     let builds = t.engine.seen_of("POST /v1/snapshots");
     assert_eq!(builds.len(), 2);
+    assert_eq!(
+        t.engine.seen_of("POST /v1/blobs").len(),
+        2,
+        "the sweep took the upload too: sent again"
+    );
     let snaps = t.engine.snapshots();
     assert_eq!(snaps.len(), 1, "the first one is gone");
     let rebuilt = snaps[0]["id"].as_str().unwrap();
@@ -1104,16 +1109,16 @@ fn a_busy_store_is_waited_for_at_every_step() {
     let t = TestEnv::new();
     let jar = t.jar("plugins/Hello.jar", "name: Hello\nmain: a.B\nversion: 1\n");
     let p = jar.display().to_string();
-    t.engine.script_once("POST /v1/blobs", store_busy());
-    t.engine.script_once("POST /v1/snapshots", store_busy());
-    t.engine.script_once("POST /v1/instances", store_busy());
+    t.engine.script_once("POST /v1/blobs", Reply::store_busy());
+    t.engine.script_once("POST /v1/snapshots", Reply::store_busy());
+    t.engine.script_once("POST /v1/instances", Reply::store_busy());
     let (code, _, err) = t.run(&args(&["--plugin", &p, "--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert_eq!(t.engine.seen_of("POST /v1/blobs").len(), 2);
     assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 2);
     assert_eq!(t.engine.seen_of("POST /v1/instances$").len(), 2);
     // Busy for good: the runtime's refusal, in propel terms.
-    t.engine.script("POST /v1/instances", store_busy());
+    t.engine.script("POST /v1/instances", Reply::store_busy());
     let (code, _, err) = t.run(&args(&["--exec", "list"]));
     assert_eq!(code, 13, "{err}");
     assert!(
@@ -1141,11 +1146,11 @@ fn retention_spares_what_may_come_back_and_a_busy_store() {
         .edit_snapshot("snp_older", &reason("expires_at", "expired"));
     // The store stays busy: the first removal gives up after a while, and the rest wait for the
     // next run.
-    t.engine.script("DELETE /v1/snapshots/", store_busy());
+    t.engine.script("DELETE /v1/snapshots/", Reply::store_busy());
     let (code, _, err) = t.run(&args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert!(
-        !err.contains("old box snapshot") && !err.contains("Couldn't tidy"),
+        !err.contains("box snapshot(s)") && !err.contains("Couldn't tidy"),
         "{err}"
     );
     let tried: Vec<_> = t

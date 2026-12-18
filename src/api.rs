@@ -143,14 +143,20 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// What people call it: its name, else its id.
+    pub fn handle(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+
     /// Whether a box can restore from it: `ready` (or a listing without a state) and eligible.
     pub fn usable(&self) -> bool {
         self.eligible && self.state.as_deref().is_none_or(|s| s == "ready")
     }
 
     /// Whether it can never be restored on this host again ("dead"): ineligible, and either a
-    /// broken listing (no reasons), expired or its memory lost (whatever else is wrong), or every
-    /// reason one that never comes back ([`IneligibleReason::permanent`]). One that may come back
+    /// broken listing (no reasons), a reason that ends it whatever else is wrong
+    /// ([`IneligibleReason::fatal`]), or every reason one that never comes back
+    /// ([`IneligibleReason::permanent`]). One that may come back
     /// stays: the host's fingerprint unknown for now (`host_unknown`), built for the other backend
     /// or another object store, a durable volume that moved on, for a newer Propel
     /// (`unsupported`), or for a reason this build doesn't know.
@@ -158,8 +164,7 @@ impl Snapshot {
         let r = &self.ineligible_reasons;
         !self.eligible
             && (r.is_empty()
-                || r.iter()
-                    .any(|r| matches!(r.kind.as_str(), "expired" | "memory_lost"))
+                || r.iter().any(IneligibleReason::fatal)
                 || r.iter().all(IneligibleReason::permanent))
     }
 
@@ -235,12 +240,18 @@ pub struct IneligibleReason {
 }
 
 impl IneligibleReason {
+    /// A reason that ends a snapshot whatever else is wrong with it: expired, or its memory lost.
+    pub fn fatal(&self) -> bool {
+        matches!(self.kind.as_str(), "expired" | "memory_lost")
+    }
+
     /// A reason that never goes away on this host (the engine's `eligibility.rs`): not `ready`
     /// (`invalid`), expired, its memory or a drive image lost or resized, or built for another
     /// kernel, CPU, VMM build or runtime assets. A `mismatch` that can come back isn't: the
     /// other backend (`fingerprint.vmm.name`, gVisor or Firecracker), an object store this
     /// daemon may be given (`artifacts.mem.tiers.remote.store`), a durable volume's generation
-    /// (`fingerprint.disk_generation`, free again once its lease ends). Nor is `host_unknown`,
+    /// (`fingerprint.disk_generation`: the same mismatch for a volume that moved on for good and
+    /// one only leased for now, so it can't be told; box snapshots are never durable). Nor is `host_unknown`,
     /// `unsupported` (a newer Propel restores it) or a kind this build doesn't know.
     pub fn permanent(&self) -> bool {
         match self.kind.as_str() {

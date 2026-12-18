@@ -6,8 +6,8 @@
 //!
 //! **Dead** ([`Snapshot::dead`]): one that can never be restored here again (expired, its memory
 //! or an image lost, built for this host's old kernel or CPU, a broken listing). One ineligible
-//! only for now (the host's fingerprint unknown, the other backend's, a newer Propel's) is kept by
-//! everything but `--all` and `NAME…`.
+//! only for now (the host's fingerprint unknown, the other backend's, a newer Propel's) is never
+//! removed as dead; only `--all`, `--max-age`, `NAME…` and retention's budget take it.
 //!
 //! **`ls`** prints the boxes (exited ones too) and the box snapshots on stdout, each snapshot's
 //! disk ([`Snapshot::disk_bytes`]: its own files, not the hot tier's RAM nor the server images it
@@ -32,11 +32,14 @@
 //!
 //! **Retention** ([`retain`]) runs after every `run` and `start`, and never sweeps. It removes the
 //! dead box snapshots, then others, least recently used first, while all of them take more disk
-//! than the budget (`PROPEL_BOX_CACHE_MAX`, default 10 GiB, `0` off). Last used is the newest of a
-//! snapshot's `created_at` and its instances' (the exited ones the runtime still lists included).
-//! The budget never takes the snapshot that run used, one in use, or one created or used within
-//! [`GRACE`] (or whose time doesn't parse): another run may be about to restore it. A store busy
-//! for [`StoreWait::retention`](crate::client::StoreWait) (5 s) leaves the rest to the next run.
+//! than the budget (`PROPEL_BOX_CACHE_MAX`, default 10 GiB, `0` off). Neither ever takes the
+//! snapshot that run used or one in use; the budget never takes one created or used within
+//! [`GRACE`] (or whose time doesn't parse): another run may be about to restore it. Ages are on
+//! the runtime's clock (its answer's `Date`). Last used is the newest of a snapshot's `created_at`
+//! and its instances' that the runtime still lists: live boxes and exited ones kept for a look. A
+//! finished run's box is killed and leaves no trace (the runtime records no last use), so for most
+//! snapshots last used is when they were built. A store busy for
+//! [`StoreWait::retention`](crate::client::StoreWait) (5 s) leaves the rest to the next run.
 //!
 //! **One measure:** the budget, `ls` and every removal count [`Snapshot::disk_bytes`]. Server
 //! images and uploads are freed only by `prune`'s sweep, whose own count is `swept_bytes` in
@@ -100,11 +103,29 @@ pub fn nanos(s: &str) -> Option<i128> {
     Some(i128::from(secs) * NANOS + frac)
 }
 
-/// Now, as [`nanos`] counts.
-fn now() -> i128 {
+/// Nanoseconds since the epoch of an HTTP date (`Fri, 18 Dec 2026 10:00:00 GMT`, IMF-fixdate),
+/// the runtime's `Date`.
+fn http_date(s: &str) -> Option<i128> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let [_, day, month, year, time, "GMT"] = s.split_whitespace().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let m = MONTHS.iter().position(|x| *x == month)? + 1;
+    nanos(&format!("{year}-{m:02}-{day}T{time}Z"))
+}
+
+/// Now on this host's clock, as [`nanos`] counts.
+fn host_now() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX))
+}
+
+/// When `s` was created, if its time parses.
+fn created(s: &Snapshot) -> Option<i128> {
+    s.created_at.as_deref().and_then(nanos)
 }
 
 /// How long ago `then` was, in whole seconds (none before it).
@@ -151,29 +172,39 @@ fn table(rows: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Snapshots, newest first (the engine's order: `created_at`, then id; one whose time doesn't
-/// parse counts as newest), and every instance the runtime lists (`?all=true`: exited ones too).
+/// parse counts as newest), every instance the runtime lists (`?all=true`: exited ones too), and
+/// the runtime's clock when it listed them: the clock their times were written on, so a VM's or
+/// another host's drift doesn't age them (this host's when the answer has no `Date`).
 struct Cache {
     snaps: Vec<Snapshot>,
     instances: Vec<Instance>,
+    now: i128,
 }
 
 impl Cache {
-    fn new(mut snaps: Vec<Snapshot>, instances: Vec<Instance>) -> Cache {
-        let key = |s: &Snapshot| {
-            (
-                s.created_at.as_deref().and_then(nanos).unwrap_or(i128::MAX),
-                s.id.clone(),
-            )
-        };
-        snaps.sort_by_key(|s| std::cmp::Reverse(key(s)));
-        Cache { snaps, instances }
+    fn new(mut snaps: Vec<Snapshot>, instances: Vec<Instance>, date: Option<&str>) -> Cache {
+        snaps.sort_by_cached_key(|s| std::cmp::Reverse((created(s).unwrap_or(i128::MAX), s.id.clone())));
+        let now = date.and_then(http_date).unwrap_or_else(host_now);
+        Cache {
+            snaps,
+            instances,
+            now,
+        }
+    }
+
+    /// Every snapshot, or only the box ones, and the instances.
+    fn list(client: &Client<'_>, boxes_only: bool) -> Result<Cache> {
+        let instances = client.instances(true)?;
+        let (mut snaps, date) = client.snapshots_dated()?;
+        if boxes_only {
+            snaps.retain(is_box_snapshot);
+        }
+        Ok(Cache::new(snaps, instances, date.as_deref()))
     }
 
     /// The box snapshots and the instances.
     fn of_boxes(client: &Client<'_>) -> Result<Cache> {
-        let instances = client.instances(true)?;
-        let snaps = client.snapshots()?.into_iter().filter(is_box_snapshot).collect();
-        Ok(Cache::new(snaps, instances))
+        Cache::list(client, true)
     }
 
     /// The live instance restoring from `s`, if any: the runtime refuses to remove it then.
@@ -184,13 +215,12 @@ impl Cache {
     /// When `s` was last used: the newest of its `created_at` and its instances'. `None` when
     /// its own time doesn't parse.
     fn last_used(&self, s: &Snapshot) -> Option<i128> {
-        let created = s.created_at.as_deref().and_then(nanos)?;
         Some(
             self.instances
                 .iter()
                 .filter(|i| i.snapshot == s.id)
                 .filter_map(|i| i.created_at.as_deref().and_then(nanos))
-                .fold(created, i128::max),
+                .fold(created(s)?, i128::max),
         )
     }
 
@@ -213,6 +243,7 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let cache = Cache::of_boxes(&client)?;
+    let now = cache.now;
     let boxes: Vec<&Instance> = cache.instances.iter().filter(|i| is_box(i)).collect();
     if out.json {
         out.json_out(&json!({
@@ -225,7 +256,6 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
         }));
         return Ok(exit::PASS);
     }
-    let now = now();
     if boxes.is_empty() {
         ui.status("No boxes are running");
     } else {
@@ -260,7 +290,7 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
         ];
         for s in &cache.snaps {
             rows.push(vec![
-                s.name.clone().unwrap_or_else(|| s.id.clone()),
+                s.handle().to_owned(),
                 server(s),
                 units::human_bytes(s.disk_bytes()),
                 ago(s.created_at.as_deref(), now),
@@ -277,33 +307,62 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
 /// The default disk budget of box snapshots.
 pub const CACHE_MAX: u64 = 10 << 30;
 
-/// How recently created or used a snapshot the budget never takes: another run may have just
-/// built or found it and be about to restore it.
+/// How recently created or used a snapshot the budget never takes: another run may be about to
+/// restore it.
 pub const GRACE: Duration = Duration::from_secs(10 * 60);
 
-/// What retention removes of `cache`'s snapshots at `now`, and why: the dead ones, then, least
-/// recently used first (the engine's order reversed: then by id), others while the rest take more
-/// than `budget` disk bytes (`0`: no budget). Never `used`, one in use, nor, for the budget, one
-/// used within [`GRACE`] or of unknown age.
-fn doomed<'a>(
-    cache: &'a Cache,
-    budget: u64,
-    used: Option<&str>,
-    now: i128,
-) -> Vec<(&'a Snapshot, &'static str)> {
+/// Why a snapshot was removed: `prune --json`'s and the run summary's `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    /// It can never be restored again ([`Snapshot::dead`]).
+    Unusable,
+    /// Retention's disk budget.
+    Budget,
+    /// `prune NAME…`.
+    Named,
+    /// `prune --all`.
+    All,
+    /// `prune --max-age`.
+    MaxAge,
+    /// `prune --keep`.
+    Keep,
+}
+
+impl Reason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Reason::Unusable => "unusable",
+            Reason::Budget => "budget",
+            Reason::Named => "named",
+            Reason::All => "all",
+            Reason::MaxAge => "max_age",
+            Reason::Keep => "keep",
+        }
+    }
+}
+
+/// Why a snapshot a pass meant to remove was kept: `prune --json`'s `why`.
+const IN_USE: &str = "in use";
+const STORE_BUSY: &str = "store busy";
+const GONE: &str = "gone already";
+
+/// What retention removes of `cache`'s snapshots, and why: the dead ones, then, least recently
+/// used first (then by id), others while the rest take more than `budget` disk bytes (`0`: no
+/// budget). Never `used` nor one in use; for the budget, never one created or used within
+/// [`GRACE`] (on the runtime's clock) nor one of unknown age.
+fn doomed<'a>(cache: &'a Cache, budget: u64, used: Option<&str>) -> Vec<(&'a Snapshot, Reason)> {
     let keep = |s: &Snapshot| used == Some(s.id.as_str()) || cache.user(s).is_some();
     let (dead, rest): (Vec<_>, Vec<_>) = cache.snaps.iter().partition(|s| s.dead() && !keep(s));
-    let mut out: Vec<_> = dead.into_iter().map(|s| (s, "unusable")).collect();
+    let mut out: Vec<_> = dead.into_iter().map(|s| (s, Reason::Unusable)).collect();
     if budget == 0 {
         return out;
     }
     let mut total: u64 = rest.iter().map(|s| s.disk_bytes()).sum();
-    let grace = i128::try_from(GRACE.as_nanos()).unwrap_or(i128::MAX);
     let mut victims: Vec<(&Snapshot, i128)> = rest
         .into_iter()
         .filter(|s| !keep(s))
         .filter_map(|s| Some((s, cache.last_used(s)?)))
-        .filter(|(_, t)| now - t >= grace)
+        .filter(|(_, t)| age(*t, cache.now) >= GRACE)
         .collect();
     victims.sort_by(|(a, ta), (b, tb)| ta.cmp(tb).then_with(|| a.id.cmp(&b.id)));
     for (s, _) in victims {
@@ -311,7 +370,7 @@ fn doomed<'a>(
             break;
         }
         total -= s.disk_bytes();
-        out.push((s, "budget"));
+        out.push((s, Reason::Budget));
     }
     out
 }
@@ -326,10 +385,20 @@ pub struct Tally {
 }
 
 impl Tally {
-    fn removed(&mut self, s: &Snapshot, reason: &str) {
+    fn removed(&mut self, s: &Snapshot, reason: Reason) {
         self.disk_bytes += s.disk_bytes();
-        self.removed
-            .push(json!({ "id": s.id, "name": s.name, "reason": reason, "disk_bytes": s.disk_bytes() }));
+        self.removed.push(
+            json!({ "id": s.id, "name": s.name, "reason": reason.as_str(), "disk_bytes": s.disk_bytes() }),
+        );
+    }
+
+    /// `Removed N box snapshot(s), X of disk`.
+    pub fn line(&self) -> String {
+        format!(
+            "Removed {} box snapshot(s), {} of disk",
+            self.removed.len(),
+            units::human_bytes(self.disk_bytes)
+        )
     }
 
     fn kept(&mut self, s: &Snapshot, why: Option<&str>) {
@@ -361,12 +430,7 @@ impl Tally {
         } else {
             String::new()
         };
-        ui.status(&format!(
-            "Removed {} box snapshot(s), {} of disk{sweep}; {} kept",
-            self.removed.len(),
-            units::human_bytes(self.disk_bytes),
-            self.kept.len()
-        ));
+        ui.status(&format!("{}{sweep}; {} kept", self.line(), self.kept.len()));
         ui.end_view();
     }
 }
@@ -378,7 +442,7 @@ pub fn retain(client: &Client<'_>, ctx: &Ctx, budget: u64, used: Option<&str>) -
     let mut tally = Tally::default();
     let mut pass = || -> Result<()> {
         let cache = Cache::of_boxes(client)?;
-        for (s, reason) in doomed(&cache, budget, used, now()) {
+        for (s, reason) in doomed(&cache, budget, used) {
             if let Some(sig) = ctx.stopped() {
                 return Err(Error::cancelled(sig));
             }
@@ -400,7 +464,7 @@ pub fn retain(client: &Client<'_>, ctx: &Ctx, budget: u64, used: Option<&str>) -
 fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
-    let cache = Cache::new(client.snapshots()?, client.instances(true)?);
+    let cache = Cache::list(&client, false)?;
     let mut targets: Vec<&Snapshot> = Vec::new();
     for n in names {
         let found: Vec<&Snapshot> = cache
@@ -432,12 +496,12 @@ fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
     for s in targets {
         let refusal = match client.remove_snapshot(&s.id, false) {
             Ok(Removal::Removed) => {
-                ui.success(&format!("Removed {}", s.name.as_deref().unwrap_or(&s.id)), None);
-                tally.removed(s, "named");
+                ui.success(&format!("Removed {}", s.handle()), None);
+                tally.removed(s, Reason::Named);
                 continue;
             }
             Ok(Removal::Gone) => {
-                tally.kept(s, Some("gone already"));
+                tally.kept(s, Some(GONE));
                 continue;
             }
             Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => e,
@@ -464,31 +528,25 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let cache = Cache::of_boxes(&client)?;
-    let now = now();
     let mut tally = Tally::default();
     // The store stayed busy once: the rest are kept, and the sweep skipped.
     let mut busy = false;
     // Usable snapshots kept so far, per server.
     let mut newest: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for s in &cache.snaps {
-        let old = |m: Duration| {
-            s.created_at
-                .as_deref()
-                .and_then(nanos)
-                .is_some_and(|c| age(c, now) > m)
-        };
+        let old = |m: Duration| created(s).is_some_and(|c| age(c, cache.now) > m);
         let reason = if a.all {
-            Some("all")
+            Some(Reason::All)
         } else if s.dead() {
-            Some("unusable")
+            Some(Reason::Unusable)
         } else if max_age.is_some_and(old) {
-            Some("max_age")
+            Some(Reason::MaxAge)
         } else if let Some(k) = a.keep.filter(|_| s.usable()) {
             let n = newest
                 .entry(server_of(s.name.as_deref().unwrap_or("")))
                 .or_default();
             *n += 1;
-            (*n > k).then_some("keep")
+            (*n > k).then_some(Reason::Keep)
         } else {
             None
         };
@@ -497,23 +555,23 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
             continue;
         };
         if busy {
-            tally.kept(s, Some("store busy"));
+            tally.kept(s, Some(STORE_BUSY));
             continue;
         }
         if cache.user(s).is_some() {
-            tally.kept(s, Some("in use"));
+            tally.kept(s, Some(IN_USE));
             continue;
         }
         match client.remove_snapshot(&s.id, false) {
             Ok(Removal::Removed) => {
-                ui.success(&format!("Removed {}", s.name.as_deref().unwrap_or(&s.id)), None);
+                ui.success(&format!("Removed {}", s.handle()), None);
                 tally.removed(s, r);
             }
-            Ok(Removal::Gone) => tally.kept(s, Some("gone already")),
-            Ok(Removal::InUse(_)) => tally.kept(s, Some("in use")),
+            Ok(Removal::Gone) => tally.kept(s, Some(GONE)),
+            Ok(Removal::InUse(_)) => tally.kept(s, Some(IN_USE)),
             Ok(Removal::StoreBusy(_)) => {
                 busy = true;
-                tally.kept(s, Some("store busy"));
+                tally.kept(s, Some(STORE_BUSY));
             }
             Err(e) => {
                 tally.report(out, &mut ui, 0, &[]);
@@ -608,6 +666,54 @@ mod tests {
             units::human_duration(Duration::from_secs(90))
         );
         assert_eq!(age(10 * SEC, 0), Duration::ZERO, "none before it");
+
+        let date = |s: &str| http_date(s).map(|n| n / SEC);
+        assert_eq!(date("Fri, 18 Dec 2026 10:00:00 GMT"), Some(1_797_588_000));
+        assert_eq!(date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        for bad in [
+            "",
+            "Fri, 18 Dec 2026 10:00:00",
+            "Fri, 18 Foo 2026 10:00:00 GMT",
+            "Fri, 18 Dec 2026 10:00:00 UTC",
+            "2026-12-18T10:00:00Z",
+        ] {
+            assert_eq!(http_date(bad), None, "{bad}");
+        }
+        // What the fake runtime (and so the engine's hyper) sends.
+        for secs in [0, 951_782_400, 1_797_588_000, 1_797_588_000 + 86_399] {
+            let t = UNIX_EPOCH + Duration::from_secs(secs);
+            let sent = crate::testkit::http_date(t);
+            assert_eq!(date(&sent), Some(i128::from(secs)), "{sent}");
+        }
+        assert_eq!(
+            crate::testkit::http_date(UNIX_EPOCH + Duration::from_secs(1_797_588_000)),
+            "Fri, 18 Dec 2026 10:00:00 GMT"
+        );
+    }
+
+    #[test]
+    fn ages_are_on_the_runtimes_clock() {
+        let t = TestEnv::new();
+        let at = |s: &str| UNIX_EPOCH + Duration::from_secs(u64::try_from(nanos(s).unwrap() / SEC).unwrap());
+        // Its snapshots were made at 10:00 on its clock; this host's is weeks ahead.
+        t.engine.add_snapshot("snp_1", "box-a-1");
+        t.engine.add_snapshot("snp_2", "box-a-2");
+        t.engine
+            .edit_snapshot("snp_2", &json!({"created_at": "2026-12-01T09:58:00Z"}));
+        t.engine.set_clock(at("2026-12-01T10:05:00Z"));
+        let (_, out, _) = t.run(&["ls"]);
+        assert!(out.contains("5m00s") && out.contains("7m00s"), "{out}");
+        let ctx = t.ctx();
+        let c = Client::open(&ctx, &mut |_| {}).unwrap();
+        // Over a 1-byte budget, but within the grace period on the runtime's clock: kept.
+        let (tally, error) = retain(&c, &ctx, 1, None);
+        assert!(error.is_none() && tally.removed.is_empty(), "{:?}", tally.removed);
+        assert_eq!(t.engine.snapshots().len(), 2);
+        // Its clock moves on past the grace period: the least recently used goes.
+        t.engine.set_clock(at("2026-12-01T10:10:00Z"));
+        let (tally, _) = retain(&c, &ctx, 1 << 30, None);
+        assert_eq!(tally.removed.len(), 1);
+        assert_eq!(tally.removed[0]["name"], "box-a-2");
     }
 
     #[test]
@@ -851,15 +957,7 @@ mod tests {
         t.engine.add_snapshot("snp_1", "box-a");
         t.engine.add_snapshot("snp_2", "box-b");
         t.engine.add_snapshot("snp_3", "box-c");
-        t.engine.script(
-            "DELETE /v1/snapshots/snp_2",
-            Reply::error(
-                409,
-                "in_use",
-                "store busy",
-                json!({"kind": "store", "id": "/x", "dependents": []}),
-            ),
-        );
+        t.engine.script("DELETE /v1/snapshots/snp_2", Reply::store_busy());
         let (code, out, err) = t.run(&["prune", "box-a", "box-b", "box-c", "--json"]);
         assert_eq!(code, 13, "{err}");
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -908,12 +1006,15 @@ mod tests {
     fn the_default_budget_is_the_documented_one() {
         let readme = include_str!("../../README.md");
         assert!(readme.contains(&format!("more than {} GiB of disk", CACHE_MAX >> 30)));
-        assert!(readme.contains(&format!("in the last {} minutes", GRACE.as_secs() / 60)));
+        let agents = include_str!("../../AGENTS.md");
+        let grace = format!("in the last {} minutes", GRACE.as_secs() / 60);
+        assert!(readme.contains(&grace) && agents.contains(&grace));
     }
 
-    const NOW: i128 = 1_797_588_000 * NANOS; // 2026-12-18T10:00:00Z
+    /// The runtime's clock in these tests: 2026-12-18T10:00:00Z.
+    const DATE: Option<&str> = Some("Fri, 18 Dec 2026 10:00:00 GMT");
 
-    /// A snapshot of `gib` GiB of disk created `mins` minutes before [`NOW`].
+    /// A snapshot of `gib` GiB of disk created `mins` minutes before [`DATE`].
     fn snap(id: &str, mins: i64, gib: u64, usable: bool) -> Snapshot {
         let at = crate::testkit::rfc3339(
             UNIX_EPOCH + Duration::from_secs(u64::try_from(1_797_588_000 - mins * 60).unwrap()),
@@ -924,9 +1025,9 @@ mod tests {
     }
 
     fn doomed_ids(cache: &Cache, budget: u64, used: Option<&str>) -> Vec<(String, &'static str)> {
-        doomed(cache, budget << 30, used, NOW)
+        doomed(cache, budget << 30, used)
             .into_iter()
-            .map(|(s, r)| (s.id.clone(), r))
+            .map(|(s, r)| (s.id.clone(), r.as_str()))
             .collect()
     }
 
@@ -945,6 +1046,7 @@ mod tests {
                 snap("b", 4000, 4, true),
             ],
             Vec::new(),
+            DATE,
         );
         let ids: Vec<_> = cache.snaps.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["e", "d", "c", "b", "a"], "newest first");
@@ -996,6 +1098,7 @@ mod tests {
                 inst("i-1", "older", 30, "crashed"),
                 inst("i-2", "live", 2000, "ready"),
             ],
+            DATE,
         );
         assert_eq!(cache.last_used(&cache.snaps[0]), None, "{:?}", cache.snaps[0].id);
         // 14 GiB over a 1 GiB budget: everything that may go goes, least recently used first, ties
@@ -1014,10 +1117,14 @@ mod tests {
             o(&[("tie-a", "budget"), ("tie-b", "budget")])
         );
         // Inside the grace period: last used 9 minutes ago.
-        let cache = Cache::new(vec![snap("a", 600, 4, true)], vec![inst("i-1", "a", 9, "failed")]);
+        let cache = Cache::new(
+            vec![snap("a", 600, 4, true)],
+            vec![inst("i-1", "a", 9, "failed")],
+            DATE,
+        );
         assert!(doomed_ids(&cache, 1, None).is_empty());
         // The dead go whatever their age.
-        let cache = Cache::new(vec![snap("a", 1, 4, false)], Vec::new());
+        let cache = Cache::new(vec![snap("a", 1, 4, false)], Vec::new(), DATE);
         assert_eq!(doomed_ids(&cache, 0, None), o(&[("a", "unusable")]));
     }
 
@@ -1036,12 +1143,7 @@ mod tests {
             .edit_snapshot("snp_2", &json!({"created_at": "2026-11-02T00:00:00Z"}));
         t.engine
             .edit_snapshot("snp_3", &json!({"created_at": "2026-11-01T00:00:00Z"}));
-        let busy = Reply::error(
-            409,
-            "in_use",
-            "busy",
-            json!({"kind": "store", "id": "/x", "dependents": []}),
-        );
+        let busy = Reply::store_busy();
         t.engine.script("DELETE /v1/snapshots/snp_2", busy);
         let t0 = std::time::Instant::now();
         let (tally, error) = retain(&c, &ctx, 0, None);
@@ -1138,15 +1240,7 @@ mod tests {
             t.engine
                 .edit_snapshot(id, &json!({"created_at": format!("2026-11-0{day}T00:00:00Z")}));
         }
-        t.engine.script(
-            "DELETE /v1/snapshots/snp_1",
-            Reply::error(
-                409,
-                "in_use",
-                "busy",
-                json!({"kind": "store", "id": "/x", "dependents": []}),
-            ),
-        );
+        t.engine.script("DELETE /v1/snapshots/snp_1", Reply::store_busy());
         let (code, out, _) = t.run(&["prune", "--all", "--json"]);
         assert_eq!(code, 0);
         let v: Value = serde_json::from_str(&out).unwrap();

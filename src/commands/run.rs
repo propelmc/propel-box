@@ -7,8 +7,8 @@
 //! phases' messages under the spinner, keepalives never) → restore (`POST /v1/instances`, named
 //! before it is sent, so a cancelled spawn can still be removed) → scan the log for plugin
 //! failures ([`crate::logscan`]) → work → clean up → retention. A spawn answered `not_found` for
-//! the snapshot just built (another run's cleanup removed it in between) builds it again, once;
-//! twice is a restore failure (11). A busy store is waited for ([`crate::client`]).
+//! the snapshot it just built or found (another run removed it in between) uploads and builds
+//! again, once; twice is a restore failure (11). A busy store is waited for ([`crate::client`]).
 //!
 //! **Waiting for room:** `--wait-capacity` bounds the build's wait and then, afresh, the restore's
 //! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
@@ -30,7 +30,8 @@
 //! snapshots, keeping the one this run used; not after a stop signal or when the runtime is down
 //! ([`Error::runtime_down`]). It never fails the run: what it removed is one status line
 //! (`pruned` in `--json`), even when it then stopped; why it stopped a warning, except a stop
-//! signal, which ends it at once and silently. A `PROPEL_BOX_CACHE_MAX` that isn't a size is
+//! signal, which ends it at once and silently (a `run` that passed still exits 0, its box gone
+//! already; a `start` stopped before it printed the box's name removes the box, 130/143). A `PROPEL_BOX_CACHE_MAX` that isn't a size is
 //! refused up front (14), like a bad flag.
 //!
 //! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
@@ -192,43 +193,26 @@ impl<'c> Session<'c> {
         if self.plan.meta.is_some() {
             client.require(crate::client::METADATA, "--meta")?;
         }
-        if !built.inputs.is_empty() {
-            let sp = ui.spin("Uploading local files");
-            let sent = inputs::upload(client, &built.inputs, &mut |i| sp.substatus(&i.name));
-            sp.finish();
-            let sent = sent?;
-            if sent > 0 {
-                ui.status(&format!("Uploaded {}", units::human_bytes(sent)));
-            }
-        }
-        if let Some(n) = &built.bake_note {
+        self.built = Some(built);
+        self.upload(ui)?;
+        if let Some(n) = &self.built.as_ref().expect("built").bake_note {
             ui.status(n);
         }
-
-        self.built = Some(built);
         let mut build_time = self.build(ui)?;
         let mut inst = self.spawn(ui);
         if inst.as_ref().is_err_and(snapshot_gone) {
-            // Another run's cleanup removed it between our build and our spawn: once more.
-            ui.status("The snapshot was removed meanwhile (another run's cleanup); building it again");
+            // Another run removed it between our build and our spawn: once more, uploads too (a
+            // prune's sweep takes those as well).
+            ui.status(
+                "The snapshot it just built or found was removed (another run's cleanup); building it again",
+            );
             self.snapshot = None;
             if let Some(o) = self.summary.as_object_mut() {
                 o.remove("snapshot");
             }
+            self.upload(ui)?;
             build_time = self.build(ui)?;
-            inst = self.spawn(ui).map_err(|e| {
-                if !snapshot_gone(&e) {
-                    return e;
-                }
-                Error::new(
-                    code::RESTORE_FAILED,
-                    "The snapshot was removed again before the server could start from it",
-                )
-                .with_hint(
-                    "Other runs' cleanup keeps removing it: raise PROPEL_BOX_CACHE_MAX, or run fewer boxes at once",
-                )
-                .with_details(*e.details)
-            });
+            inst = self.spawn(ui).map_err(removed_again);
         }
         let (inst, restore) = inst?;
         self.summary["instance"] = instance_json(&inst);
@@ -244,6 +228,22 @@ impl<'c> Session<'c> {
         );
         self.instance = Some(inst);
         self.check_plugins(ui).map_err(gone)
+    }
+
+    /// Uploads the host inputs of `self.built` the runtime doesn't have.
+    fn upload(&self, ui: &mut Ui) -> Result<()> {
+        let inputs = &self.built.as_ref().expect("built").inputs;
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sp = ui.spin("Uploading local files");
+        let sent = inputs::upload(self.client(), inputs, &mut |i| sp.substatus(&i.name));
+        sp.finish();
+        let sent = sent?;
+        if sent > 0 {
+            ui.status(&format!("Uploaded {}", units::human_bytes(sent)));
+        }
+        Ok(())
     }
 
     /// Builds (or finds) the snapshot of `self.built`: how long it took.
@@ -342,11 +342,7 @@ impl<'c> Session<'c> {
         let used = self.snapshot.as_ref().map(|s| s.id.as_str());
         let (tally, error) = cache::retain(client, ctx, self.plan.cache_max, used);
         if !tally.removed.is_empty() {
-            ui.status(&format!(
-                "Removed {} old box snapshot(s), {} of disk",
-                tally.removed.len(),
-                units::human_bytes(tally.disk_bytes)
-            ));
+            ui.status(&tally.line());
             self.summary["pruned"] = json!(tally.removed);
         }
         if let Some(e) = error.filter(|e| e.code != code::CANCELLED) {
@@ -444,6 +440,19 @@ impl<'c> Session<'c> {
 /// A spawn's `not_found` for its snapshot (not for the request's own route).
 fn snapshot_gone(e: &Error) -> bool {
     e.code == code::NOT_FOUND && e.kind() == Some("snapshot")
+}
+
+/// The rebuilt snapshot's spawn failed: removed again is a restore failure (11).
+fn removed_again(e: Error) -> Error {
+    if !snapshot_gone(&e) {
+        return e;
+    }
+    Error::new(
+        code::RESTORE_FAILED,
+        "The snapshot was removed again before the server could start from it",
+    )
+    .with_hint("Other runs keep removing it: raise PROPEL_BOX_CACHE_MAX, or run fewer boxes at once")
+    .with_details(*e.details)
 }
 
 /// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc).
@@ -886,6 +895,12 @@ pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
         return result;
     }
     s.retain(&mut ui, &result);
+    // Stopped before it said where the box is: the box goes, as after any stopped start.
+    if let Some(sig) = out.ctx.stopped() {
+        s.cleanup(&mut ui, false);
+        ui.end_view();
+        return Err(Error::cancelled(sig));
+    }
     let inst = s.instance.clone().expect("spawned");
     let name = inst.handle().to_owned();
     let addr = inst.address().unwrap_or("").to_owned();

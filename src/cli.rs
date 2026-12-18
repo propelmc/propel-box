@@ -27,14 +27,15 @@ Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and re
 A build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB server at a
 time); a smaller --mem fits more at once.
 Afterwards, box snapshots that can't be restored any more go, then the least recently used while
-they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB; 0: no limit), never one created
-or used in the last 10 minutes. The budget counts box snapshots' own disk; server images and
-uploads are freed by 'propel box prune'.";
+they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB; 0: no limit). Never one in use
+or the one the run used; the budget never takes one created or used in the last 10 minutes. The
+budget counts box snapshots' own disk; server images and uploads are freed by 'propel box prune'.";
 
 /// `prune --help`'s note.
 pub const PRUNE_NOTE: &str = "\
 Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not
-after NAME…), the runtime sweeps server images and uploads nothing uses any more.";
+after NAME…), the runtime sweeps server images and uploads nothing uses any more; not while its
+snapshot store stays busy, nor when the sweep would also take another tool's snapshot.";
 
 #[derive(Debug, Parser)]
 #[command(

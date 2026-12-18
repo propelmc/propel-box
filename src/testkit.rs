@@ -14,7 +14,9 @@
 //! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
 //! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`] (a
 //! [`Reply::pass`] lets one request through to the route), and [`FakeEngine::lose_spawns`] plays
-//! another run removing a snapshot just before a spawn.
+//! another run's prune removing a snapshot (and the uploads) just before a spawn. Every answer has a `Date` from
+//! [`FakeEngine::set_clock`] (this host's clock by default), and only a live (`ready`, `starting`)
+//! instance holds its snapshot.
 
 use crate::api::strip_ansi;
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
@@ -108,6 +110,17 @@ impl Reply {
         Reply::raw(0, "")
     }
 
+    /// The engine's refusal while its snapshot store is busy (another build, `rm`, `prune` or
+    /// `warm` holds its lock).
+    pub fn store_busy() -> Reply {
+        Reply::error(
+            409,
+            "in_use",
+            "store \"/var/lib/propel\" is in use by a running `propel-engine snapshots rm`/`prune`/`warm`",
+            json!({"kind": "store", "id": "/var/lib/propel", "dependents": ["a running `propel-engine snapshots rm`"]}),
+        )
+    }
+
     /// NDJSON lines.
     pub fn stream(lines: &[&str]) -> Reply {
         let mut body = lines.join("\n");
@@ -169,6 +182,7 @@ struct State {
     next: u32,
     spawn_delay: Duration,
     lose_spawns: usize,
+    clock: Option<std::time::SystemTime>,
 }
 
 /// The fake runtime.
@@ -290,10 +304,15 @@ impl FakeEngine {
         merge(find(&mut s.instances, id).expect("an instance"), patch);
     }
 
-    /// The next `n` spawns find their snapshot removed by another run just before: it is gone,
-    /// and the spawn `not_found`.
+    /// The next `n` spawns find their snapshot removed by another run's `prune` just before: it
+    /// is gone, its sweep took every upload, and the spawn is `not_found`.
     pub fn lose_spawns(&self, n: usize) {
         self.st().lose_spawns = n;
+    }
+
+    /// Sets the runtime's clock (every answer's `Date`; this host's by default).
+    pub fn set_clock(&self, t: std::time::SystemTime) {
+        self.st().clock = Some(t);
     }
 
     pub fn add_instance(&self, id: &str, name: &str, snapshot: &str) {
@@ -326,10 +345,7 @@ impl FakeEngine {
     pub fn seen_of(&self, key: &str) -> Vec<Seen> {
         self.seen()
             .into_iter()
-            .filter(|s| match key.strip_suffix('$') {
-                Some(exact) => format!("{} {}", s.method, s.target.split('?').next().unwrap_or("")) == exact,
-                None => format!("{} {}", s.method, s.target).starts_with(key),
-            })
+            .filter(|s| key_matches(key, &s.method, &s.target))
             .collect()
     }
 
@@ -350,12 +366,13 @@ fn merge(v: &mut Value, patch: &Value) {
     }
 }
 
-/// `t` as the engine writes a time: RFC 3339 UTC with nanoseconds.
-pub fn rfc3339(t: std::time::SystemTime) -> String {
+/// `t`'s civil UTC time: `(year, month, day, weekday (0 Sunday), seconds of the day)`.
+fn civil(t: std::time::SystemTime) -> (i64, i64, i64, i64, i64) {
     let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+    let days = secs.div_euclid(86_400);
     // Civil from days (Howard Hinnant's algorithm).
-    let z = secs.div_euclid(86_400) + 719_468;
+    let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -364,20 +381,45 @@ pub fn rfc3339(t: std::time::SystemTime) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    let sod = secs.rem_euclid(86_400);
+    (y, m, day, (days + 4).rem_euclid(7), secs.rem_euclid(86_400))
+}
+
+/// `t` as the engine writes a time: RFC 3339 UTC with nanoseconds.
+pub fn rfc3339(t: std::time::SystemTime) -> String {
+    let (y, m, day, _, sod) = civil(t);
+    let nanos = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
     format!(
-        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
+        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
         sod / 3600,
         sod % 3600 / 60,
         sod % 60,
-        d.subsec_nanos()
+    )
+}
+
+/// `t` as an HTTP server sends its `Date` (IMF-fixdate: `Fri, 18 Dec 2026 10:00:00 GMT`).
+pub fn http_date(t: std::time::SystemTime) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (y, m, day, wd, sod) = civil(t);
+    format!(
+        "{}, {day:02} {} {y:04} {:02}:{:02}:{:02} GMT",
+        DAYS[usize::try_from(wd).unwrap_or(0)],
+        MONTHS[usize::try_from(m - 1).unwrap_or(0)],
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60,
     )
 }
 
 fn snapshot(id: &str, name: &str, kind: &str, version: &str) -> Value {
     json!({
         "id": id, "name": name, "state": "ready", "eligible": true, "cached": false,
-        "created_at": "2026-12-01T10:00:00Z", "expires_at": "2026-12-02T10:00:00Z",
+        "created_at": "2026-12-01T10:00:00Z", "expires_at": "2099-01-01T00:00:00Z",
         "max_age_s": 86400, "bytes": (2u64 << 30) + (1 << 30), "hot_state": "present",
         "artifacts": {"vmstate": {"bytes": 0},
                       "mem": {"bytes": 2u64 << 30, "tiers": {"disk": {"bytes": 1u64 << 30}}}},
@@ -431,6 +473,7 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
     let mut len = 0usize;
     let mut auth = None;
     let mut sha = None;
+    let mut expect = false;
     loop {
         let mut h = String::new();
         if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
@@ -442,26 +485,55 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
             "content-length" => len = v.parse().unwrap_or(0),
             "authorization" => auth = Some(v),
             "propel-sha256" => sha = Some(v),
+            "expect" => expect = v.eq_ignore_ascii_case("100-continue"),
             _ => {}
         }
     }
-    let mut body = vec![0u8; len];
-    if r.read_exact(&mut body).is_err() {
-        return;
-    }
-    let reply = if tcp && auth.as_deref() != Some(&format!("Bearer {TOKEN}")) {
-        Reply::status(401, "unauthorized", "missing or wrong API token")
-    } else {
-        route(state, &method, &target, &body, sha.as_deref())
+    let authorized = !tcp || auth.as_deref() == Some(&format!("Bearer {TOKEN}"));
+    // Like the engine (hyper): an upload (`Expect: 100-continue`) refused before its body is read
+    // (a scripted refusal: a busy store) is answered at once, its body unread.
+    let unauthorized = || Reply::status(401, "unauthorized", "missing or wrong API token");
+    let early = match (expect, authorized) {
+        (true, false) => Some(unauthorized()),
+        (true, true) => refusal(state, &method, &target),
+        (false, _) => None,
+    };
+    let reply = match early {
+        Some(reply) => reply,
+        None => {
+            if expect
+                && w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .and_then(|()| w.flush())
+                    .is_err()
+            {
+                return;
+            }
+            let mut body = vec![0u8; len];
+            if r.read_exact(&mut body).is_err() {
+                return;
+            }
+            if authorized {
+                route(state, &method, &target, &body, sha.as_deref())
+            } else {
+                unauthorized()
+            }
+        }
     };
     let reason = match reply.status {
         200 => "OK",
         201 => "Created",
         _ => "X",
     };
+    let clock = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clock
+        .unwrap_or_else(std::time::SystemTime::now);
     let mut head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nConnection: close\r\n",
-        reply.status, reply.content_type
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nDate: {}\r\nConnection: close\r\n",
+        reply.status,
+        reply.content_type,
+        http_date(clock)
     );
     if let Some(a) = &reply.api {
         head.push_str(&format!("Propel-Api: {a}\r\n"));
@@ -489,6 +561,43 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
     let _ = w.flush();
 }
 
+/// Whether script key `key` covers `method target` (`$`: exactly that path, any query).
+fn key_matches(key: &str, method: &str, target: &str) -> bool {
+    match key.strip_suffix('$') {
+        Some(exact) => format!("{method} {}", target.split('?').next().unwrap_or("")) == exact,
+        None => format!("{method} {target}").starts_with(key),
+    }
+}
+
+/// The scripted answer to `method target`, if its first matching script is one `take` wants (a
+/// once script is used up; a [`Reply::pass`] is used up and answers nothing).
+fn scripted(s: &mut State, method: &str, target: &str, take: impl Fn(&Reply) -> bool) -> Option<Reply> {
+    let i = s
+        .scripts
+        .iter()
+        .position(|(k, _, _)| key_matches(k, method, target))?;
+    let (_, reply, once) = s.scripts[i].clone();
+    if !take(&reply) {
+        return None;
+    }
+    if once {
+        s.scripts.remove(i);
+    }
+    (reply.status != 0).then_some(reply)
+}
+
+/// A scripted refusal (status 400 or more) of `method target`, answered before its body is read.
+fn refusal(st: &Arc<Mutex<State>>, method: &str, target: &str) -> Option<Reply> {
+    let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reply = scripted(&mut s, method, target, |r| r.status >= 400)?;
+    s.seen.push(Seen {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        body: Value::Null,
+    });
+    Some(reply)
+}
+
 /// The answer to one request.
 fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: Option<&str>) -> Reply {
     let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -502,22 +611,8 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
             parsed.clone()
         },
     });
-    let key = format!("{method} {target}");
-    let exact = format!("{method} {}$", target.split('?').next().unwrap_or(""));
-    if let Some(i) = s.scripts.iter().position(|(k, _, _)| {
-        if k.ends_with('$') {
-            *k == exact
-        } else {
-            key.starts_with(k.as_str())
-        }
-    }) {
-        let (_, reply, once) = s.scripts[i].clone();
-        if once {
-            s.scripts.remove(i);
-        }
-        if reply.status != 0 {
-            return reply;
-        }
+    if let Some(reply) = scripted(&mut s, method, target, |_| true) {
+        return reply;
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let q = |k: &str| {
@@ -580,10 +675,13 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                 None => not_found("snapshot", id),
                 Some(i) => {
                     let sid = s.snapshots[i]["id"].clone();
+                    // Like the engine: only live instances hold a snapshot, never exited ones.
                     let users: Vec<Value> = s
                         .instances
                         .iter()
-                        .filter(|x| x["snapshot"] == sid)
+                        .filter(|x| {
+                            x["snapshot"] == sid && matches!(x["state"].as_str(), Some("ready" | "starting"))
+                        })
                         .map(|x| x["id"].clone())
                         .collect();
                     if !force && !users.is_empty() {
@@ -835,6 +933,7 @@ fn spawn(s: &mut State, req: &Value) -> Reply {
     if s.lose_spawns > 0 {
         s.lose_spawns -= 1;
         s.snapshots.retain(|x| x["id"] != snap && x["name"] != snap);
+        s.blobs.clear();
     }
     let Some(found) = s
         .snapshots

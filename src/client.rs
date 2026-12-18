@@ -16,13 +16,18 @@
 //!   doesn't carry it, so a caller that waits reads one place.
 //! - **A busy store is waited for:** the runtime's store lock is try-only, so while one run removes
 //!   a snapshot (its retention, a prune) another's build, upload, spawn or removal is refused at
-//!   once (`409 in_use`, `details.kind: "store"`, [`Error::store_busy`]). Those four are sent again
-//!   every few polls for up to [`StoreWait::REAL`]'s 60 s (retention's removals: 5 s; `Ctx`
-//!   carries it, so tests wait less); a refused one did nothing, so that's safe. A stop signal
+//!   once (`409 in_use`, `details.kind: "store"`, [`Error::store_busy`]). Those four are sent again,
+//!   a poll after the refusal and then twice as long each time (at most [`STORE_RETRY_MAX`]), for
+//!   up to [`StoreWait::request`] (retention's removals: [`StoreWait::retention`]; `Ctx` carries
+//!   both, so tests wait less). A refused one changed nothing the request is about, so that's
+//!   safe; a build's second try queues for room only as long as its first left; an upload asks
+//!   `Expect: 100-continue` ([`crate::http`]), so a refused one isn't sent whole. A stop signal
 //!   ends the wait.
+//! - **The runtime's clock:** [`Client::snapshots_dated`] also returns the listing's `Date`, the
+//!   clock the snapshots' `created_at` was written on, for their ages.
 //! - A stop signal closes the connection, which cancels a build or spawn on the engine's side.
 //!   Cleanup's requests are [`Client::calm`] (a stop no longer cuts them short, none silent over
-//!   30 s); retention's [`Client::brisk`] (a stop does, none silent over 10 s).
+//!   [`CALM_IDLE`]); retention's [`Client::brisk`] (a stop does, none silent over [`BRISK_IDLE`]).
 
 use crate::api::{self, BuildEvent, ExecRequest, ExecResponse, Instance, LogEvent, Removed, Snapshot};
 use crate::ctx::Ctx;
@@ -68,8 +73,8 @@ impl StoreWait {
     };
 }
 
-/// A request refused for a busy store is sent again after this many polls (1 s).
-const STORE_RETRY_POLLS: u32 = 5;
+/// The longest pause before a request refused for a busy store is sent again.
+const STORE_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// What [`Client::remove_snapshot`] did with a snapshot: classified once, for callers to `match`.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +96,22 @@ enum Pace {
     Calm,
     /// Retention: a stop does; none is silent over [`BRISK_IDLE`].
     Brisk,
+}
+
+impl Pace {
+    /// Whether a stop signal cuts a request (or a wait) short.
+    fn heeds_stop(self) -> bool {
+        self != Pace::Calm
+    }
+
+    /// The longest any answer may stay silent.
+    fn idle_cap(self) -> Option<Duration> {
+        match self {
+            Pace::Normal => None,
+            Pace::Calm => Some(CALM_IDLE),
+            Pace::Brisk => Some(BRISK_IDLE),
+        }
+    }
 }
 
 pub struct Client<'c> {
@@ -128,10 +149,10 @@ impl<'c> Client<'c> {
 
     fn waiter(&self) -> Waiter {
         Waiter {
-            signal: if self.pace.get() == Pace::Calm {
-                &NEVER
-            } else {
+            signal: if self.pace.get().heeds_stop() {
                 self.ctx.signal
+            } else {
+                &NEVER
             },
             poll: self.ctx.poll,
         }
@@ -179,13 +200,8 @@ impl<'c> Client<'c> {
     /// signal no longer cuts it short, so a hung runtime mustn't hold the exit for minutes. Once
     /// brisk, [`BRISK_IDLE`].
     pub fn send(&self, req: &Request<'_>) -> Result<Response> {
-        let cap = match self.pace.get() {
-            Pace::Normal => None,
-            Pace::Calm => Some(CALM_IDLE),
-            Pace::Brisk => Some(BRISK_IDLE),
-        };
         let capped;
-        let req = match cap {
+        let req = match self.pace.get().idle_cap() {
             Some(c) if req.idle > c => {
                 capped = req.clone().idle(c);
                 &capped
@@ -309,7 +325,11 @@ impl<'c> Client<'c> {
                 .body(Body::Bytes(b))
                 .header("Content-Type", "application/json");
         }
-        let r = self.send(&req)?;
+        self.decode(self.send(&req)?, method, target)
+    }
+
+    /// Answer `r` to `method target`, as JSON.
+    fn decode<T: DeserializeOwned>(&self, r: Response, method: &str, target: &str) -> Result<T> {
         let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
         serde_json::from_slice(&body).map_err(|e| {
             Error::internal(format!(
@@ -340,13 +360,16 @@ impl<'c> Client<'c> {
         }
     }
 
-    /// Sends `attempt` again while the store is busy ([`Error::store_busy`]), every
-    /// [`STORE_RETRY_POLLS`] polls, until `wait` is up: then its refusal. A stop signal ends the
-    /// wait (`cancelled`), except once calm, which waits at most [`CALM_IDLE`] instead.
+    /// Sends `attempt` again while the store is busy ([`Error::store_busy`]), a poll after the
+    /// refusal and then twice as long each time (at most [`STORE_RETRY_MAX`]: each try of a
+    /// removal or build cancels the runtime's pre-warm), until `wait` is up: then its refusal. A
+    /// stop signal ends the wait (`cancelled`), except once calm, which waits at most
+    /// [`CALM_IDLE`] instead.
     fn store_waiting<T>(&self, wait: Duration, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
-        let calm = self.pace.get() == Pace::Calm;
-        let wait = if calm { wait.min(CALM_IDLE) } else { wait };
+        let heeds_stop = self.pace.get().heeds_stop();
+        let wait = if heeds_stop { wait } else { wait.min(CALM_IDLE) };
         let deadline = std::time::Instant::now().checked_add(wait);
+        let mut step = self.ctx.poll;
         loop {
             match attempt() {
                 Err(e) if e.store_busy() => {
@@ -356,13 +379,13 @@ impl<'c> Client<'c> {
                     if left.is_zero() {
                         return Err(e);
                     }
-                    let step = (self.ctx.poll * STORE_RETRY_POLLS).min(left);
-                    if calm {
-                        // Cleaning up after a stop: the signal is set, and mustn't end this.
-                        std::thread::sleep(step);
+                    if heeds_stop {
+                        self.ctx.pause(step.min(left))?;
                     } else {
-                        self.ctx.pause(step)?;
+                        // Cleaning up after a stop: the signal is set, and mustn't end this.
+                        std::thread::sleep(step.min(left));
                     }
+                    step = (step * 2).min(STORE_RETRY_MAX);
                 }
                 r => return r,
             }
@@ -383,14 +406,31 @@ impl<'c> Client<'c> {
 
     /// Builds a snapshot (or finds it cached), streaming each phase's messages to `progress`
     /// (`phase`, `msg`); keepalives (a phase without `msg`) are not passed on. Waits for room only
-    /// as long as `body.wait_capacity_ms` says (a runtime with [`SNAPSHOT_WAIT`]), and for a busy
-    /// store up to [`StoreWait::request`].
+    /// as long as `body.wait_capacity_ms` says (a runtime with [`SNAPSHOT_WAIT`]), all tries
+    /// together, and for a busy store up to [`StoreWait::request`].
     pub fn build(
         &self,
         body: &api::CreateSnapshotRequest,
         progress: &mut dyn FnMut(&str, &str),
     ) -> Result<Snapshot> {
-        self.store_waiting(self.ctx.store_wait.request, || self.build_once(body, progress))
+        // The runtime queues for room before it takes the store: a refusal can come after that.
+        let room = body
+            .wait_capacity_ms
+            .and_then(|ms| std::time::Instant::now().checked_add(Duration::from_millis(ms)));
+        let mut first = true;
+        self.store_waiting(self.ctx.store_wait.request, || {
+            match room.filter(|_| !std::mem::take(&mut first)) {
+                None => self.build_once(body, progress),
+                Some(until) => {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    let again = api::CreateSnapshotRequest {
+                        wait_capacity_ms: Some(crate::units::millis(left)),
+                        ..body.clone()
+                    };
+                    self.build_once(&again, progress)
+                }
+            }
+        })
     }
 
     fn build_once(
@@ -455,7 +495,15 @@ impl<'c> Client<'c> {
     }
 
     pub fn snapshots(&self) -> Result<Vec<Snapshot>> {
-        self.json("GET", "/v1/snapshots", None::<&()>)
+        Ok(self.snapshots_dated()?.0)
+    }
+
+    /// The snapshots, and the runtime's clock when it listed them (its answer's `Date`, which
+    /// HTTP/1.1 servers send; `None` without one): the clock their `created_at` was read on.
+    pub fn snapshots_dated(&self) -> Result<(Vec<Snapshot>, Option<String>)> {
+        let r = self.send(&Request::new("GET", "/v1/snapshots"))?;
+        let date = r.header("Date").map(str::to_owned);
+        Ok((self.decode(r, "GET", "/v1/snapshots")?, date))
     }
 
     /// `DELETE /v1/snapshots/{id}` once (`force`: also while instances restore from it).
@@ -880,23 +928,16 @@ mod tests {
         assert!(c.has("blobs").unwrap() && !c.has(SNAPSHOT_WAIT).unwrap());
     }
 
-    fn store_busy() -> Reply {
-        Reply::error(
-            409,
-            "in_use",
-            "store \"/var/lib/propel\" is in use by a running `propel-engine snapshots rm`/`prune`/`warm`",
-            serde_json::json!({"kind": "store", "id": "/var/lib/propel", "dependents": ["build"]}),
-        )
-    }
-
     #[test]
     fn a_busy_store_is_waited_for() {
         let t = TestEnv::new();
         let ctx = t.ctx();
         let c = Client::open(&ctx, &mut |_| {}).unwrap();
         t.engine.add_snapshot("snp_1", "box-a");
-        t.engine.script_once("DELETE /v1/snapshots/snp_1", store_busy());
-        t.engine.script_once("DELETE /v1/snapshots/snp_1", store_busy());
+        t.engine
+            .script_once("DELETE /v1/snapshots/snp_1", Reply::store_busy());
+        t.engine
+            .script_once("DELETE /v1/snapshots/snp_1", Reply::store_busy());
         assert_eq!(c.remove_snapshot("snp_1", false).unwrap(), Removal::Removed);
         assert!(t.engine.snapshots().is_empty());
         assert_eq!(t.engine.seen_of("DELETE /v1/snapshots/snp_1").len(), 3);
@@ -904,7 +945,7 @@ mod tests {
 
         // Busy longer than the wait: the refusal, in propel terms.
         t.engine.add_snapshot("snp_3", "box-c");
-        t.engine.script("DELETE /v1/snapshots/snp_3", store_busy());
+        t.engine.script("DELETE /v1/snapshots/snp_3", Reply::store_busy());
         let Removal::StoreBusy(e) = c
             .remove_snapshot_within("snp_3", false, Duration::from_millis(30))
             .unwrap()
@@ -920,7 +961,8 @@ mod tests {
         // A stop ends the wait; once calm, it doesn't (at most CALM_IDLE).
         ctx.signal.store(2, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(c.remove_snapshot("snp_3", false).unwrap_err().code, "cancelled");
-        t.engine.script_once("DELETE /v1/snapshots/snp_3", store_busy());
+        t.engine
+            .script_once("DELETE /v1/snapshots/snp_3", Reply::store_busy());
         t.engine.script(
             "DELETE /v1/snapshots/snp_3",
             Reply::json(200, &serde_json::json!({"removed": ["snp_3"], "freed_bytes": 1})),
@@ -949,12 +991,13 @@ mod tests {
         let c = Client::open(&ctx, &mut |_| {}).unwrap();
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("a.jar");
-        std::fs::write(&f, b"jar").unwrap();
+        // Larger than the socket buffers: refused unread, not a broken pipe.
+        std::fs::write(&f, vec![1u8; 16 << 20]).unwrap();
         let sha = crate::inputs::sha256_file(&f).unwrap().0;
-        t.engine.script_once("POST /v1/blobs", store_busy());
-        c.put_blob(&sha, &f, 3).unwrap();
+        t.engine.script_once("POST /v1/blobs", Reply::store_busy());
+        c.put_blob(&sha, &f, 16 << 20).unwrap();
         assert!(c.has_blob(&sha).unwrap());
-        t.engine.script_once("POST /v1/snapshots", store_busy());
+        t.engine.script_once("POST /v1/snapshots", Reply::store_busy());
         let req = api::CreateSnapshotRequest {
             recipe: "[server]\ntype = \"paper@1.21.4\"\n".into(),
             name: Some("box-x".into()),
@@ -967,7 +1010,7 @@ mod tests {
             wait_capacity_ms: None,
         };
         let s = c.build(&req, &mut |_, _| {}).unwrap();
-        t.engine.script_once("POST /v1/instances", store_busy());
+        t.engine.script_once("POST /v1/instances", Reply::store_busy());
         let i = c
             .spawn(&api::CreateInstanceRequest {
                 snapshot: s.id.clone(),
@@ -980,6 +1023,40 @@ mod tests {
         for route in ["POST /v1/blobs", "POST /v1/snapshots", "POST /v1/instances"] {
             assert_eq!(t.engine.seen_of(route).len(), 2, "{route}");
         }
+    }
+
+    #[test]
+    fn a_build_sent_again_waits_for_room_only_what_is_left() {
+        let t = TestEnv::new();
+        t.set_features(&["blobs", SNAPSHOT_WAIT]);
+        let ctx = t.ctx();
+        let c = Client::open(&ctx, &mut |_| {}).unwrap();
+        t.engine.script_once("POST /v1/snapshots", Reply::store_busy());
+        t.engine.script_once("POST /v1/snapshots", Reply::store_busy());
+        let req = api::CreateSnapshotRequest {
+            recipe: "[server]\ntype = \"paper@1.21.4\"\n".into(),
+            name: Some("box-x".into()),
+            store: "disk",
+            force: false,
+            max_age_s: None,
+            lock: None,
+            origin: None,
+            inputs: None,
+            wait_capacity_ms: Some(60_000),
+        };
+        c.build(&req, &mut |_, _| {}).unwrap();
+        let waits: Vec<u64> = t
+            .engine
+            .seen_of("POST /v1/snapshots")
+            .iter()
+            .map(|s| s.body["wait_capacity_ms"].as_u64().unwrap())
+            .collect();
+        assert_eq!(waits.len(), 3);
+        assert_eq!(waits[0], 60_000);
+        assert!(
+            waits[1] < 60_000 && waits[2] < waits[1],
+            "the time already spent is off each retry: {waits:?}"
+        );
     }
 
     #[test]
