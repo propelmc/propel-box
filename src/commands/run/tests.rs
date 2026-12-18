@@ -588,3 +588,40 @@ fn a_server_that_vanishes_is_a_crash() {
     assert_eq!(code, 11, "{err}");
     assert!(err.contains("The server is gone"), "{err}");
 }
+
+#[test]
+fn an_offline_snapshot_suggests_bake_on_a_plugin_failure() {
+    let t = TestEnv::new();
+    let jar = t.jar("p/A.jar", "name: A\nmain: a.A\nversion: 1\n");
+    t.engine.set_boot_log(
+        "[12:00:01 ERROR]: Error occurred while enabling A v1 (Is it up to date?)\n[12:00:02 INFO]: Done (2.0s)!\n",
+    );
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--plugin", jar.to_str().unwrap()]));
+    assert_eq!(code, 12, "{err}");
+    assert!(err.contains("pass --bake"), "{err}");
+    let (code, _, err) = t.run(&args(&[
+        "--exec",
+        "list",
+        "--plugin",
+        jar.to_str().unwrap(),
+        "--bake",
+    ]));
+    assert_eq!(code, 12);
+    assert!(!err.contains("pass --bake"), "the bake ran: {err}");
+}
+
+#[test]
+fn a_recipe_keeps_its_own_max_age() {
+    let t = TestEnv::new();
+    let r = t.path("r/propel.toml");
+    std::fs::create_dir_all(r.parent().unwrap()).unwrap();
+    std::fs::write(
+        &r,
+        "[server]\ntype = \"paper@1.21.4\"\neula = true\n[snapshot]\nmax_age = \"7d\"\n",
+    )
+    .unwrap();
+    let (code, _, err) = t.run(&["run", "--recipe", r.to_str().unwrap(), "--exec", "list"]);
+    assert_eq!(code, 0, "{err}");
+    let build = &t.engine.seen_of("POST /v1/snapshots")[0].body;
+    assert!(build.get("max_age_s").is_none(), "{build}");
+}

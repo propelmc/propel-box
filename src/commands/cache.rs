@@ -17,7 +17,7 @@
 //! tools' broken, invalid or lost ones): otherwise it is skipped with a warning. The sweep also
 //! drops blobs uploaded for a build that hasn't started yet, so prune when no box is starting.
 
-use super::{Out, PREFIX, is_box};
+use super::{Out, is_box};
 use crate::api::Snapshot;
 use crate::cli::PruneArgs;
 use crate::error::{Result, code, exit};
@@ -84,7 +84,7 @@ fn server(s: &Snapshot) -> String {
 }
 
 fn is_box_snapshot(s: &Snapshot) -> bool {
-    s.name.as_deref().is_some_and(|n| n.starts_with(PREFIX))
+    s.name.as_deref().is_some_and(crate::recipe::is_box_name)
 }
 
 /// Left-aligned columns.

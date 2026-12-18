@@ -18,9 +18,6 @@ use crate::error::{Error, Result};
 use crate::ui::{self, Mode, Ui};
 use serde_json::Value;
 
-/// Box snapshots' and instances' name prefix.
-pub const PREFIX: &str = "box-";
-
 /// Where output goes, and how.
 pub struct Out<'c> {
     pub ctx: &'c Ctx,
@@ -76,7 +73,7 @@ impl<'c> Out<'c> {
 
 /// Whether an instance is one Propel Box started.
 pub fn is_box(i: &Instance) -> bool {
-    i.snapshot_name.as_deref().is_some_and(|n| n.starts_with(PREFIX))
+    i.snapshot_name.as_deref().is_some_and(crate::recipe::is_box_name)
 }
 
 /// The box named `target` (a name or id).

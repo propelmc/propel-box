@@ -217,9 +217,10 @@ pub struct Step {
 impl Step {
     /// A checked step: one console line, a regex the engine takes, [`EXEC_TIMEOUT`] by default.
     pub fn new(line: &str, expect: Option<&str>, timeout: Option<Duration>) -> Result<Step> {
-        if line.trim().is_empty() || line.contains(['\n', '\r']) {
+        // The engine refuses any control character: the console splits lines on more than `\n`.
+        if line.trim().is_empty() || line.chars().any(char::is_control) {
             return Err(Error::invalid(format!(
-                "--exec {line:?}: one console line, not blank"
+                "--exec {line:?}: one console line, not blank, without control characters"
             )));
         }
         if let Some(re) = expect {
@@ -421,6 +422,10 @@ mod tests {
         );
         assert!(run_steps(&["propel-box", "run", "--exec", "a", "--timeout", "soon"]).is_err());
         assert!(run_steps(&["propel-box", "run", "--exec", " "]).is_err());
+        assert!(run_steps(&["propel-box", "run", "--exec", "say a\nop b"]).is_err());
+        assert!(run_steps(&["propel-box", "run", "--exec", "say \x1b[31m"]).is_err());
+        assert!(Step::new("tell\tx", None, None).is_err());
+        assert!(Step::new("list", Some("("), None).is_err());
         assert!(run_steps(&["propel-box", "run"]).unwrap().is_empty());
     }
 

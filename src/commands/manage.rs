@@ -109,10 +109,7 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
             continue;
         }
         // A --no-cache box's snapshot goes with it.
-        if i.snapshot_name
-            .as_deref()
-            .is_some_and(|n| n.starts_with("box-tmp-"))
-        {
+        if i.snapshot_name.as_deref().is_some_and(crate::recipe::is_tmp_name) {
             let _ = client.remove_snapshot(&i.snapshot, true);
         }
         ui.success(&format!("Stopped {}", i.handle()), None);

@@ -731,6 +731,9 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
         return not_found("instance", id);
     };
     let line = req["line"].as_str().unwrap_or("");
+    if line.is_empty() || line.chars().any(char::is_control) {
+        return Reply::status(400, "invalid_argument", "line must be one console line");
+    }
     let out = s
         .exec
         .get(line)

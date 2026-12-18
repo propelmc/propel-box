@@ -22,7 +22,7 @@
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
 //! unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped.
 
-use super::{Out, PREFIX, instance_json};
+use super::{Out, instance_json};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
 use crate::client::Client;
@@ -190,7 +190,8 @@ impl<'c> Session<'c> {
                 "disk"
             },
             force: self.plan.layers.no_cache,
-            max_age_s: Some(86_400),
+            // A day, unless the recipe says how long itself.
+            max_age_s: (!has_max_age(&built.toml)).then_some(86_400),
             lock: built.lock.clone(),
             origin: built.origin.clone(),
             inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
@@ -218,7 +219,7 @@ impl<'c> Session<'c> {
             .plan
             .label
             .clone()
-            .unwrap_or_else(|| format!("{PREFIX}{}", recipe::random_hex()));
+            .unwrap_or_else(|| format!("{}{}", recipe::PREFIX, recipe::random_hex()));
         self.instance_name = Some(name.clone());
         let started = Instant::now();
         let sp = ui.spin("Starting the server");
@@ -268,6 +269,11 @@ impl<'c> Session<'c> {
         self.check_plugins(ui).map_err(gone)
     }
 
+    /// Whether the bake boot was left out automatically (no `--no-bake`).
+    fn auto_no_bake(&self) -> bool {
+        self.built.as_ref().is_some_and(|b| b.auto_no_bake)
+    }
+
     /// A build error: a plugin failure when its log tail says so.
     fn build_failure(&mut self, e: Error) -> Error {
         let e = e.in_build();
@@ -276,7 +282,12 @@ impl<'c> Session<'c> {
             return e;
         }
         let tail = e.detail[e.detail.len().saturating_sub(TAIL)..].to_vec();
-        plugin_failure("A plugin failed while the snapshot was built", found, tail)
+        plugin_failure(
+            "A plugin failed while the snapshot was built",
+            found,
+            tail,
+            self.auto_no_bake(),
+        )
     }
 
     /// Fails fast when a plugin didn't load or enable (from the first boot's log).
@@ -302,6 +313,7 @@ impl<'c> Session<'c> {
             "A plugin failed to load or enable",
             found,
             logscan::tail(&text, TAIL),
+            self.auto_no_bake(),
         ))
     }
 
@@ -341,6 +353,14 @@ impl<'c> Session<'c> {
     }
 }
 
+/// Whether a recipe sets `snapshot.max_age`.
+fn has_max_age(toml: &str) -> bool {
+    toml.parse::<toml::Table>()
+        .ok()
+        .and_then(|t| t.get("snapshot")?.get("max_age").cloned())
+        .is_some()
+}
+
 /// Our own server answering `not_found` mid-run: it exited (the runtime forgets an exited
 /// instance's log), which is a crash, not a configuration problem.
 fn gone(e: Error) -> Error {
@@ -356,9 +376,17 @@ fn gone(e: Error) -> Error {
 }
 
 /// A plugin failure: the failing lines, then the log's tail; `details.lines` the failing lines.
-fn plugin_failure(message: &str, found: Vec<String>, tail: Vec<String>) -> Error {
+/// `auto_no_bake`: the snapshot was built without the bake boot (offline) on our own say, so a
+/// plugin that downloads what it needs at its first start may only need `--bake`.
+fn plugin_failure(message: &str, found: Vec<String>, tail: Vec<String>, auto_no_bake: bool) -> Error {
+    let hint = if auto_no_bake {
+        "Fix the plugin, pass --bake if it downloads what it needs at its first start (this \
+         snapshot was built offline), or pass --allow-plugin-errors to go on without it"
+    } else {
+        "Fix the plugin, or pass --allow-plugin-errors to go on without it"
+    };
     let mut e = Error::new(code::PLUGIN_FAILED, message)
-        .with_hint("Fix the plugin, or pass --allow-plugin-errors to go on without it")
+        .with_hint(hint)
         .with_details(json!({ "lines": found }));
     e.detail = found;
     e.detail.push("── log tail ──".into());
