@@ -1,0 +1,57 @@
+{
+  "artifacts": {
+    "images": [
+      {"bytes": 621805568, "path": "/var/lib/propel/runtime/rootfs/sha256-92b2ce33….ext4", "role": "rootfs", "sha256": "e297aab2…"},
+      {"bytes": 576716800, "path": "/var/lib/propel/images/sha256-db93c9ec….ext4", "role": "server", "sha256": "0c7c0d30…"}
+    ],
+    "mem": {
+      "bytes": 2147483648,
+      "nonzero_bytes": 1730150400,
+      "tiers": {
+        "disk": {"bytes": 0, "compression": "zstd-1", "format": "propel.chunks/v1", "index_sha256": "0000…", "page_bytes": 2097152, "state": "pending"},
+        "hot": {"kind": "hugetlbfs", "path": "/run/propel/hugetlbfs/snp_01M9FRCN4W4823QYAN6T0J7J6E.mem"}
+      }
+    },
+    "vmstate": {"bytes": 28107, "sha256": "b12cb91a…"}
+  },
+  "created_at": "2026-12-10T10:36:43.073955977Z",
+  "expires_at": "2026-12-17T10:36:43.073955977Z",
+  "fingerprint": {
+    "arch": "x86_64",
+    "assets_hash": "sha256:92b2ce33…",
+    "boot_memory": "anon-4k",
+    "cpu_fingerprint": "sha256:aa5cc0c7…",
+    "disk_generation": null,
+    "disk_mode": "ephemeral-overlay",
+    "host_kernel": {"release": "7.0.0-1020-azure", "version": "#21-Ubuntu SMP PREEMPT Tue Oct 27 22:34:38 UTC 2026"},
+    "memory_mib": 2048,
+    "recipe_hash": "sha256:3e97d8c5…",
+    "vcpus": 2,
+    "vmm": {"name": "firecracker", "sha256": "b33f46cd…", "version": "1.18.0"}
+  },
+  "fingerprint_hash": "sha256:47cf3a6e…",
+  "guest": {
+    "debug_exec": true,
+    "egress": "none",
+    "java_args": ["-Xms1G", "-Xmx1G", "-XX:+UseG1GC", "-javaagent:/opt/propel/propel-guard-agent.jar", "…"],
+    "ports": [{"guest": 25565, "proto": "tcp", "role": "game"}],
+    "server": {"build": 273, "protocol": 777, "type": "paper", "version": "26.3"}
+  },
+  "id": "snp_01M9FRCN4W4823QYAN6T0J7J6E",
+  "lifecycle": "ephemeral",
+  "max_age_s": 604800,
+  "name": "lp-demo",
+  "schema": "propel.snapshot/v1",
+  "state": "ready",
+  "stats": {"boot_to_ready_ms": 12382.413, "direct_launch": true, "image": "baked", "settle_ms": 500.069, "snapshot_log_offset": 15764, "…": "…"},
+  "eligible": true,
+  "ineligible_reasons": [],
+  "hot_state": "present",
+  "bytes": 2147530954,
+  "lock": {
+    "plugins": [{"dest": "plugins/LuckPerms-Bukkit-5.5.71.jar", "project": "luckperms", "source": "modrinth", "version": "5.5.71", "…": "…"}],
+    "recipe_hash": "sha256:3e97d8c5…",
+    "server": {"build": 273, "type": "paper", "version": "26.3", "url": "https://fill-data.papermc.io/v1/objects/…/paper-26.3-273.jar", "sha256": "2279e4e0…"},
+    "version": 1
+  }
+}

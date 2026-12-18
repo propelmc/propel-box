@@ -1,0 +1,197 @@
+# A pushed `v*` tag builds Propel Box for its four targets and opens a DRAFT GitHub Release; a
+# maintainer reviews and publishes it. Assets (what `propel install box` and `propel update box`
+# download):
+#
+#   propel-box-VERSION-x86_64-unknown-linux-musl.tar.gz   x86_64 Linux (static)
+#   propel-box-VERSION-aarch64-unknown-linux-musl.tar.gz  arm64 Linux (static)
+#   propel-box-VERSION-aarch64-apple-darwin.tar.gz        macOS on Apple silicon
+#   propel-box-VERSION-x86_64-pc-windows-msvc.zip         Windows
+#   module.json                                           the module manifest: entry, `--doctor`, the
+#                                                         engine API, each target's archive and sha256
+#                                                         (scripts/module-manifest.sh)
+#   SHA256SUMS                                            `sha256sum` lines for the four archives
+#   module.json.minisig, SHA256SUMS.minisig               minisign signatures of both, by the release key
+#
+# Each archive holds bin/propel-box (bin/propel-box.exe on Windows) and the LICENSE.
+#
+# Signing needs the `MINISIGN_SECRET_KEY` secret (a minisign secret key file's contents) and, if
+# that key has a password, `MINISIGN_PASSWORD`, and the release key's public half committed as
+# `.github/minisign.pub` (the key `propel` has compiled in): the signatures are checked against
+# that file, so a wrong or rotated secret fails the run. The committed key is a placeholder until
+# the first release (.github/README.md), which preflight refuses. Without a real key no draft is
+# made, checked before anything is built.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Fails at once, not after the builds, when a release could not be signed or names another version.
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: the signing key is there
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::the MINISIGN_SECRET_KEY secret is not set: a release is never published without signed module.json and SHA256SUMS"
+            exit 1
+          fi
+          if [ ! -s .github/minisign.pub ]; then
+            echo "::error::.github/minisign.pub (the release key's public half) is not committed: the signatures are checked against it"
+            exit 1
+          fi
+          if grep -q PLACEHOLDER .github/minisign.pub; then
+            echo "::error::.github/minisign.pub is still the placeholder key: commit the release key's public half first (.github/README.md)"
+            exit 1
+          fi
+      - name: the tag is the crate's version
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "::error::Cargo.toml says $v, the tag is $GITHUB_REF_NAME"; exit 1; }
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.zig
+        uses: mlugg/setup-zig@v2
+      - if: matrix.zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      # The tests ran on the commit in ci.yml.
+      - name: build
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.zig }}" = true ]; then
+            cargo zigbuild --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+      - name: archive
+        id: archive
+        run: |
+          set -euo pipefail
+          t=${{ matrix.target }}
+          v=${GITHUB_REF_NAME#v}
+          stage=$RUNNER_TEMP/stage
+          mkdir -p "$stage/bin" out
+          cp LICENSE "$stage/"
+          case $t in
+            *windows*)
+              cp "target/$t/release/propel-box.exe" "$stage/bin/"
+              file=propel-box-$v-$t.zip
+              (cd "$stage" && 7z a -tzip "$GITHUB_WORKSPACE/out/$file" bin LICENSE > /dev/null)
+              ;;
+            *)
+              cp "target/$t/release/propel-box" "$stage/bin/"
+              chmod 755 "$stage/bin/propel-box"
+              file=propel-box-$v-$t.tar.gz
+              tar -C "$stage" -czf "out/$file" bin LICENSE
+              ;;
+          esac
+          echo "file=out/$file" >> "$GITHUB_OUTPUT"
+      - name: it runs, and says the tag's version
+        if: matrix.target != 'aarch64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          bin=target/${{ matrix.target }}/release/propel-box
+          case ${{ matrix.target }} in *windows*) bin=$bin.exe ;; esac
+          out=$("$bin" --version)
+          echo "$out"
+          test "$out" = "propel-box ${GITHUB_REF_NAME#v}" || { echo "::error::it says $out"; exit 1; }
+      - name: statically linked
+        if: matrix.zig
+        run: |
+          file target/${{ matrix.target }}/release/propel-box | grep -Eq 'statically linked|static-pie linked'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: out/
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: out
+      - name: install minisign
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y minisign > /dev/null
+          minisign -v
+      - name: module.json and SHA256SUMS
+        run: |
+          set -euo pipefail
+          scripts/module-manifest.sh out "${GITHUB_REF_NAME#v}"
+          cat out/module.json out/SHA256SUMS
+      - name: sign module.json and SHA256SUMS
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          key=$RUNNER_TEMP/minisign.key
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          for f in module.json SHA256SUMS; do
+            # Prehashed (minisign's default): `propel` refuses legacy signatures. It reads the
+            # trusted comment's last two words as the tag and the asset.
+            printf '%s\n' "${MINISIGN_PASSWORD:-}" \
+              | minisign -S -s "$key" -m "out/$f" -x "out/$f.minisig" -t "propel-box $GITHUB_REF_NAME $f"
+          done
+          # What `propel` will check, checked here: a secret that isn't the release key fails
+          # before any draft.
+          for f in module.json SHA256SUMS; do
+            minisign -V -p .github/minisign.pub -m "out/$f" -x "out/$f.minisig" || {
+              echo "::error::out/$f.minisig doesn't verify with .github/minisign.pub: MINISIGN_SECRET_KEY is not the release key"
+              exit 1
+            }
+          done
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "propel-box $GITHUB_REF_NAME" --generate-notes \
+            propel-box-* module.json SHA256SUMS module.json.minisig SHA256SUMS.minisig

@@ -1,0 +1,96 @@
+# AGENTS.md
+
+## What This Is
+
+Propel Box (`propel-box`, run as `propel box …` and `propel run …` by the `propel` front door)
+starts disposable Minecraft servers for tests and quick checks: one small static Rust binary
+that talks to the Propel runtime (`propel-engine`, from `propelmc/engine`) over its HTTP `/v1`
+API only. It has no hypervisor, daemon or JVM code, and adds no engine routes.
+
+- The engine's `docs/api-v1.md` (routes, errors, `connect --json`, features) and `docs/recipe.md`
+  (`propel.toml`) are the contract.
+- **Each module's `//!` doc is its reference.** Read it before changing the module, and keep it
+  current in the same change.
+
+## Build & Test
+
+```bash
+scripts/install-hooks.sh                  # once per clone: pre-commit, commit-msg and pre-push hooks
+scripts/pre-push.sh [--fast|--strict]     # every push gate this host can run: privacy, fmt, clippy, tests, cross clippy, coverage, shellcheck
+cargo test                                # unit tests against the fake runtime, the built binary end to end
+cargo test commands::run                  # one module
+scripts/coverage-gate.sh                  # cargo llvm-cov, then every src/ file ≥ 90% of its lines
+```
+
+- The pre-push hook runs `pre-push.sh`; don't iterate through GitHub Actions instead.
+- Tests never touch a real runtime: `src/testkit.rs` (feature `testkit`) has a fake runtime
+  serving the `/v1` routes Propel Box uses (as strict as the engine: unknown request fields are
+  refused, `Propel-Api: 1`, a bearer token), a scripted `connect --json`, and `TestEnv`, which
+  runs `propel-box` in-process. `tests/binary.rs` runs the built binary against it, real signals
+  included.
+
+## Architecture
+
+`src/lib.rs::run` is the whole program; `src/ctx.rs::Ctx` injects the machine (environment,
+stdout/stderr, platform, the engine CLI runner, the signal flag).
+
+- `cli.rs` (clap tree, `--exec`/`--expect` pairing), `engine.rs` (finding the runtime,
+  `connect --json`, its errors in `propel` terms), `client.rs` + `http.rs` (`/v1` over a Unix
+  socket or TCP), `api.rs` (request and response shapes), `recipe.rs` (spec + `--recipe` +
+  flags → `propel.toml`), `inputs.rs` (hash and upload host files), `world.rs` (deterministic
+  world tar), `plugins.rs` (jar descriptors, for the automatic `bake = false`), `logscan.rs`
+  (plugin failures in a log), `commands/` (`run`/`start`, `exec`/`reset`/`logs`/`stop`,
+  `ls`/`prune`, `--doctor`), `ui.rs`, `signals.rs`, `units.rs`, `error.rs`.
+
+## Invariants
+
+Each is a rule whose violation is a bug; the named module's docs and tests hold the detail.
+
+- **Only the engine's `/v1` API** (`client.rs`): no other route, no engine internals; every
+  request object carries only fields the engine has (it refuses unknown ones; so does the fake).
+- **The token is never printed** (`engine.rs`, `http.rs`): `connect` gives its file, which is read
+  per connection and only ever written into `Authorization`; a `-- <COMMAND>` gets the file's
+  path (`PROPEL_API_TOKEN_FILE`), never the token.
+- **The engine stays behind the front door** (`engine.rs::translate`, `remedy`): no user-facing
+  text tells anyone to run `propel-engine`, `propel setup` or `propel vm`; hints are
+  `propel doctor`, `propel update`, `propel config --memory`.
+- **`--doctor` never wakes a sleeping runtime** (`commands/doctor.rs`: `connect --no-start`).
+- **Host inputs stay confined** (`recipe.rs`): a recipe's own paths resolve inside its directory;
+  command-line host paths never enter the recipe (virtual `box-cli/…` paths, blobs by digest).
+- **The EULA is never implied** (`recipe.rs`): `--eula` or the recipe's own `eula = true`.
+- **A plugin's doubt keeps the bake** (`plugins.rs`): `bake = false` only when every plugin is a
+  local jar declaring no `libraries:` or `loader:`.
+- **Cleanup always runs** (`commands/run.rs`): an error, a failed check, SIGINT or SIGTERM kill
+  the box (named before its spawn is sent) unless `--keep-on-fail`; a `--no-cache` or broken
+  snapshot goes too. Propel Box only touches `box-` snapshots and the instances made from them.
+- **Exit codes come from error codes** (`error.rs`): 10 expect, 11 boot, 12 plugin, 13 runtime,
+  14 configuration, the command's own, 130/143 stopped.
+
+## Keeping This File Short
+
+It is loaded into every agent session. Describe a module in its `//!` doc (every non-test source
+starts with one; `tests/policy.rs` checks), not here; add an invariant only for a rule whose
+violation is a bug. A rule a machine can check belongs in `clippy.toml`, a test or a hook.
+`clippy.toml` bans std's print macros and stdout/stderr locks (write through `ui::write` and
+`run`'s sinks) and `process::exit`; an exception is an `#[allow]` with a `reason`.
+
+## Public-Repo Privacy Hygiene
+
+This repository and its full history are public. Tracked files and commits must never contain
+local home directories, real names or personal email addresses (commits are authored as
+`botshashka <65119511+botshashka@users.noreply.github.com>`), or references to private notes by
+path or filename. `scripts/privacy-check.sh` runs in the pre-commit hook and CI's `privacy` job.
+
+## Commit Convention
+
+[Conventional Commits](https://www.conventionalcommits.org/): `<type>[(scope)][!]: <description>`,
+types as in `scripts/check-commit-msg.sh`, which the commit-msg hook and CI's `pr-title` job (a
+PR title is its squash commit) run.
+
+## Testing Standards
+
+**Aim for 100% coverage on every new module.** Before claiming completion, walk every public
+function, error branch and edge case and verify a test exercises it. CI fails a PR whose source
+file covers under 90% of its lines (`scripts/coverage-gate.sh`) unless
+`scripts/coverage-exempt.txt` lists it with the reason. Response shapes are tested against the
+engine's captured examples (`tests/fixtures/`, from `docs/api-v1.md`).

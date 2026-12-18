@@ -1,0 +1,50 @@
+[package]
+name = "propel-box"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Propel Box: disposable, scriptable Minecraft servers (`propel box`, `propel run`)"
+repository = "https://github.com/propelmc/propel-box"
+publish = false
+default-run = "propel-box"
+
+[[bin]]
+name = "propel-box"
+path = "src/main.rs"
+
+[lib]
+name = "propel_box"
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "color", "wrap_help", "string"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+regex = { version = "1.11", default-features = false, features = ["std", "unicode-perl"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+toml = { version = "0.9", default-features = false, features = ["parse", "display", "serde", "std"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+# The test fixtures (`src/testkit.rs`), for the binary's integration tests too; never in a release.
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+testkit = ["dep:tempfile"]
+
+[dev-dependencies]
+propel-box = { path = ".", features = ["testkit"] }
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = "z"

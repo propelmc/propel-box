@@ -1,0 +1,14 @@
+{
+  "error": {
+    "code": "capacity_exhausted",
+    "message": "capacity exhausted: instances: all 4 of this daemon's slots are in use (propel-engine serve --max-instances) needs 1 slot, 0 slots available",
+    "retryable": true,
+    "details": {
+      "available": 0,
+      "need": 1,
+      "resource": "instances: all 4 of this daemon's slots are in use (propel-engine serve --max-instances)",
+      "retry_after_s": 1,
+      "unit": "slots"
+    }
+  }
+}

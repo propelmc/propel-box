@@ -1,5 +1,69 @@
 # Propel Box
 
-Disposable, scriptable Minecraft servers over the Propel Engine HTTP `/v1` API (`propel box` / `propel run`).
+Disposable Minecraft servers for tests and quick checks, restored from a snapshot in a blink.
+A `propel` module: `propel box …`, and `propel run …` for short.
+
+```bash
+propel install box
+
+# A throwaway server: run console commands, check their output, clean up.
+propel run paper@1.21.4 --eula --plugin build/libs/MyPlugin.jar \
+  --exec "myplugin status" --expect "ready"
+
+# Your test suite against a fresh server (its exit code is ours).
+propel run purpur@1.21.4 --eula --plugin build/libs/MyPlugin.jar -- npm test
+
+# One to poke at: join it, then stop it.
+propel box start paper@1.21.4 --eula --label dev
+propel box exec dev "list" --expect "players online"
+propel box stop dev
+```
+
+The first run builds a snapshot of the server (plugins load and run `onEnable()` once, then);
+every later run with the same inputs restores it.
+
+## `propel box run [SERVER] [OPTIONS] [-- COMMAND …]`
+
+| | |
+|---|---|
+| `SERVER` | `paper@1.21.4`, `purpur@1.21.4#2400`, `folia@…`, `velocity@…`, `fabric@…` |
+| `--recipe PATH` | start from a `propel.toml` (a `SERVER` replaces its `[server]`) |
+| `--eula` | accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) (never implied) |
+| `--plugin PATH` | a jar, a directory of jars, or `modrinth:<project>@<version>` (repeatable) |
+| `--file DEST=PATH` | a file in the server directory (repeatable) |
+| `--prop KEY=VALUE` | a `server.properties` entry (repeatable) |
+| `--world PATH` | a world directory, or a `.zip`, `.tar`, `.tar.gz` of one |
+| `--mem SIZE` | the server's memory (`2G`, `3072M`) |
+| `--meta JSON` | metadata the server's plugins can read |
+| `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them |
+| `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` set |
+| `--bake` / `--no-bake` | force or skip the bake boot (default: skipped when every plugin is a local jar that downloads nothing) |
+| `--no-cache` | build a fresh snapshot, and remove it afterwards |
+| `--keep-on-fail` | leave a failed server (and its snapshot) for a look |
+| `--label NAME` | the server's name |
+| `--wait-capacity DUR` | how long to wait for room (default `60s`) |
+| `--allow-plugin-errors` | go on when a plugin fails to load or enable |
+| `--json` | one JSON object on stdout (on stderr when a `COMMAND` owns stdout) |
+
+With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. The server is
+always removed at the end, also after an error or Ctrl-C.
+
+**Exit codes:** `0` passed; a `COMMAND`'s own; `10` an `--expect` didn't match; `11` the server
+didn't build, boot or restore; `12` a plugin failed to load or enable; `13` Propel's runtime is
+unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143` interrupted.
+
+## Other commands
+
+- `propel box start …`: the same options as `run`; leaves the server running and prints its name
+  and address.
+- `propel box exec BOX CMD [--expect RE] [--timeout DUR]`, `reset BOX`, `logs BOX [-f] [--tail N]`,
+  `stop BOX | --all`.
+- `propel box ls`: running boxes and cached snapshots; `propel box prune [--keep N] [--max-age DUR]
+  [--all]` removes cached snapshots (never one in use).
+- `propel box --doctor [--json]`: the checks `propel doctor` shows for Propel Box.
+
+## Development
+
+See [AGENTS.md](AGENTS.md).
 
 Licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE)).

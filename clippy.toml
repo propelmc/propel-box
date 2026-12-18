@@ -1,0 +1,20 @@
+# Repository rules, enforced by `cargo clippy -D warnings`. An exception is an
+# `#[allow(<lint>, reason = "…")]` at the narrowest scope.
+
+disallowed-macros = [
+    # Output goes to the sinks `run` was given (ui.rs), so tests capture it and a spinner thread
+    # can share it. std's print macros take the process-wide stdout/stderr lock.
+    { path = "std::print", reason = "write to the injected sink (ui::write / Ui)" },
+    { path = "std::println", reason = "write to the injected sink (ui::write / Ui)" },
+    { path = "std::eprint", reason = "write to the injected sink (ui::write / ui::print_error)" },
+    { path = "std::eprintln", reason = "write to the injected sink (ui::write / ui::print_error)" },
+    { path = "std::dbg", reason = "debugging leftover" },
+]
+
+disallowed-methods = [
+    { path = "std::io::Stdout::lock", reason = "a held stdout lock deadlocks the spinner thread" },
+    { path = "std::io::Stderr::lock", reason = "a held stderr lock deadlocks the spinner thread" },
+    # Exit codes come from the error's code through `run`'s return value, and `exit` skips
+    # destructors: the instance cleanup, scratch files.
+    { path = "std::process::exit", reason = "return the exit code from `run` (error::exit_code)" },
+]

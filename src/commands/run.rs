@@ -1,0 +1,636 @@
+//! `propel box run` (also `propel run`) and `propel box start`: build (or find) the snapshot,
+//! restore a server from it, check its plugins, then run the `--exec` steps and the
+//! `-- <COMMAND>`, or follow its log; and always clean up.
+//!
+//! **The steps:** recipe ([`crate::recipe`]) → find the runtime → upload host inputs
+//! ([`crate::inputs`]) → build or find the snapshot (`POST /v1/snapshots`, streamed) → restore
+//! (`POST /v1/instances`, named before it is sent, so a cancelled spawn can still be removed) →
+//! scan the log for plugin failures ([`crate::logscan`]) → work → clean up.
+//!
+//! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
+//! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
+//! `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` (unset on a Unix socket) set, whose exit
+//! code becomes ours. With neither, the server's log is followed until Ctrl-C. `start` stops
+//! after the plugin check and leaves the server running.
+//!
+//! **Cleanup always runs** (an error, a failed check, Ctrl-C or SIGTERM, which also stops the
+//! command): the server is killed; a `--no-cache` snapshot is removed, and so is one whose plugins
+//! failed (it would fail again). `--keep-on-fail` leaves both after a failure, for a look.
+//!
+//! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
+//! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
+//! unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped.
+
+use super::{Out, PREFIX, instance_json};
+use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
+use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
+use crate::client::Client;
+use crate::engine::Token;
+use crate::error::{Error, Result, code, exit};
+use crate::http::Endpoint;
+use crate::recipe::{self, Built, Layers, Spec};
+use crate::ui::{self, Ui};
+use crate::{inputs, logscan, signals, units};
+use clap::ArgMatches;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+/// Log lines shown under a failure.
+const TAIL: usize = 15;
+
+/// What to start, from the command line.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub layers: Layers,
+    pub meta: Option<Value>,
+    pub label: Option<String>,
+    pub wait_capacity: Duration,
+    pub keep_on_fail: bool,
+    pub allow_plugin_errors: bool,
+}
+
+impl Plan {
+    /// `players`: whether something will log in (else no warmup join).
+    pub fn from_args(s: &ServerArgs, players: bool) -> Result<Plan> {
+        let spec = s.server.as_deref().map(Spec::parse).transpose()?;
+        if spec.is_none() && s.recipe.is_none() {
+            return Err(Error::invalid(
+                "Name a server (paper@1.21.4) or a recipe (--recipe propel.toml)",
+            ));
+        }
+        let files = s
+            .files
+            .iter()
+            .map(|f| cli::pair(f, "--file").map(|(d, p)| (d, std::path::PathBuf::from(p))))
+            .collect::<Result<Vec<_>>>()?;
+        let props = s
+            .props
+            .iter()
+            .map(|p| cli::pair(p, "--prop"))
+            .collect::<Result<Vec<_>>>()?;
+        let meta = s
+            .meta
+            .as_deref()
+            .map(|m| {
+                serde_json::from_str::<Value>(m).map_err(|e| Error::invalid(format!("--meta: not JSON: {e}")))
+            })
+            .transpose()?;
+        if let Some(l) = &s.label
+            && !cli::valid_name(l)
+        {
+            return Err(Error::invalid(format!(
+                "--label {l:?}: lowercase letters, digits, '.', '_' and '-', at most 63, starting with a letter or digit"
+            )));
+        }
+        let bake = match (s.bake, s.no_bake) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        };
+        Ok(Plan {
+            layers: Layers {
+                spec,
+                recipe: s.recipe.clone(),
+                eula: s.eula,
+                plugins: s.plugins.clone(),
+                files,
+                props,
+                world: s.world.clone(),
+                mem_mib: s.mem.as_deref().map(units::parse_mib).transpose()?,
+                bake,
+                players,
+                no_cache: s.no_cache,
+            },
+            meta,
+            label: s.label.clone(),
+            wait_capacity: units::parse_duration(&s.wait_capacity)?,
+            keep_on_fail: s.keep_on_fail,
+            allow_plugin_errors: s.allow_plugin_errors,
+        })
+    }
+}
+
+/// A server being brought up, and what cleaning it up needs.
+struct Session<'c> {
+    out: &'c Out<'c>,
+    plan: Plan,
+    client: Option<Client<'c>>,
+    built: Option<Built>,
+    snapshot: Option<Snapshot>,
+    /// Set before the spawn is sent: what to remove whatever came of it.
+    instance_name: Option<String>,
+    instance: Option<Instance>,
+    /// Its plugins failed: the snapshot goes too.
+    broken: bool,
+    /// What the summary says.
+    summary: Value,
+}
+
+impl<'c> Session<'c> {
+    fn new(out: &'c Out<'c>, plan: Plan) -> Session<'c> {
+        Session {
+            out,
+            plan,
+            client: None,
+            built: None,
+            snapshot: None,
+            instance_name: None,
+            instance: None,
+            broken: false,
+            summary: json!({}),
+        }
+    }
+
+    fn client(&self) -> &Client<'c> {
+        self.client.as_ref().expect("connected")
+    }
+
+    /// Recipe → runtime → uploads → snapshot → server → plugin check.
+    fn up(&mut self, ui: &mut Ui) -> Result<()> {
+        let ctx = self.out.ctx;
+        let sp = ui.spin("Preparing the recipe");
+        let built = recipe::build(&self.plan.layers, &ctx.temp);
+        sp.finish();
+        let built = built?;
+        if self.out.verbose > 0 {
+            for l in built.toml.lines() {
+                ui.detail(l);
+            }
+        }
+        self.summary["server"] = json!({ "label": built.label, "type": built.software });
+        self.client = Some(self.out.connect(ui)?);
+        let client = self.client();
+        if !built.inputs.is_empty() {
+            client.require("blobs", "local plugins, files or worlds")?;
+        }
+        if self.plan.meta.is_some() {
+            client.require("instances.metadata", "--meta")?;
+        }
+        if !built.inputs.is_empty() {
+            let sp = ui.spin("Uploading local files");
+            let sent = inputs::upload(client, &built.inputs, &mut |i| sp.substatus(&i.name));
+            sp.finish();
+            let sent = sent?;
+            if sent > 0 {
+                ui.status(&format!("Uploaded {}", units::human_bytes(sent)));
+            }
+        }
+        if let Some(n) = &built.bake_note {
+            ui.status(n);
+        }
+
+        let started = Instant::now();
+        let sp = ui.spin(&format!("Building {}", built.label));
+        let req = api::CreateSnapshotRequest {
+            recipe: built.toml.clone(),
+            name: Some(built.name.clone()),
+            store: if self.plan.layers.no_cache {
+                "memory"
+            } else {
+                "disk"
+            },
+            force: self.plan.layers.no_cache,
+            max_age_s: Some(86_400),
+            lock: built.lock.clone(),
+            origin: built.origin.clone(),
+            inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
+        };
+        let snap = client.build(&req, &mut |phase, msg| {
+            sp.substatus(&match msg {
+                Some(m) => format!("{phase}: {m}"),
+                None => phase.to_owned(),
+            });
+        });
+        sp.finish();
+        self.built = Some(built);
+        let snap = snap.map_err(|e| self.build_failure(e))?;
+        let build_time = started.elapsed();
+        self.summary["snapshot"] = json!({ "id": snap.id, "name": snap.name, "cached": snap.cached });
+        let g = &snap.guest.server;
+        if !g.kind.is_empty() {
+            self.summary["server"]["type"] = json!(g.kind);
+            self.summary["server"]["version"] = json!(g.version);
+            self.summary["server"]["build"] = json!(g.build);
+        }
+        self.snapshot = Some(snap);
+
+        let name = self
+            .plan
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("{PREFIX}{}", recipe::random_hex()));
+        self.instance_name = Some(name.clone());
+        let started = Instant::now();
+        let sp = ui.spin("Starting the server");
+        let snapshot = self.snapshot.as_ref().expect("built");
+        let inst = self.client().spawn(&CreateInstanceRequest {
+            snapshot: snapshot.id.clone(),
+            name: name.clone(),
+            wait_capacity_ms: units::millis(self.plan.wait_capacity),
+            metadata: self.plan.meta.clone(),
+        });
+        sp.finish();
+        let inst = inst.map_err(|e| {
+            if e.code == code::NAME_CONFLICT {
+                e.with_hint(format!(
+                    "'propel box stop {name}' first, or choose another --label"
+                ))
+            } else {
+                e
+            }
+        })?;
+        let restore = inst
+            .timings_ms
+            .api_to_ready
+            .map_or_else(|| started.elapsed(), |ms| Duration::from_secs_f64(ms / 1000.0));
+        self.summary["instance"] = instance_json(&inst);
+        let built = self.built.as_ref().expect("built");
+        let cache = if snapshot.cached {
+            "cache hit".to_owned()
+        } else {
+            format!("built in {}", units::human_duration(build_time))
+        };
+        ui.success(
+            &format!("{} · {cache} · {} restore", built.label, ui::duration(restore)),
+            None,
+        );
+        self.instance = Some(inst);
+        self.check_plugins(ui)
+    }
+
+    /// A build error: a plugin failure when its log tail says so.
+    fn build_failure(&mut self, e: Error) -> Error {
+        let e = e.in_build();
+        let found = logscan::failures(&e.detail.join("\n"));
+        if found.is_empty() || self.plan.allow_plugin_errors {
+            return e;
+        }
+        let mut p = Error::new(
+            code::PLUGIN_FAILED,
+            "A plugin failed while the snapshot was built",
+        )
+        .with_hint("Fix the plugin, or pass --allow-plugin-errors to go on without it");
+        p.detail = found;
+        p.detail.push("…".into());
+        p.detail.extend(e.detail.iter().rev().take(TAIL).rev().cloned());
+        p.details = e.details;
+        p
+    }
+
+    /// Fails fast when a plugin didn't load or enable (from the first boot's log).
+    fn check_plugins(&mut self, ui: &mut Ui) -> Result<()> {
+        let inst = self.instance.as_ref().expect("spawned");
+        let text = self.client().log_text(&inst.id, Some(0))?;
+        let found = logscan::failures(&text);
+        if found.is_empty() {
+            return Ok(());
+        }
+        if self.plan.allow_plugin_errors {
+            ui.warning(&format!(
+                "{} plugin problem(s) in the log (--allow-plugin-errors)",
+                found.len()
+            ));
+            for l in &found {
+                ui.detail(l);
+            }
+            return Ok(());
+        }
+        self.broken = true;
+        let mut e = Error::new(code::PLUGIN_FAILED, "A plugin failed to load or enable")
+            .with_hint("Fix the plugin, or pass --allow-plugin-errors to go on without it")
+            .with_details(json!({ "lines": found }));
+        e.detail = found;
+        e.detail.push("── log tail ──".into());
+        e.detail.extend(logscan::tail(&text, TAIL));
+        Err(e)
+    }
+
+    /// Kills the server and removes what must go. `failed`: the run failed.
+    fn cleanup(&mut self, ui: &mut Ui, failed: bool) {
+        let Some(client) = &self.client else { return };
+        client.calm();
+        if failed && self.plan.keep_on_fail {
+            if let Some(n) = &self.instance_name
+                && self.instance.is_some()
+            {
+                ui.warning(&format!("Left {n} running for a look (--keep-on-fail)"));
+                ui.detail(&format!("'propel box logs {n}', then 'propel box stop {n}'"));
+            }
+            return;
+        }
+        let target = self
+            .instance
+            .as_ref()
+            .map(|i| i.id.clone())
+            .or_else(|| self.instance_name.clone());
+        if let Some(t) = target
+            && let Err(e) = client.kill(&t)
+        {
+            ui.warning(&format!("Couldn't stop {t}: {}", e.message));
+        }
+        let remove = self.plan.layers.no_cache || self.broken;
+        if remove && let Some(s) = &self.snapshot {
+            let r = client.delete_snapshot(&s.id, self.plan.layers.no_cache);
+            if let Err(e) = r
+                && !self.broken
+            {
+                ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
+            }
+        }
+    }
+}
+
+/// `propel box run`.
+pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
+    let steps = cli::steps(m, args)?;
+    let players = steps.is_empty() || !args.command.is_empty();
+    let plan = Plan::from_args(&args.server, players)?;
+    let mut ui = out.ui();
+    ui.header(&out.ctx.version);
+    let mut s = Session::new(out, plan);
+    s.summary["execs"] = json!([]);
+    let result = s
+        .up(&mut ui)
+        .and_then(|()| work(&mut s, &mut ui, &steps, &args.command));
+    let failed = result.as_ref().map_or(true, |c| *c != 0);
+    s.cleanup(&mut ui, failed);
+    ui.end_view();
+    match &result {
+        Ok(c) => {
+            s.summary["ok"] = json!(*c == 0);
+            s.summary["exit"] = json!(c);
+        }
+        Err(e) => {
+            s.summary["ok"] = json!(false);
+            s.summary["exit"] = json!(e.exit_code());
+            s.summary["error"] = e.to_json()["error"].clone();
+        }
+    }
+    if out.json {
+        if args.command.is_empty() {
+            out.json_out(&s.summary);
+        } else {
+            // stdout belongs to the command.
+            out.err(&format!("{}\n", s.summary));
+        }
+    }
+    result
+}
+
+/// The `--exec` steps, then the command (or the log, followed).
+fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) -> Result<u8> {
+    let out = s.out;
+    let inst = s.instance.clone().expect("spawned");
+    for step in steps {
+        let r = exec_step(out, s.client(), &inst.id, step, ui);
+        let entry = match &r {
+            Ok(v) => v.clone(),
+            Err(e) => json!({ "line": step.line, "expect": step.expect, "error": e.to_json() }),
+        };
+        if let Some(a) = s.summary["execs"].as_array_mut() {
+            a.push(entry);
+        }
+        r?;
+    }
+    if !command.is_empty() {
+        let env = command_env(s.client(), &inst);
+        let code = run_command(out, command, &env)?;
+        s.summary["command"] = json!({ "argv": command, "exit": code });
+        return Ok(code);
+    }
+    if steps.is_empty() {
+        return follow(out, s.client(), &inst, ui);
+    }
+    Ok(exit::PASS)
+}
+
+/// Runs one console line; the matched line goes to stdout. The step as `--json` shows it.
+pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: &mut Ui) -> Result<Value> {
+    let req = ExecRequest {
+        line: step.line.clone(),
+        expect: step.expect.clone(),
+        timeout_ms: step.timeout.map(units::millis),
+    };
+    let sp = ui.spin(&format!("> {}", step.line));
+    let r = client.exec(id, &req);
+    sp.finish();
+    let r = r.map_err(|e| {
+        if e.code != code::EXPECT_NOT_MATCHED {
+            return e;
+        }
+        let lines: Vec<String> = e.details["lines"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|l| l.as_str()).map(strip_ansi).collect())
+            .unwrap_or_default();
+        let mut x = Error::new(
+            code::EXPECT_NOT_MATCHED,
+            format!(
+                "{:?} printed nothing matching {:?}",
+                step.line,
+                step.expect.as_deref().unwrap_or("")
+            ),
+        );
+        x.details = e.details;
+        x.detail = lines.iter().rev().take(TAIL).rev().cloned().collect();
+        x
+    })?;
+    let lines: Vec<String> = r.lines.iter().map(|l| strip_ansi(l)).collect();
+    let matched = step.expect.as_deref().and_then(|re| {
+        let re = regex::Regex::new(re).ok()?;
+        lines.iter().rev().find(|l| re.is_match(l)).cloned()
+    });
+    match &matched {
+        Some(m) => {
+            ui.success(
+                &format!("{} ✓ {}", step.line, step.expect.as_deref().unwrap_or("")),
+                None,
+            );
+            if !out.json {
+                out.line(m);
+            }
+        }
+        None => {
+            ui.status(&format!("> {}", step.line));
+            for l in &lines {
+                ui.detail(l);
+            }
+        }
+    }
+    Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
+}
+
+/// What a `-- <COMMAND>` gets: the server's address, the instance, and the API.
+fn command_env(client: &Client<'_>, inst: &Instance) -> Vec<(String, Option<String>)> {
+    let mut env = Vec::new();
+    if let Some(addr) = inst.address() {
+        let (host, port) = addr.rsplit_once(':').unwrap_or((addr, "25565"));
+        env.push((
+            "PROPEL_SERVER_HOST".to_owned(),
+            Some(host.trim_matches(['[', ']']).to_owned()),
+        ));
+        env.push(("PROPEL_SERVER_PORT".to_owned(), Some(port.to_owned())));
+        env.push(("PROPEL_SERVER_ADDR".to_owned(), Some(addr.to_owned())));
+    }
+    env.push(("PROPEL_INSTANCE_ID".to_owned(), Some(inst.id.clone())));
+    let l = client.located();
+    env.push(("PROPEL_API_ENDPOINT".to_owned(), Some(l.endpoint.to_string())));
+    let token_file = match (&l.endpoint, &l.token) {
+        (Endpoint::Unix(_), _) => None,
+        (_, Token::File(f)) => Some(f.display().to_string()),
+        _ => None,
+    };
+    env.push(("PROPEL_API_TOKEN_FILE".to_owned(), token_file));
+    env
+}
+
+/// Runs the command; a stop signal stops it too. Its exit code (128 + a signal that ended it).
+fn run_command(out: &Out<'_>, argv: &[String], env: &[(String, Option<String>)]) -> Result<u8> {
+    use std::process::{Command, Stdio};
+    let ctx = out.ctx;
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..]);
+    for (k, v) in env {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    if !ctx.inherit_stdio {
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    let mut child = c.spawn().map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        };
+        Error::invalid(format!("Can't run {:?}: {e}", argv[0])).exit_as(code)
+    })?;
+    let copy = |r: Option<Box<dyn Read + Send>>, sink: ui::Sink| {
+        r.map(|mut r| {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    ui::write(&sink, &String::from_utf8_lossy(&buf[..n]));
+                }
+            })
+        })
+    };
+    let t1 = copy(
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ctx.stdout.clone(),
+    );
+    let t2 = copy(
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ctx.stderr.clone(),
+    );
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| Error::io("wait for the command", &e))?
+        {
+            break st;
+        }
+        if let Some(sig) = ctx.stopped() {
+            signals::terminate(child.id());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+                std::thread::sleep(ctx.poll);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::cancelled(sig));
+        }
+        std::thread::sleep(ctx.poll);
+    };
+    for t in [t1, t2].into_iter().flatten() {
+        let _ = t.join();
+    }
+    Ok(exit_of(status))
+}
+
+fn exit_of(st: std::process::ExitStatus) -> u8 {
+    if let Some(c) = st.code() {
+        return u8::try_from(c & 0xff).unwrap_or(exit::INTERNAL);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(s) = st.signal() {
+            return u8::try_from(128 + s).unwrap_or(exit::INTERNAL);
+        }
+    }
+    exit::INTERNAL
+}
+
+/// Interactive: the address, then the log until Ctrl-C.
+fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> Result<u8> {
+    let ctx = out.ctx;
+    if let Some(a) = inst.address() {
+        ui.info("Join", a);
+    }
+    ui.status("Following the server log; Ctrl-C stops the server and removes it");
+    ui.end_block();
+    let color = ctx.stderr_tty;
+    let mut from = inst.log_offset;
+    loop {
+        client.logs(&inst.id, from, true, &mut |ev| {
+            out.err(&if color {
+                ev.text.clone()
+            } else {
+                strip_ansi(&ev.text)
+            });
+            from = Some(ev.next);
+            Ok(true)
+        })?;
+        if let Some(sig) = ctx.stopped() {
+            return Err(Error::cancelled(sig));
+        }
+        let now = client.instance(&inst.id)?;
+        if !matches!(now.state.as_str(), "ready" | "starting") {
+            return Err(Error::new(
+                code::GUEST_CRASHED,
+                format!("The server stopped ({})", now.state),
+            ));
+        }
+        std::thread::sleep(ctx.poll);
+    }
+}
+
+/// `propel box start`.
+pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
+    let plan = Plan::from_args(&args.server, true)?;
+    let mut ui = out.ui();
+    ui.header(&out.ctx.version);
+    let mut s = Session::new(out, plan);
+    if let Err(e) = s.up(&mut ui) {
+        s.cleanup(&mut ui, true);
+        ui.end_view();
+        return Err(e);
+    }
+    let inst = s.instance.clone().expect("spawned");
+    let name = inst.handle().to_owned();
+    let addr = inst.address().unwrap_or("").to_owned();
+    if out.json {
+        s.summary["ok"] = json!(true);
+        out.json_out(&s.summary);
+    } else {
+        ui.info("Name", &name);
+        ui.info("Join", &addr);
+        ui.end_block();
+        ui.status(&format!("propel box exec {name} \"list\""));
+        ui.status(&format!("propel box stop {name}"));
+        ui.end_view();
+        out.line(&format!("{name} {addr}"));
+    }
+    Ok(exit::PASS)
+}
+
+#[cfg(test)]
+mod tests;
