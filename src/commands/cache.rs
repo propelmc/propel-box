@@ -105,7 +105,7 @@ fn table(rows: &[Vec<String>]) -> Vec<String> {
 pub fn ls(out: &Out<'_>) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
-    let instances: Vec<_> = client.instances()?.into_iter().filter(is_box).collect();
+    let instances: Vec<_> = client.instances(true)?.into_iter().filter(is_box).collect();
     let snapshots: Vec<_> = client.snapshots()?.into_iter().filter(is_box_snapshot).collect();
     let in_use = |s: &Snapshot| instances.iter().any(|i| i.snapshot == s.id);
     if out.json {
@@ -180,7 +180,7 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
     let max_age = a.max_age.as_deref().map(units::parse_duration).transpose()?;
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
-    let live: Vec<String> = client.instances()?.into_iter().map(|i| i.snapshot).collect();
+    let live: Vec<String> = client.instances(false)?.into_iter().map(|i| i.snapshot).collect();
     let mut snaps: Vec<Snapshot> = client.snapshots()?.into_iter().filter(is_box_snapshot).collect();
     snaps.sort_by_key(|s| std::cmp::Reverse(s.created_at.as_deref().and_then(epoch).unwrap_or(0)));
     let now = now();

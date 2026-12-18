@@ -174,9 +174,16 @@ fn a_plugin_failure_is_exit_12_and_removes_the_snapshot() {
     assert!(err.contains("plugin problem(s)"));
 
     // A cached snapshot is never removed: this run didn't build it.
+    assert_eq!(t.run(&["stop", "look"]).0, 0);
+    let deletes = t.engine.seen_of("DELETE /v1/snapshots").len();
     let (code, _, err) = t.run(&args(&["--exec", "list"]));
     assert_eq!(code, 12, "{err}");
     assert_eq!(t.engine.snapshots().len(), 1, "the cached snapshot stays");
+    assert_eq!(
+        t.engine.seen_of("DELETE /v1/snapshots").len(),
+        deletes,
+        "not even asked"
+    );
 }
 
 #[test]
@@ -303,10 +310,13 @@ fn spawn_failures_still_clean_up() {
     let (code, _, err) = t.run(&args(&["--exec", "list", "--label", "cap"]));
     assert_eq!(code, 13);
     assert!(err.contains("free memory"), "{err}");
-    let del = t.engine.seen_of("DELETE /v1/instances/cap");
-    assert_eq!(del.len(), 1, "a spawn that may have happened is removed by name");
-    assert!(del[0].target.contains("ignore_missing=true"));
+    assert!(
+        t.engine.seen_of("DELETE /v1/instances/cap").is_empty(),
+        "a refused spawn left nothing to remove"
+    );
 
+    // A name taken by someone else's server: never touched.
+    t.engine.add_instance("ins_other", "taken", "snp_theirs");
     t.engine.script(
         "POST /v1/instances",
         Reply::status(409, "name_conflict", "an instance is already named taken"),
@@ -314,6 +324,24 @@ fn spawn_failures_still_clean_up() {
     let (code, _, err) = t.run(&args(&["--exec", "list", "--label", "taken"]));
     assert_eq!(code, 14);
     assert!(err.contains("propel box stop taken"), "{err}");
+    assert!(t.engine.seen_of("DELETE /v1/instances/").is_empty());
+    assert_eq!(t.engine.instances().len(), 1, "theirs is still running");
+}
+
+#[test]
+fn a_spawn_without_an_answer_is_removed_by_name_only_when_ours() {
+    let t = TestEnv::new();
+    // The build is snp_…01; the answer to the spawn isn't understood.
+    t.engine.add_instance("ins_ours", "mine", "snp_0000000000000001");
+    t.engine.add_instance("ins_theirs", "other", "snp_theirs");
+    t.engine.script("POST /v1/instances", Reply::raw(200, "{"));
+    let (code, _, _) = t.run(&args(&["--exec", "list", "--label", "mine"]));
+    assert_eq!(code, 1);
+    let left: Vec<_> = t.engine.instances().iter().map(|i| i["name"].clone()).collect();
+    assert_eq!(left, ["other"], "ours went, by name");
+    let (code, _, _) = t.run(&args(&["--exec", "list", "--label", "other"]));
+    assert_eq!(code, 1);
+    assert_eq!(t.engine.instances().len(), 1, "theirs stays");
 }
 
 #[test]
@@ -458,4 +486,93 @@ mod command {
         assert!(t0.elapsed() < Duration::from_secs(10));
         assert!(t.engine.instances().is_empty());
     }
+}
+
+#[test]
+fn a_stop_signal_outranks_what_it_caused() {
+    use super::outcome;
+    use crate::error::Error;
+    let t = TestEnv::new();
+    let ctx = t.ctx();
+    let (r, failed) = outcome(&ctx, Ok(3));
+    assert_eq!((r.unwrap(), failed), (3, true));
+    let (r, failed) = outcome(&ctx, Err(Error::unreachable("x")));
+    assert!(r.is_err() && failed);
+    ctx.signal.store(2, Ordering::SeqCst);
+    // A command that exited 2 on Ctrl-C, or a connect the Ctrl-C broke: stopped, not failed.
+    let (r, failed) = outcome(&ctx, Ok(2));
+    assert_eq!((r.unwrap_err().exit_code(), failed), (130, false));
+    let (r, failed) = outcome(&ctx, Err(Error::unreachable("x")));
+    assert_eq!((r.unwrap_err().code.as_str(), failed), ("cancelled", false));
+    let (r, _) = outcome(&ctx, Ok(0));
+    assert_eq!(r.unwrap(), 0, "a run that passed passed");
+}
+
+#[test]
+fn keep_on_fail_never_keeps_a_stopped_run() {
+    let t = TestEnv::new();
+    let ctx = t.ctx();
+    let h = stop_later(ctx.signal, 2, 300);
+    let (code, _, err) = t.run_with(&ctx, &args(&["--keep-on-fail"]));
+    h.join().unwrap();
+    assert_eq!(code, 130, "{err}");
+    assert!(t.engine.instances().is_empty(), "Ctrl-C removes it: {err}");
+}
+
+#[test]
+fn exit_codes_of_a_command() {
+    use super::exit_code;
+    assert_eq!(exit_code(0), 0);
+    assert_eq!(exit_code(3), 3);
+    assert_eq!(exit_code(256), 1, "a Windows 256 is no pass");
+    assert_eq!(exit_code(0xC000_0100_u32 as i32), 1);
+    assert_eq!(exit_code(0xC000_013A_u32 as i32), 130);
+    assert_eq!(exit_code(-1), 255);
+}
+
+#[test]
+fn a_command_inherits_no_stale_propel_variables() {
+    let t = TestEnv::new();
+    let ctx = t.ctx();
+    let client = crate::client::Client::open(&ctx, &mut |_| {}).unwrap();
+    let env = super::command_env(&client, &crate::api::Instance::default());
+    for k in [
+        "PROPEL_SERVER_HOST",
+        "PROPEL_SERVER_PORT",
+        "PROPEL_SERVER_ADDR",
+        "PROPEL_JSON",
+        "PROPEL_QUIET",
+        "PROPEL_VERBOSE",
+    ] {
+        assert!(env.contains(&(k.to_owned(), None)), "{k} is removed");
+    }
+}
+
+#[test]
+fn a_windows_command_is_found_through_pathext() {
+    use super::program;
+    use crate::ctx::Os;
+    let t = TestEnv::new();
+    let bin = t.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("npm.cmd"), "@echo off").unwrap();
+    let mut ctx = t.ctx();
+    ctx.os = Os::Windows;
+    ctx.env.set("PATH", bin.to_str().unwrap());
+    ctx.env.set("PATHEXT", ".EXE;.CMD");
+    assert_eq!(program(&ctx, "npm"), bin.join("npm.cmd"));
+    assert_eq!(
+        program(&ctx, "npm.cmd"),
+        std::path::PathBuf::from("npm.cmd"),
+        "as given"
+    );
+    assert_eq!(
+        program(&ctx, "gradlew"),
+        std::path::PathBuf::from("gradlew"),
+        "not found: as given"
+    );
+    ctx.env.remove("PATH");
+    assert_eq!(program(&ctx, "npm"), std::path::PathBuf::from("npm"));
+    ctx.os = Os::Linux;
+    assert_eq!(program(&ctx, "npm"), std::path::PathBuf::from("npm"));
 }

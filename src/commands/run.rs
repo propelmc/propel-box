@@ -26,9 +26,7 @@ use super::{Out, PREFIX, instance_json};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
 use crate::client::Client;
-use crate::engine::Token;
 use crate::error::{Error, Result, code, exit};
-use crate::http::Endpoint;
 use crate::recipe::{self, Built, Layers, Spec};
 use crate::ui::{self, Ui};
 use crate::{inputs, logscan, signals, units};
@@ -232,6 +230,16 @@ impl<'c> Session<'c> {
             metadata: self.plan.meta.clone(),
         });
         sp.finish();
+        if let Err(e) = &inst
+            && !matches!(
+                e.code.as_str(),
+                code::CANCELLED | code::DAEMON_UNREACHABLE | code::INTERNAL
+            )
+        {
+            // The engine answered: a refused spawn leaves nothing behind, and the name may be
+            // someone else's live instance.
+            self.instance_name = None;
+        }
         let inst = inst.map_err(|e| {
             if e.code == code::NAME_CONFLICT {
                 e.with_hint(format!(
@@ -307,24 +315,27 @@ impl<'c> Session<'c> {
         Err(e)
     }
 
-    /// Kills the server and removes what must go. `failed`: the run failed.
+    /// Kills the server and removes what must go. `failed`: the run failed (a stop signal is not
+    /// a failure: it always cleans up).
     fn cleanup(&mut self, ui: &mut Ui, failed: bool) {
         let Some(client) = &self.client else { return };
         client.calm();
-        if failed && self.plan.keep_on_fail {
-            if let Some(n) = &self.instance_name
-                && self.instance.is_some()
-            {
+        if failed && self.plan.keep_on_fail && self.instance.is_some() {
+            if let Some(n) = &self.instance_name {
                 ui.warning(&format!("Left {n} running for a look (--keep-on-fail)"));
                 ui.detail(&format!("'propel box logs {n}', then 'propel box stop {n}'"));
             }
             return;
         }
-        let target = self
-            .instance
-            .as_ref()
-            .map(|i| i.id.clone())
-            .or_else(|| self.instance_name.clone());
+        let target = match (&self.instance, &self.instance_name, &self.snapshot) {
+            (Some(i), ..) => Some(i.id.clone()),
+            // A spawn whose answer never came: ours only if it restores our snapshot.
+            (None, Some(n), Some(s)) => match client.instance(n) {
+                Ok(i) if i.snapshot == s.id => Some(i.id),
+                _ => None,
+            },
+            _ => None,
+        };
         if let Some(t) = target
             && let Err(e) = client.kill(&t)
         {
@@ -332,15 +343,25 @@ impl<'c> Session<'c> {
         }
         // A broken snapshot goes only when this run built it: a cached one may be another run's.
         let remove = |s: &Snapshot| self.plan.layers.no_cache || (self.broken && !s.cached);
-        if let Some(s) = self.snapshot.as_ref().filter(|s| remove(s)) {
-            let r = client.delete_snapshot(&s.id, self.plan.layers.no_cache);
-            if let Err(e) = r
-                && !self.broken
-            {
-                ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
-            }
+        if let Some(s) = self.snapshot.as_ref().filter(|s| remove(s))
+            && let Err(e) = client.remove_snapshot(&s.id, self.plan.layers.no_cache)
+        {
+            ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
         }
     }
+}
+
+/// Whether a result counts as a failure for `--keep-on-fail`; a signal makes it a stop.
+fn outcome(ctx: &crate::ctx::Ctx, result: Result<u8>) -> (Result<u8>, bool) {
+    let result = match (ctx.stopped(), result) {
+        (Some(sig), Err(_) | Ok(1..)) => Err(Error::cancelled(sig)),
+        (_, r) => r,
+    };
+    let failed = match &result {
+        Ok(c) => *c != 0,
+        Err(e) => e.code != code::CANCELLED,
+    };
+    (result, failed)
 }
 
 /// `propel box run`.
@@ -355,7 +376,7 @@ pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
     let result = s
         .up(&mut ui)
         .and_then(|()| work(&mut s, &mut ui, &steps, &args.command));
-    let failed = result.as_ref().map_or(true, |c| *c != 0);
+    let (result, failed) = outcome(out.ctx, result);
     s.cleanup(&mut ui, failed);
     ui.end_view();
     match &result {
@@ -462,35 +483,67 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
     Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
 }
 
-/// What a `-- <COMMAND>` gets: the server's address, the instance, and the API.
+/// What a `-- <COMMAND>` gets: the server's address, the instance, and the API. Every other
+/// `PROPEL_*` it could inherit wrongly is removed: an outer run's server, the front door's
+/// `--json`/`--quiet`/`-v` (meant for us, not for a `propel` the command runs).
 fn command_env(client: &Client<'_>, inst: &Instance) -> Vec<(String, Option<String>)> {
-    let mut env = Vec::new();
-    if let Some(addr) = inst.address() {
-        let (host, port) = addr.rsplit_once(':').unwrap_or((addr, "25565"));
-        env.push((
-            "PROPEL_SERVER_HOST".to_owned(),
-            Some(host.trim_matches(['[', ']']).to_owned()),
-        ));
-        env.push(("PROPEL_SERVER_PORT".to_owned(), Some(port.to_owned())));
-        env.push(("PROPEL_SERVER_ADDR".to_owned(), Some(addr.to_owned())));
-    }
-    env.push(("PROPEL_INSTANCE_ID".to_owned(), Some(inst.id.clone())));
-    let l = client.located();
-    env.push(("PROPEL_API_ENDPOINT".to_owned(), Some(l.endpoint.to_string())));
-    let token_file = match (&l.endpoint, &l.token) {
-        (Endpoint::Unix(_), _) => None,
-        (_, Token::File(f)) => Some(f.display().to_string()),
-        _ => None,
+    let set = |k: &str, v: Option<String>| (k.to_owned(), v);
+    let (host, port, addr) = match inst.address() {
+        Some(addr) => {
+            let (host, port) = addr.rsplit_once(':').unwrap_or((addr, "25565"));
+            (
+                Some(host.trim_matches(['[', ']']).to_owned()),
+                Some(port.to_owned()),
+                Some(addr.to_owned()),
+            )
+        }
+        None => (None, None, None),
     };
-    env.push(("PROPEL_API_TOKEN_FILE".to_owned(), token_file));
-    env
+    let l = client.located();
+    vec![
+        set("PROPEL_SERVER_HOST", host),
+        set("PROPEL_SERVER_PORT", port),
+        set("PROPEL_SERVER_ADDR", addr),
+        set("PROPEL_INSTANCE_ID", Some(inst.id.clone())),
+        set("PROPEL_API_ENDPOINT", Some(l.endpoint.to_string())),
+        // `locate` gives a Unix socket no token: no file either.
+        set(
+            "PROPEL_API_TOKEN_FILE",
+            l.token.file().map(|p| p.display().to_string()),
+        ),
+        set("PROPEL_JSON", None),
+        set("PROPEL_QUIET", None),
+        set("PROPEL_VERBOSE", None),
+    ]
+}
+
+/// The command's program. On Windows `Command` finds only `.exe` files on `PATH`, and `npm`,
+/// `npx` or `gradlew` are `.cmd`/`.bat`: a bare name is looked up with `PATHEXT`, as a shell would.
+fn program(ctx: &crate::ctx::Ctx, name: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(name);
+    if ctx.os != crate::ctx::Os::Windows || p.extension().is_some() || p.components().count() != 1 {
+        return p.into();
+    }
+    let exts = ctx.env.non_empty("PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let Some(path) = ctx.env.non_empty("PATH") else {
+        return p.into();
+    };
+    std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .flat_map(|d| {
+            exts.split(';')
+                .filter(|e| !e.is_empty())
+                .map(move |e| d.join(format!("{name}{}", e.to_ascii_lowercase())))
+        })
+        .find(|c| c.is_file())
+        .unwrap_or_else(|| p.into())
 }
 
 /// Runs the command; a stop signal stops it too. Its exit code (128 + a signal that ended it).
 fn run_command(out: &Out<'_>, argv: &[String], env: &[(String, Option<String>)]) -> Result<u8> {
     use std::process::{Command, Stdio};
     let ctx = out.ctx;
-    let mut c = Command::new(&argv[0]);
+    let mut c = Command::new(program(ctx, &argv[0]));
     c.args(&argv[1..]);
     for (k, v) in env {
         match v {
@@ -559,7 +612,7 @@ fn run_command(out: &Out<'_>, argv: &[String], env: &[(String, Option<String>)])
 
 fn exit_of(st: std::process::ExitStatus) -> u8 {
     if let Some(c) = st.code() {
-        return u8::try_from(c & 0xff).unwrap_or(exit::INTERNAL);
+        return exit_code(c);
     }
     #[cfg(unix)]
     {
@@ -569,6 +622,20 @@ fn exit_of(st: std::process::ExitStatus) -> u8 {
         }
     }
     exit::INTERNAL
+}
+
+/// A command's exit code as ours: never 0 for a failure (Windows codes are 32-bit, so 256 or an
+/// NTSTATUS would wrap to 0); a Windows Ctrl-C exit (`STATUS_CONTROL_C_EXIT`) is 130.
+fn exit_code(c: i32) -> u8 {
+    const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
+    match c {
+        STATUS_CONTROL_C_EXIT => exit::SIGINT,
+        0 => exit::PASS,
+        c => match (c & 0xff) as u8 {
+            0 => exit::INTERNAL,
+            b => b,
+        },
+    }
 }
 
 /// Interactive: the address, then the log until Ctrl-C.
@@ -613,9 +680,10 @@ pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);
     if let Err(e) = s.up(&mut ui) {
-        s.cleanup(&mut ui, true);
+        let (result, failed) = outcome(out.ctx, Err(e));
+        s.cleanup(&mut ui, failed);
         ui.end_view();
-        return Err(e);
+        return result;
     }
     let inst = s.instance.clone().expect("spawned");
     let name = inst.handle().to_owned();

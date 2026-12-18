@@ -97,17 +97,23 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
     let client = out.connect(&mut ui)?;
     let targets = match &a.target {
         Some(t) => vec![find_box(&client, t)?],
-        None => client.instances()?.into_iter().filter(is_box).collect(),
+        None => client.instances(true)?.into_iter().filter(is_box).collect(),
     };
     let mut stopped = Vec::new();
+    let mut first_err = None;
     for i in &targets {
-        client.kill(&i.id)?;
+        // One that won't stop doesn't keep the others running.
+        if let Err(e) = client.kill(&i.id) {
+            ui.warning(&format!("Couldn't stop {}: {}", i.handle(), e.message));
+            first_err.get_or_insert(e);
+            continue;
+        }
         // A --no-cache box's snapshot goes with it.
         if i.snapshot_name
             .as_deref()
             .is_some_and(|n| n.starts_with("box-tmp-"))
         {
-            let _ = client.delete_snapshot(&i.snapshot, true);
+            let _ = client.remove_snapshot(&i.snapshot, true);
         }
         ui.success(&format!("Stopped {}", i.handle()), None);
         stopped.push(json!({ "id": i.id, "name": i.name }));
@@ -119,7 +125,7 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
         out.json_out(&json!({ "stopped": stopped }));
     }
     ui.end_view();
-    Ok(exit::PASS)
+    first_err.map_or(Ok(exit::PASS), Err)
 }
 
 #[cfg(test)]

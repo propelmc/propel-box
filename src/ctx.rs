@@ -19,24 +19,37 @@ use std::sync::atomic::AtomicI32;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The process environment, as a map (tests build their own).
+/// The process environment, as a map (tests build their own). On Windows names are
+/// case-insensitive (`Path` is `PATH`), as the system treats them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env(BTreeMap<String, String>);
+
+/// A variable's name as [`Env`] keys it.
+fn key(k: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) {
+        k.to_ascii_uppercase().into()
+    } else {
+        k.into()
+    }
+}
 
 impl Env {
     /// This process's environment (variables that aren't UTF-8 are skipped).
     pub fn from_process() -> Env {
-        Env(std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect())
+        Env::from_pairs(
+            std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        )
     }
 
     pub fn from_pairs<K: Into<String>, V: Into<String>>(pairs: impl IntoIterator<Item = (K, V)>) -> Env {
-        Env(pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
+        Env(pairs
+            .into_iter()
+            .map(|(k, v)| (key(&k.into()).into_owned(), v.into()))
+            .collect())
     }
 
-    pub fn str(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(String::as_str)
+    pub fn str(&self, k: &str) -> Option<&str> {
+        self.0.get(key(k).as_ref()).map(String::as_str)
     }
 
     /// The value, unless it is empty.
@@ -49,12 +62,12 @@ impl Env {
         self.non_empty(key).is_some_and(|v| v != "0")
     }
 
-    pub fn set(&mut self, key: &str, value: &str) {
-        self.0.insert(key.to_owned(), value.to_owned());
+    pub fn set(&mut self, k: &str, value: &str) {
+        self.0.insert(key(k).into_owned(), value.to_owned());
     }
 
-    pub fn remove(&mut self, key: &str) {
-        self.0.remove(key);
+    pub fn remove(&mut self, k: &str) {
+        self.0.remove(key(k).as_ref());
     }
 }
 
@@ -283,6 +296,17 @@ impl Ctx {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_are_case_insensitive_on_windows_only() {
+        let mut e = super::Env::from_pairs([("Path", "/bin")]);
+        assert_eq!(e.str("PATH").is_some(), cfg!(windows));
+        assert_eq!(e.str("Path"), Some("/bin"));
+        e.set("propel_json", "1");
+        assert_eq!(e.flag("PROPEL_JSON"), cfg!(windows));
+        e.remove("PROPEL_JSON");
+        assert_eq!(e.str("propel_json").is_some(), !cfg!(windows));
+    }
+
     use super::*;
 
     #[test]

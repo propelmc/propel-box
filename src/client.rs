@@ -25,6 +25,9 @@ use std::time::Duration;
 /// The biggest JSON answer read whole.
 const JSON_LIMIT: u64 = 64 << 20;
 
+/// How long a snapshot's removal waits for a busy store.
+const STORE_WAIT: Duration = Duration::from_secs(60);
+
 pub struct Client<'c> {
     ctx: &'c Ctx,
     located: RefCell<Located>,
@@ -299,6 +302,27 @@ impl<'c> Client<'c> {
         self.json("DELETE", &format!("/v1/snapshots/{}{q}", seg(id)), None::<&()>)
     }
 
+    /// Removes snapshot `id` (one already gone is fine), waiting up to [`STORE_WAIT`] while the
+    /// store is busy: a build or spawn holds its lock shared, which a removal needs alone
+    /// (`409 in_use`, `details.kind: "store"`), and parallel runs are almost always busy.
+    pub fn remove_snapshot(&self, id: &str, force: bool) -> Result<()> {
+        let deadline = std::time::Instant::now() + STORE_WAIT;
+        loop {
+            match self.delete_snapshot(id, force) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.code == code::NOT_FOUND => return Ok(()),
+                Err(e)
+                    if e.code == code::IN_USE
+                        && e.details.get("kind").and_then(|k| k.as_str()) == Some("store")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(self.ctx.poll.max(Duration::from_millis(20)) * 10);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Sweeps store files nothing references; every snapshot that is usable stays.
     pub fn sweep(&self) -> Result<serde_json::Value> {
         self.json(
@@ -323,8 +347,10 @@ impl<'c> Client<'c> {
             .map_err(|e| Error::internal(format!("The Propel runtime's instance isn't understood: {e}")))
     }
 
-    pub fn instances(&self) -> Result<Vec<Instance>> {
-        self.json("GET", "/v1/instances", None::<&()>)
+    /// The instances; `all`: exited ones (`failed`, `crashed`) too.
+    pub fn instances(&self, all: bool) -> Result<Vec<Instance>> {
+        let q = if all { "?all=true" } else { "" };
+        self.json("GET", &format!("/v1/instances{q}"), None::<&()>)
     }
 
     pub fn instance(&self, id: &str) -> Result<Instance> {
@@ -335,7 +361,7 @@ impl<'c> Client<'c> {
     pub fn kill(&self, id: &str) -> Result<()> {
         let _: serde_json::Value = self.json(
             "DELETE",
-            &format!("/v1/instances/{}?ignore_missing=true&force=true", seg(id)),
+            &format!("/v1/instances/{}?ignore_missing=true", seg(id)),
             None::<&()>,
         )?;
         Ok(())
@@ -617,7 +643,7 @@ mod tests {
         .unwrap();
         assert_eq!(n, 1);
         assert_eq!(c.instance("i-1").unwrap().state, "ready");
-        assert_eq!(c.instances().unwrap().len(), 1);
+        assert_eq!(c.instances(true).unwrap().len(), 1);
         c.put_metadata("i-1", &serde_json::json!({"a": 1})).unwrap();
         assert_eq!(c.reset("i-1").unwrap().state, "ready");
         c.kill("i-1").unwrap();
@@ -625,6 +651,40 @@ mod tests {
         assert_eq!(c.instance("i-1").unwrap_err().code, "not_found");
         assert!(c.sweep().unwrap().is_object());
         assert_eq!(c.delete_snapshot("nope", true).unwrap_err().code, "not_found");
+    }
+
+    #[test]
+    fn a_busy_store_is_waited_for() {
+        let t = TestEnv::new();
+        let ctx = t.ctx();
+        let c = Client::open(&ctx, &mut |_| {}).unwrap();
+        t.engine.add_snapshot("snp_1", "box-a");
+        let busy = || {
+            Reply::error(
+                409,
+                "in_use",
+                "store in use",
+                serde_json::json!({"kind": "store", "id": "x", "dependents": ["build"]}),
+            )
+        };
+        t.engine.script_once("DELETE /v1/snapshots/snp_1", busy());
+        t.engine.script_once("DELETE /v1/snapshots/snp_1", busy());
+        c.remove_snapshot("snp_1", false).unwrap();
+        assert!(t.engine.snapshots().is_empty());
+        assert_eq!(t.engine.seen_of("DELETE /v1/snapshots/snp_1").len(), 3);
+        c.remove_snapshot("snp_1", false).unwrap();
+
+        t.engine.add_snapshot("snp_2", "box-b");
+        t.engine.script_once(
+            "DELETE /v1/snapshots/snp_2",
+            Reply::error(
+                409,
+                "in_use",
+                "used",
+                serde_json::json!({"kind": "snapshot", "id": "snp_2", "dependents": ["ins_1"]}),
+            ),
+        );
+        assert_eq!(c.remove_snapshot("snp_2", false).unwrap_err().code, "in_use");
     }
 
     #[test]
