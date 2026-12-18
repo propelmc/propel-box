@@ -23,6 +23,10 @@ Plugins load and run onEnable() once, when the snapshot is built, not on every r
 Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
 state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
 generator) is the same in every restore.
+--replay-random keeps the JVM's random state from the snapshot instead (also after 'propel box
+reset'), so every restore draws the same numbers. The server's ticks draw too: for commands to
+line up, freeze the game in the snapshot (a recipe's warmup \"tick freeze\"). A new Random() made
+after the restore, and the kernel's generator, stay fresh (README: Randomness).
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
 A build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB server at a
 time); a smaller --mem fits more at once.
@@ -136,6 +140,9 @@ pub struct ServerArgs {
     /// Go on when a plugin fails to load or enable
     #[arg(long)]
     pub allow_plugin_errors: bool,
+    /// Keep the snapshot's random state, so every restore draws the same numbers (see below)
+    #[arg(long)]
+    pub replay_random: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -501,6 +508,20 @@ mod tests {
             .to_string();
         assert!(help.contains("onEnable() once"));
         assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
+        // The README says the same at length.
+        let readme = include_str!("../README.md").replace('`', "");
+        let readme = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for both in [
+            "--replay-random keeps the JVM's random state from the snapshot instead",
+            "propel box reset",
+            "so every restore draws the same numbers",
+            "for commands to line up, freeze the game in the snapshot",
+            "tick freeze",
+            "A new Random() made after the restore",
+        ] {
+            assert!(flat.contains(both) && readme.contains(both), "{both}");
+        }
         assert!(help.contains("smaller --mem") && help.contains("PROPEL_BOX_CACHE_MAX"));
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
         let cache = crate::commands::cache::GRACE.as_secs() / 60;

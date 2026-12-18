@@ -7,9 +7,10 @@
 //!   (`daemon_unreachable`); another version is `version_mismatch`.
 //! - **Errors are the engine's** (`{"error": {...}}`), put in `propel` terms with a hint for their
 //!   code ([`crate::engine::from_engine`], [`crate::engine::remedy`]).
-//! - **Features gate what isn't everywhere** ([`Client::require`], [`Client::has`]): `blobs` for
-//!   local inputs, `instances.metadata` for `--meta`, `snapshots.wait_capacity` for a build that
-//!   waits for room itself. They come from `connect --json`, else `GET /v1/health`.
+//! - **Features gate what isn't everywhere** ([`Client::require`], [`Client::has`]): each [`Need`]
+//!   (local inputs, `--meta`, `--replay-random`; [`FLAG_NEEDS`] those only a flag needs, for
+//!   `--doctor`), and `snapshots.wait_capacity` for a build that waits for room itself. They come
+//!   from `connect --json`, else `GET /v1/health`.
 //! - **A build's keepalives are not progress:** the engine repeats the latest phase without `msg`
 //!   every 2 s; [`Client::build`] passes on only events with a `msg`.
 //! - **`Retry-After`** of a `503` lands in the error's `details.retry_after_s` when the body
@@ -40,10 +41,31 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::Duration;
 
-/// What local plugins, files and worlds need (`/v1/blobs`).
-pub const BLOBS: &str = "blobs";
-/// What `--meta` needs.
-pub const METADATA: &str = "instances.metadata";
+/// A runtime feature something needs, and what to call that something in messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Need {
+    pub feature: &'static str,
+    pub what: &'static str,
+}
+
+/// Local plugins, files and worlds (`/v1/blobs`).
+pub const LOCAL_INPUTS: Need = Need {
+    feature: "blobs",
+    what: "local plugins, files or worlds",
+};
+/// `--meta`.
+pub const META: Need = Need {
+    feature: "instances.metadata",
+    what: "--meta",
+};
+/// `--replay-random`: `inject_entropy: false` keeps the snapshot's random state only where a
+/// restore would renew it.
+pub const REPLAY_RANDOM: Need = Need {
+    feature: "guest.renew_entropy",
+    what: "--replay-random",
+};
+/// What only a flag needs (`--doctor` warns about each one missing).
+pub const FLAG_NEEDS: [Need; 2] = [META, REPLAY_RANDOM];
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
 
@@ -182,8 +204,9 @@ impl<'c> Client<'c> {
         Ok(self.features()?.iter().any(|f| f == feature))
     }
 
-    /// Fails unless the runtime has `feature`, which `what` needs.
-    pub fn require(&self, feature: &str, what: &str) -> Result<()> {
+    /// Fails unless the runtime has what `need` names.
+    pub fn require(&self, need: Need) -> Result<()> {
+        let Need { feature, what } = need;
         if self.has(feature)? {
             return Ok(());
         }
@@ -763,13 +786,13 @@ mod tests {
         let t = TestEnv::new();
         let ctx = t.ctx();
         let c = Client::open(&ctx, &mut |_| {}).unwrap();
-        c.require("blobs", "local files").unwrap();
+        c.require(LOCAL_INPUTS).unwrap();
         t.engine.set_features(&[]);
         let mut d = t.ctx();
         d.env.set("PROPEL_HOST", &t.engine.url());
         d.env.set("PROPEL_API_TOKEN", crate::testkit::TOKEN);
         let c = Client::open(&d, &mut |_| {}).unwrap();
-        let e = c.require("instances.metadata", "--meta").unwrap_err();
+        let e = c.require(META).unwrap_err();
         assert_eq!(e.code, "version_mismatch");
         assert!(e.message.contains("--meta"));
         assert_eq!(e.hint.as_deref(), Some(engine::UPDATE));
@@ -1017,6 +1040,7 @@ mod tests {
                 name: "b".into(),
                 wait_capacity_ms: 0,
                 metadata: None,
+                inject_entropy: None,
             })
             .unwrap();
         assert_eq!(i.snapshot, s.id);

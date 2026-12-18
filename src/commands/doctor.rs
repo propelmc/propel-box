@@ -144,21 +144,27 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                     ));
                     let f = h.features;
                     let has = |x: &str| f.iter().any(|y| y == x);
-                    let c = if !has(crate::client::BLOBS) {
+                    let lacking: Vec<&str> = crate::client::FLAG_NEEDS
+                        .iter()
+                        .filter(|n| !has(n.feature))
+                        .map(|n| n.what)
+                        .collect();
+                    let inputs = crate::client::LOCAL_INPUTS;
+                    let c = if !has(inputs.feature) {
                         let mut c = check(
                             "box.features",
                             "Runtime features",
                             "fail",
-                            "This runtime can't take local plugins, files or worlds",
+                            format!("This runtime can't take {}", inputs.what),
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
-                    } else if !has(crate::client::METADATA) {
+                    } else if !lacking.is_empty() {
                         let mut c = check(
                             "box.features",
                             "Runtime features",
                             "warn",
-                            "--meta needs a newer runtime",
+                            format!("This runtime can't take {}", lacking.join(" or ")),
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
@@ -297,6 +303,19 @@ mod tests {
         let (code, out, _) = t.run(&["--doctor", "--json"]);
         assert_eq!(code, 0);
         assert_eq!(statuses(&out)[2].1, "warn");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["checks"][2]["summary"],
+            "This runtime can't take --meta or --replay-random"
+        );
+        t.engine.set_features(&["blobs", "instances.metadata"]);
+        let (code, out, _) = t.run(&["--doctor", "--json"]);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["checks"][2]["summary"],
+            "This runtime can't take --replay-random"
+        );
 
         t.engine
             .script("GET /v1/health", Reply::raw(200, "{}").without_api());

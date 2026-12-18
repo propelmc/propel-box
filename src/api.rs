@@ -77,6 +77,10 @@ pub struct CreateInstanceRequest {
     pub wait_capacity_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// `false`: the restore keeps the snapshot's random state (`--replay-random`). Absent: the
+    /// runtime renews it (on one with `guest.renew_entropy`, the kernel's and the JVM's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject_entropy: Option<bool>,
 }
 
 /// `POST /v1/instances/{id}/exec` (`ExecRequest`), a console line.
@@ -603,11 +607,17 @@ mod tests {
             name: "b".into(),
             wait_capacity_ms: 60_000,
             metadata: None,
+            inject_entropy: None,
         };
         assert_eq!(
             serde_json::to_value(&i).unwrap(),
             serde_json::json!({"snapshot": "snp_1", "name": "b", "wait_capacity_ms": 60000})
         );
+        let replay = CreateInstanceRequest {
+            inject_entropy: Some(false),
+            ..i
+        };
+        assert_eq!(serde_json::to_value(&replay).unwrap()["inject_entropy"], false);
         let e = ExecRequest {
             line: "list".into(),
             expect: None,

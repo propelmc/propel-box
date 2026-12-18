@@ -1,6 +1,7 @@
 //! Tests of `run` and `start` against the fake runtime (`testkit.rs`).
 
-use crate::testkit::{Reply, TestEnv};
+use crate::client;
+use crate::testkit::{Reply, TestEnv, features_without};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -263,7 +264,7 @@ fn uploads_local_plugins_and_skips_the_bake() {
     );
     assert!(!recipe.contains(&t.dir.path().display().to_string()));
     // The runtime lacking blobs: exit 13, before anything is sent.
-    t.set_features(&["instances.metadata", "plugins.resolve"]);
+    t.set_features(&features_without(client::LOCAL_INPUTS.feature));
     let (code, _, err) = t.run(&args(&["--plugin", &p, "--exec", "list"]));
     assert_eq!(code, 13);
     assert!(err.contains("propel update"), "{err}");
@@ -279,10 +280,51 @@ fn metadata_needs_the_feature() {
         t.engine.seen_of("POST /v1/instances")[0].body["metadata"],
         json!({"team": "red"})
     );
-    t.set_features(&["blobs", "plugins.resolve"]);
+    t.set_features(&features_without(client::META.feature));
     let (code, _, err) = t.run(&args(&["--meta", "{}", "--exec", "list"]));
     assert_eq!(code, 13);
     assert!(err.contains("--meta"));
+}
+
+#[test]
+fn replay_random_restores_without_entropy() {
+    let t = TestEnv::new();
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("random replayed"), "{err}");
+    let (code, _, err) = t.run(&args(&["--replay-random", "--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("cache hit") && err.contains("random replayed"),
+        "the same snapshot: {err}"
+    );
+    let (code, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--replay-random", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["replay_random"], true);
+    let spawns = t.engine.seen_of("POST /v1/instances$");
+    let entropy: Vec<Option<&Value>> = spawns.iter().map(|s| s.body.get("inject_entropy")).collect();
+    assert_eq!(entropy, [None, Some(&json!(false)), Some(&json!(false))]);
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 3);
+
+    // A runtime whose restores don't renew the random state: 13, before anything is built.
+    t.set_features(&features_without(client::REPLAY_RANDOM.feature));
+    let (code, _, err) = t.run(&args(&["--replay-random", "--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        err.contains("can't take --replay-random") && err.contains("propel update"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("propel-engine") && !err.contains("propel setup"),
+        "{err}"
+    );
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 3, "nothing built");
+    assert_eq!(
+        t.engine.seen_of("POST /v1/instances$").len(),
+        3,
+        "nothing spawned"
+    );
 }
 
 #[test]
@@ -1190,7 +1232,7 @@ fn retention_skips_a_runtime_that_is_down() {
     assert_eq!(code, 13, "{err}");
     assert!(t.engine.seen_of("GET /v1/snapshots").is_empty(), "no tidying");
     // A runtime only missing a feature is up: retention runs.
-    t.set_features(&["blobs", "plugins.resolve"]);
+    t.set_features(&features_without(client::META.feature));
     let (code, _, _) = t.run(&args(&["--meta", "{}", "--exec", "list"]));
     assert_eq!(code, 13);
     assert_eq!(t.engine.seen_of("GET /v1/snapshots").len(), 1);
