@@ -17,8 +17,15 @@ use clap::{ArgAction, ArgMatches, Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const ONENABLE_NOTE: &str =
-    "Plugins load and run onEnable() once, when the snapshot is built, not on every restore.";
+/// `run --help` and `start --help`'s notes.
+pub const ONENABLE_NOTE: &str = "\
+Plugins load and run onEnable() once, when the snapshot is built, not on every restore.
+Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
+state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
+generator) is the same in every restore.
+Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
+A 6 GiB runtime builds one 2 GiB server at a time; with --mem 1G, two.
+Old box snapshots go once they take over 10 GiB of disk (PROPEL_BOX_CACHE_MAX, 0: no limit).";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -178,6 +185,9 @@ pub struct LogsArgs {
     /// Only the last N lines
     #[arg(long, value_name = "N")]
     pub tail: Option<usize>,
+    /// From the server's first boot (when the snapshot was built), not from the restore
+    #[arg(long)]
+    pub boot: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -192,6 +202,9 @@ pub struct StopArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct PruneArgs {
+    /// Remove just these box snapshots (names or ids, as 'propel box ls' shows them)
+    #[arg(value_name = "NAME", conflicts_with_all = ["keep", "max_age", "all"])]
+    pub names: Vec<String>,
     /// Keep the N newest usable box snapshots of each server
     #[arg(long, value_name = "N")]
     pub keep: Option<usize>,
@@ -460,6 +473,8 @@ mod tests {
         assert!(parse(&["propel-box", "stop"]).is_err());
         assert!(parse(&["propel-box", "stop", "--all"]).is_ok());
         assert!(parse(&["propel-box", "prune", "--all", "--keep", "1"]).is_err());
+        assert!(parse(&["propel-box", "prune", "box-a", "--all"]).is_err());
+        assert!(parse(&["propel-box", "prune", "box-a", "box-b"]).is_ok());
         let (cli, _) = parse(&["propel-box", "--doctor", "--json"]).unwrap();
         assert!(cli.doctor && cli.json && cli.command.is_none());
         let (cli, _) = parse(&["propel-box", "ls", "--json", "-vv"]).unwrap();
@@ -474,6 +489,8 @@ mod tests {
             .render_long_help()
             .to_string();
         assert!(help.contains("onEnable() once"));
+        assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
+        assert!(help.contains("--mem 1G") && help.contains("PROPEL_BOX_CACHE_MAX"));
     }
 
     #[test]

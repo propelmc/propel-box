@@ -133,7 +133,11 @@ pub struct Snapshot {
     pub eligible: bool,
     pub ineligible_reasons: Vec<IneligibleReason>,
     pub cached: bool,
+    /// Its directory plus its hot file, which is RAM (hugetlbfs or tmpfs), not disk.
     pub bytes: Option<u64>,
+    /// `present`, `missing` (evicted) or `none`.
+    pub hot_state: Option<String>,
+    pub artifacts: Artifacts,
     /// A `broken` listing's reason.
     pub error: Option<String>,
 }
@@ -143,6 +147,53 @@ impl Snapshot {
     pub fn usable(&self) -> bool {
         self.eligible && self.state.as_deref().is_none_or(|s| s == "ready")
     }
+
+    /// The disk its removal frees: its disk tier (compressed memory; `0` while still being
+    /// written) and vmstate; without a disk tier (memory-only, or a manifest without
+    /// `artifacts`), `bytes` less a present hot file. Images aren't counted: snapshots of one
+    /// recipe share them, and only the runtime's sweep frees them.
+    pub fn disk_bytes(&self) -> u64 {
+        let a = &self.artifacts;
+        if let Some(d) = &a.mem.tiers.disk {
+            return d.bytes.saturating_add(a.vmstate.bytes);
+        }
+        let hot = if self.hot_state.as_deref() == Some("present") {
+            a.mem.bytes
+        } else {
+            0
+        };
+        self.bytes.unwrap_or(0).saturating_sub(hot)
+    }
+}
+
+/// A snapshot's `artifacts` (the sizes Propel Box reads).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Artifacts {
+    pub vmstate: FileSize,
+    pub mem: MemArtifact,
+}
+
+/// `artifacts.mem`: the guest's memory (`bytes`) and where it is kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MemArtifact {
+    pub bytes: u64,
+    pub tiers: MemTiers,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MemTiers {
+    /// Absent for a memory-only snapshot.
+    pub disk: Option<FileSize>,
+}
+
+/// Anything with a size.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FileSize {
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -340,6 +391,28 @@ mod tests {
         assert!(!s.cached);
         assert_eq!(s.max_age_s, Some(604_800));
         assert_eq!(s.bytes, Some(2_147_530_954));
+        assert_eq!(
+            s.disk_bytes(),
+            28_107,
+            "a pending disk tier and the vmstate, not the hot file"
+        );
+    }
+
+    #[test]
+    fn disk_bytes_leave_out_ram() {
+        let snap = |v: serde_json::Value| serde_json::from_value::<Snapshot>(v).unwrap();
+        let s = snap(
+            serde_json::json!({"id": "a", "bytes": 3000, "artifacts": {"vmstate": {"bytes": 7},
+            "mem": {"bytes": 2000, "tiers": {"disk": {"bytes": 600}}}}}),
+        );
+        assert_eq!(s.disk_bytes(), 607);
+        let memory_only = serde_json::json!({"id": "b", "bytes": 2100, "hot_state": "present",
+            "artifacts": {"mem": {"bytes": 2000, "tiers": {"hot": {"kind": "tmpfs"}}}}});
+        assert_eq!(snap(memory_only.clone()).disk_bytes(), 100);
+        let mut evicted = memory_only;
+        evicted["hot_state"] = "missing".into();
+        assert_eq!(snap(evicted).disk_bytes(), 2100);
+        assert_eq!(snap(serde_json::json!({"id": "c"})).disk_bytes(), 0);
     }
 
     #[test]

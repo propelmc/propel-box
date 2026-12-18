@@ -6,7 +6,8 @@
 //! ([`crate::inputs`]) → build or find the snapshot (`POST /v1/snapshots`, streamed; its
 //! phases' messages under the spinner, keepalives never) → restore (`POST /v1/instances`, named
 //! before it is sent, so a cancelled spawn can still be removed) → scan the log for plugin
-//! failures ([`crate::logscan`]) → work → clean up.
+//! failures ([`crate::logscan`]) → work → clean up → retention. A spawn answered `not_found` for
+//! the snapshot just built (another run's retention removed it in between) builds it again, once.
 //!
 //! **Waiting for room:** `--wait-capacity` bounds the build's wait and then, afresh, the restore's
 //! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
@@ -24,13 +25,15 @@
 //! **Cleanup always runs** (an error, a failed check, Ctrl-C or SIGTERM, which also stops the
 //! command): the server is killed; a `--no-cache` snapshot is removed, and so is one this run built
 //! whose plugins failed (it would fail again; a cached one is never removed). `--keep-on-fail`
-//! leaves both after a failure, for a look.
+//! leaves both after a failure, for a look. Then retention ([`cache::retain`]) tidies the box
+//! snapshots, keeping the one this run used; not after a stop signal, and never failing the run
+//! (one status line when it removed something, `pruned` in `--json`).
 //!
 //! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
 //! unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped.
 
-use super::{Out, instance_json};
+use super::{Out, cache, instance_json};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
 use crate::client::Client;
@@ -55,11 +58,21 @@ pub struct Plan {
     pub wait_capacity: Duration,
     pub keep_on_fail: bool,
     pub allow_plugin_errors: bool,
+    /// The box snapshots' disk budget (`PROPEL_BOX_CACHE_MAX`; `0`: none).
+    pub cache_max: u64,
 }
 
 impl Plan {
     /// `players`: whether something will log in (else no warmup join).
-    pub fn from_args(s: &ServerArgs, players: bool) -> Result<Plan> {
+    pub fn from_args(s: &ServerArgs, players: bool, env: &crate::ctx::Env) -> Result<Plan> {
+        let cache_max = env
+            .non_empty("PROPEL_BOX_CACHE_MAX")
+            .map(|v| {
+                units::parse_bytes(v)
+                    .map_err(|e| Error::invalid(format!("PROPEL_BOX_CACHE_MAX: {}", e.message)))
+            })
+            .transpose()?
+            .unwrap_or(cache::CACHE_MAX);
         let spec = s.server.as_deref().map(Spec::parse).transpose()?;
         if spec.is_none() && s.recipe.is_none() {
             return Err(Error::invalid(
@@ -114,6 +127,7 @@ impl Plan {
             wait_capacity: units::parse_duration(&s.wait_capacity)?,
             keep_on_fail: s.keep_on_fail,
             allow_plugin_errors: s.allow_plugin_errors,
+            cache_max,
         })
     }
 }
@@ -187,6 +201,37 @@ impl<'c> Session<'c> {
             ui.status(n);
         }
 
+        self.built = Some(built);
+        let mut build_time = self.build(ui)?;
+        let mut inst = self.spawn(ui);
+        if let Err(e) = &inst
+            && e.code == code::NOT_FOUND
+            && e.details.get("kind").and_then(Value::as_str) == Some("snapshot")
+        {
+            // Another run's retention removed it between our build and our spawn: once more.
+            ui.status("The snapshot was removed meanwhile (another run's cleanup); building it again");
+            build_time = self.build(ui)?;
+            inst = self.spawn(ui);
+        }
+        let (inst, restore) = inst?;
+        self.summary["instance"] = instance_json(&inst);
+        let built = self.built.as_ref().expect("built");
+        let cache = if self.snapshot.as_ref().is_some_and(|s| s.cached) {
+            "cache hit".to_owned()
+        } else {
+            format!("built in {}", units::human_duration(build_time))
+        };
+        ui.success(
+            &format!("{} · {cache} · {} restore", built.label, ui::duration(restore)),
+            None,
+        );
+        self.instance = Some(inst);
+        self.check_plugins(ui).map_err(gone)
+    }
+
+    /// Builds (or finds) the snapshot of `self.built`: how long it took.
+    fn build(&mut self, ui: &mut Ui) -> Result<Duration> {
+        let built = self.built.as_ref().expect("prepared");
         let started = Instant::now();
         let sp = ui.spin(&format!("Building {}", built.label));
         let req = api::CreateSnapshotRequest {
@@ -205,11 +250,9 @@ impl<'c> Session<'c> {
             inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
             wait_capacity_ms: None,
         };
-        let snap = build_snapshot(ctx, client, req, self.plan.wait_capacity, &sp);
+        let snap = build_snapshot(self.out.ctx, self.client(), req, self.plan.wait_capacity, &sp);
         sp.finish();
-        self.built = Some(built);
         let snap = snap.map_err(|e| self.build_failure(e))?;
-        let build_time = started.elapsed();
         self.summary["snapshot"] = json!({ "id": snap.id, "name": snap.name, "cached": snap.cached });
         let g = &snap.guest.server;
         if !g.kind.is_empty() {
@@ -218,7 +261,12 @@ impl<'c> Session<'c> {
             self.summary["server"]["build"] = json!(g.build);
         }
         self.snapshot = Some(snap);
+        Ok(started.elapsed())
+    }
 
+    /// Restores a server from the snapshot, named before the request goes: it and its restore
+    /// time.
+    fn spawn(&mut self, ui: &mut Ui) -> Result<(Instance, Duration)> {
         let name = self
             .plan
             .label
@@ -259,19 +307,7 @@ impl<'c> Session<'c> {
             .timings_ms
             .api_to_ready
             .map_or_else(|| started.elapsed(), |ms| Duration::from_secs_f64(ms / 1000.0));
-        self.summary["instance"] = instance_json(&inst);
-        let built = self.built.as_ref().expect("built");
-        let cache = if snapshot.cached {
-            "cache hit".to_owned()
-        } else {
-            format!("built in {}", units::human_duration(build_time))
-        };
-        ui.success(
-            &format!("{} · {cache} · {} restore", built.label, ui::duration(restore)),
-            None,
-        );
-        self.instance = Some(inst);
-        self.check_plugins(ui).map_err(gone)
+        Ok((inst, restore))
     }
 
     /// Whether the bake boot was left out automatically (no `--no-bake`).
@@ -420,6 +456,31 @@ fn retry_after(e: &Error) -> Duration {
     Duration::from_secs(e.details["retry_after_s"].as_u64().unwrap_or(1))
 }
 
+impl Session<'_> {
+    /// Retention ([`cache::retain`]), once this run is cleaned up: never after a stop signal (it
+    /// exits at once; the next run catches up), never failing the run (a warning).
+    fn retain(&mut self, ui: &mut Ui) {
+        let Some(client) = &self.client else { return };
+        if self.out.ctx.stopped().is_some() {
+            return;
+        }
+        let used = self.snapshot.as_ref().map(|s| s.id.as_str());
+        match cache::retain(client, self.plan.cache_max, used) {
+            Ok(r) if r.is_empty() => {}
+            Ok(r) => {
+                let disk: u64 = r.iter().map(Snapshot::disk_bytes).sum();
+                ui.status(&format!(
+                    "Removed {} old box snapshot(s), {} on disk",
+                    r.len(),
+                    units::human_bytes(disk)
+                ));
+                self.summary["pruned"] = json!(r.iter().map(|s| &s.name).collect::<Vec<_>>());
+            }
+            Err(e) => ui.warning(&format!("Couldn't tidy the box snapshots: {}", e.message)),
+        }
+    }
+}
+
 /// Whether a recipe sets `snapshot.max_age`.
 fn has_max_age(toml: &str) -> bool {
     toml.parse::<toml::Table>()
@@ -478,7 +539,7 @@ fn outcome(ctx: &crate::ctx::Ctx, result: Result<u8>) -> (Result<u8>, bool) {
 pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
     let steps = cli::steps(m, args)?;
     let players = steps.is_empty() || !args.command.is_empty();
-    let plan = Plan::from_args(&args.server, players)?;
+    let plan = Plan::from_args(&args.server, players, &out.ctx.env)?;
     let mut ui = out.ui();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);
@@ -488,6 +549,7 @@ pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
         .and_then(|()| work(&mut s, &mut ui, &steps, &args.command).map_err(gone));
     let (result, failed) = outcome(out.ctx, result);
     s.cleanup(&mut ui, failed);
+    s.retain(&mut ui);
     ui.end_view();
     match &result {
         Ok(c) => {
@@ -785,16 +847,18 @@ fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> R
 
 /// `propel box start`.
 pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
-    let plan = Plan::from_args(&args.server, true)?;
+    let plan = Plan::from_args(&args.server, true, &out.ctx.env)?;
     let mut ui = out.ui();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);
     if let Err(e) = s.up(&mut ui) {
         let (result, failed) = outcome(out.ctx, Err(e));
         s.cleanup(&mut ui, failed);
+        s.retain(&mut ui);
         ui.end_view();
         return result;
     }
+    s.retain(&mut ui);
     let inst = s.instance.clone().expect("spawned");
     let name = inst.handle().to_owned();
     let addr = inst.address().unwrap_or("").to_owned();

@@ -5,13 +5,14 @@
 //! into a [`Ctx`] whose stdout and stderr are buffers, so `run` is tested in-process.
 //!
 //! Routes behave like the engine's (`docs/api-v1.md`) as far as Propel Box can tell: a build
-//! with the same name is a cache hit, its stream sends each phase with a `msg` and then a
+//! with the same name is a cache hit (a new one is newer than any a test added, and like those
+//! takes 1 GiB of disk and 2 GiB of RAM), its stream sends each phase with a `msg` and then a
 //! keepalive (the phase again without one), `wait_capacity_ms` is a build field only a runtime
-//! with `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a spawn appends its
-//! snapshot's first-boot log (set with [`FakeEngine::set_boot_log`]) to the instance's log,
-//! `exec` answers from [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone.
-//! Any route can be overridden with [`FakeEngine::script`] (every time) or
-//! [`FakeEngine::script_once`].
+//! with `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a snapshot a live instance
+//! restores from isn't removed without `force`, a spawn appends its snapshot's first-boot log
+//! (set with [`FakeEngine::set_boot_log`]) to the instance's log, `exec` answers from
+//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
+//! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`].
 
 use crate::api::strip_ansi;
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
@@ -267,6 +268,15 @@ impl FakeEngine {
         self.st().snapshots.push(snapshot(id, name, "paper", "1.21.4"));
     }
 
+    /// Sets `patch`'s fields on snapshot `id` (`created_at`, `eligible`, `artifacts`, …).
+    pub fn edit_snapshot(&self, id: &str, patch: &Value) {
+        let mut s = self.st();
+        let snap = find(&mut s.snapshots, id).expect("a snapshot");
+        for (k, v) in patch.as_object().expect("an object") {
+            snap[k] = v.clone();
+        }
+    }
+
     pub fn add_instance(&self, id: &str, name: &str, snapshot: &str) {
         let mut s = self.st();
         let snap_name = s
@@ -309,7 +319,9 @@ fn snapshot(id: &str, name: &str, kind: &str, version: &str) -> Value {
     json!({
         "id": id, "name": name, "state": "ready", "eligible": true, "cached": false,
         "created_at": "2026-12-18T10:00:00Z", "expires_at": "2026-12-19T10:00:00Z",
-        "max_age_s": 86400, "bytes": 123_456_789,
+        "max_age_s": 86400, "bytes": (2u64 << 30) + (1 << 30), "hot_state": "present",
+        "artifacts": {"vmstate": {"bytes": 0},
+                      "mem": {"bytes": 2u64 << 30, "tiers": {"disk": {"bytes": 1u64 << 30}}}},
         "guest": {"server": {"type": kind, "version": version, "build": 100}},
         "stats": {"boot_to_ready_ms": 2000.0},
     })
@@ -711,7 +723,13 @@ fn build(s: &mut State, req: &Value) -> Reply {
     } else {
         s.next += 1;
         let id = format!("snp_{:016x}", s.next);
-        let v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
+        let mut v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
+        // Built after any a test added.
+        v["created_at"] = json!(format!(
+            "2026-12-18T12:{:02}:{:02}Z",
+            s.next / 60 % 60,
+            s.next % 60
+        ));
         s.snapshots.push(v.clone());
         phase("bake", "baking the server image");
         phase("boot", "booting the snapshot VM");
