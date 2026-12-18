@@ -286,13 +286,17 @@ impl Ctx {
         }
     }
 
+    /// `cancelled` once a stop signal came.
+    pub fn check_stopped(&self) -> crate::error::Result<()> {
+        self.stopped()
+            .map_or(Ok(()), |sig| Err(crate::error::Error::cancelled(sig)))
+    }
+
     /// Sleeps `d` in steps of [`Ctx::poll`]; a stop signal cuts it short (`cancelled`).
     pub fn pause(&self, d: Duration) -> crate::error::Result<()> {
         let until = Instant::now().checked_add(d);
         loop {
-            if let Some(sig) = self.stopped() {
-                return Err(crate::error::Error::cancelled(sig));
-            }
+            self.check_stopped()?;
             let left = until.map_or(self.poll, |u| u.saturating_duration_since(Instant::now()));
             if left.is_zero() {
                 return Ok(());

@@ -11,12 +11,22 @@
 //! with `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a snapshot a live instance
 //! restores from isn't removed without `force`, a spawn appends its snapshot's first-boot log
 //! (set with [`FakeEngine::set_boot_log`]) to the instance's log, `exec` answers from
-//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
+//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone, exited instances are
+//! listed only with `all=true`. Any route can be
 //! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`] (a
-//! [`Reply::pass`] lets one request through to the route), and [`FakeEngine::lose_spawns`] plays
-//! another run's prune removing a snapshot (and the uploads) just before a spawn. Every answer has a `Date` from
-//! [`FakeEngine::set_clock`] (this host's clock by default), and only a live (`ready`, `starting`)
-//! instance holds its snapshot.
+//! [`Reply::pass`] lets one request through to the route; a scripted `HEAD` answer goes without
+//! its body, as the engine's does), [`FakeEngine::lose_spawns`] plays another run's prune
+//! removing a snapshot (and the uploads) just before a spawn, and [`FakeEngine::lose_uploads`] one
+//! sweeping the uploads just before a build (which then refuses them: `blob sha256:… was not
+//! uploaded`). Every answer has a `Date` from [`FakeEngine::set_clock`] (this host's clock by
+//! default), and only a live (`ready`, `starting`) instance holds its snapshot.
+//!
+//! **Last use and the sweep:** a spawn or reset records `last_restored_at` on its snapshot. A
+//! removed snapshot leaves its server image ([`IMAGE_BYTES`], as old as the snapshot) for the
+//! sweep (`POST /v1/snapshots/prune`), which frees those and the uploads no snapshot was built
+//! from, but those changed (uploaded, checked with `HEAD`) within its grace: `grace_s`, a field
+//! only a runtime with `snapshots.prune_grace` knows (else refused), 600 s by default there,
+//! none without it. A dry run reports the same and frees nothing.
 
 use crate::api::strip_ansi;
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
@@ -33,12 +43,16 @@ use std::time::Duration;
 pub const TOKEN: &str = "test-token-0123456789";
 
 /// The fake runtime's features unless a test says otherwise.
-pub const FEATURES: [&str; 4] = [
+pub const FEATURES: [&str; 5] = [
     "blobs",
     "guest.renew_entropy",
     "instances.metadata",
     "plugins.resolve",
+    crate::client::PRUNE_GRACE,
 ];
+
+/// The server image a removed snapshot leaves for the sweep.
+pub const IMAGE_BYTES: u64 = 512 << 20;
 
 /// [`FEATURES`] without `feature`.
 pub fn features_without(feature: &str) -> Vec<&'static str> {
@@ -181,8 +195,14 @@ pub struct Seen {
 struct State {
     features: Vec<String>,
     scripts: Vec<(String, Reply, bool)>,
-    blobs: BTreeMap<String, Vec<u8>>,
+    /// Each blob and when it last changed (an upload, a `HEAD`), on the runtime's clock.
+    blobs: BTreeMap<String, (Vec<u8>, std::time::SystemTime)>,
     blob_posts: usize,
+    /// The blobs each snapshot was built from.
+    refs: BTreeMap<String, Vec<String>>,
+    /// Server images of removed snapshots: path, bytes, when they were made.
+    orphans: Vec<(String, u64, std::time::SystemTime)>,
+    lose_uploads: usize,
     snapshots: Vec<Value>,
     instances: Vec<Value>,
     logs: BTreeMap<String, String>,
@@ -193,6 +213,17 @@ struct State {
     spawn_delay: Duration,
     lose_spawns: usize,
     clock: Option<std::time::SystemTime>,
+}
+
+impl State {
+    /// Now on the runtime's clock.
+    fn now(&self) -> std::time::SystemTime {
+        self.clock.unwrap_or_else(std::time::SystemTime::now)
+    }
+
+    fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
 }
 
 /// The fake runtime.
@@ -320,6 +351,23 @@ impl FakeEngine {
         self.st().lose_spawns = n;
     }
 
+    /// The next `n` builds find every upload swept by another run's prune just before.
+    pub fn lose_uploads(&self, n: usize) {
+        self.st().lose_uploads = n;
+    }
+
+    /// Whether blob `sha256` (bare hex) is stored.
+    pub fn has_blob(&self, sha256: &str) -> bool {
+        self.st().blobs.contains_key(sha256)
+    }
+
+    /// Makes blob `sha256`'s last change `ago` before now on the runtime's clock.
+    pub fn age_blob(&self, sha256: &str, ago: Duration) {
+        let mut s = self.st();
+        let at = s.now() - ago;
+        s.blobs.get_mut(sha256).expect("a blob").1 = at;
+    }
+
     /// Sets the runtime's clock (every answer's `Date`; this host's by default).
     pub fn set_clock(&self, t: std::time::SystemTime) {
         self.st().clock = Some(t);
@@ -407,6 +455,22 @@ pub fn rfc3339(t: std::time::SystemTime) -> String {
         sod % 3600 / 60,
         sod % 60,
     )
+}
+
+/// The time an [`rfc3339`] string (or any the engine writes) names.
+pub fn parse_rfc3339(s: &str) -> Option<std::time::SystemTime> {
+    let n = u64::try_from(crate::commands::cache::nanos(s)?).ok()?;
+    Some(std::time::UNIX_EPOCH + Duration::from_nanos(n))
+}
+
+/// The body Propel Box's sweep sends (`dry_run`, `grace_s` when one is sent).
+pub fn prune_body(dry_run: bool, grace_s: Option<u64>) -> Value {
+    let mut v = json!({"keep_expired": true, "keep_stale": true, "expired": false,
+                       "stale": false, "dry_run": dry_run});
+    if let Some(g) = grace_s {
+        v["grace_s"] = json!(g);
+    }
+    v
 }
 
 /// `t` as an HTTP server sends its `Date` (IMF-fixdate: `Fri, 18 Dec 2026 10:00:00 GMT`).
@@ -537,8 +601,7 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
     let clock = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clock
-        .unwrap_or_else(std::time::SystemTime::now);
+        .now();
     let mut head = format!(
         "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nDate: {}\r\nConnection: close\r\n",
         reply.status,
@@ -639,9 +702,12 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
         ),
         ("HEAD", ["v1", "blobs", d]) => {
             let d = d.trim_start_matches("sha256:");
+            let now = s.now();
             if d.len() != 64 {
                 Reply::raw(400, "")
-            } else if s.blobs.contains_key(d) {
+            } else if let Some(b) = s.blobs.get_mut(d) {
+                // Like the engine's: renews its grace.
+                b.1 = now;
                 Reply::raw(200, "")
             } else {
                 Reply::raw(404, "")
@@ -655,24 +721,12 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                 Reply::status(400, "invalid_argument", "the body doesn't hash to Propel-Sha256")
             } else {
                 s.blob_posts += 1;
-                s.blobs.insert(got.clone(), body.to_vec());
+                let now = s.now();
+                s.blobs.insert(got.clone(), (body.to_vec(), now));
                 Reply::json(201, &json!({"sha256": got, "bytes": body.len()}))
             }
         }
-        ("POST", ["v1", "snapshots", "prune"]) => strict(
-            &parsed,
-            &[
-                "expired",
-                "stale",
-                "keep_expired",
-                "keep_stale",
-                "keep_last",
-                "dry_run",
-                "verify",
-                "remote",
-            ],
-        )
-        .unwrap_or_else(|| Reply::json(200, &json!({"removed": [], "freed_bytes": 0}))),
+        ("POST", ["v1", "snapshots", "prune"]) => prune(&mut s, &parsed),
         ("POST", ["v1", "snapshots"]) => build(&mut s, &parsed),
         ("GET", ["v1", "snapshots"]) => Reply::json(200, &Value::Array(s.snapshots.clone())),
         ("DELETE", ["v1", "snapshots", id]) => {
@@ -702,7 +756,14 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                             json!({"kind": "snapshot", "id": sid, "dependents": users}),
                         )
                     } else {
-                        s.snapshots.remove(i);
+                        let gone = s.snapshots.remove(i);
+                        let made = gone["created_at"]
+                            .as_str()
+                            .and_then(parse_rfc3339)
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        let id = gone["id"].as_str().unwrap_or_default();
+                        s.refs.remove(id);
+                        s.orphans.push((format!("images/{id}.ext4"), IMAGE_BYTES, made));
                         Reply::json(200, &json!({"removed": [sid], "freed_bytes": 1000}))
                     }
                 }
@@ -717,7 +778,17 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
             }
             spawn(&mut s, &parsed)
         }
-        ("GET", ["v1", "instances"]) => Reply::json(200, &Value::Array(s.instances.clone())),
+        // Like the engine's: exited ones (`failed`, `crashed`) only with `all=true`.
+        ("GET", ["v1", "instances"]) => {
+            let all = q("all").as_deref() == Some("true");
+            let listed = s
+                .instances
+                .iter()
+                .filter(|x| all || !matches!(x["state"].as_str(), Some("failed" | "crashed")))
+                .cloned()
+                .collect();
+            Reply::json(200, &Value::Array(listed))
+        }
         ("GET", ["v1", "instances", id]) => match find(&mut s.instances, id) {
             Some(v) => Reply::json(200, v),
             None => not_found("instance", id),
@@ -766,6 +837,7 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                     );
                     s.logs.insert(new.clone(), log);
                     s.instances.push(v.clone());
+                    restored(&mut s, old["snapshot"].as_str().unwrap_or(""));
                     Reply::json(200, &v)
                 }
             }
@@ -818,12 +890,17 @@ fn build(s: &mut State, req: &Value) -> Reply {
         "origin",
         "inputs",
     ];
-    if s.features.iter().any(|f| f == crate::client::SNAPSHOT_WAIT) {
+    if s.has(crate::client::SNAPSHOT_WAIT) {
         fields.push("wait_capacity_ms");
     }
     if let Some(r) = strict(req, &fields) {
         return r;
     }
+    if s.lose_uploads > 0 {
+        s.lose_uploads -= 1;
+        s.blobs.clear();
+    }
+    let mut digests = Vec::new();
     if let Some(inputs) = req.get("inputs") {
         if let Some(r) = strict(
             inputs,
@@ -838,7 +915,6 @@ fn build(s: &mut State, req: &Value) -> Reply {
         ) {
             return r;
         }
-        let mut digests = Vec::new();
         for k in ["plugins", "mods"] {
             for list in inputs
                 .get(k)
@@ -904,8 +980,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
         s.next += 1;
         let id = format!("snp_{:016x}", s.next);
         let mut v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
-        v["created_at"] = json!(rfc3339(std::time::SystemTime::now()));
+        v["created_at"] = json!(rfc3339(s.now()));
         s.snapshots.push(v.clone());
+        s.refs.insert(id.clone(), digests);
         phase("bake", "baking the server image");
         phase("boot", "booting the snapshot VM");
         phase("warmup", "warmup join");
@@ -942,8 +1019,17 @@ fn spawn(s: &mut State, req: &Value) -> Reply {
     let snap = req["snapshot"].as_str().unwrap_or("");
     if s.lose_spawns > 0 {
         s.lose_spawns -= 1;
+        let lost: Vec<String> = s
+            .snapshots
+            .iter()
+            .filter(|x| x["id"] == snap || x["name"] == snap)
+            .filter_map(|x| x["id"].as_str().map(str::to_owned))
+            .collect();
         s.snapshots.retain(|x| x["id"] != snap && x["name"] != snap);
         s.blobs.clear();
+        for id in &lost {
+            s.refs.remove(id);
+        }
     }
     let Some(found) = s
         .snapshots
@@ -972,7 +1058,80 @@ fn spawn(s: &mut State, req: &Value) -> Reply {
     );
     s.logs.insert(id, log);
     s.instances.push(v.clone());
+    restored(s, found["id"].as_str().unwrap_or(""));
     Reply::json(201, &v)
+}
+
+/// An instance restored from snapshot `id` came up: its `last_restored_at`.
+fn restored(s: &mut State, id: &str) {
+    let now = rfc3339(s.now());
+    if let Some(snap) = find(&mut s.snapshots, id) {
+        snap["last_restored_at"] = json!(now);
+    }
+}
+
+/// `POST /v1/snapshots/prune` with every snapshot kept (as Propel Box sends it): the server images
+/// of removed snapshots and the uploads no snapshot was built from, but what changed within the
+/// grace.
+fn prune(s: &mut State, req: &Value) -> Reply {
+    let mut fields = vec![
+        "expired",
+        "stale",
+        "keep_expired",
+        "keep_stale",
+        "keep_last",
+        "dry_run",
+        "verify",
+        "remote",
+    ];
+    let graced = s.has(crate::client::PRUNE_GRACE);
+    if graced {
+        fields.push("grace_s");
+    }
+    if let Some(r) = strict(req, &fields) {
+        return r;
+    }
+    let grace = Duration::from_secs(if graced {
+        req["grace_s"].as_u64().unwrap_or(600)
+    } else {
+        0
+    });
+    let dry = req["dry_run"].as_bool().unwrap_or(false);
+    let now = s.now();
+    let old = |at: std::time::SystemTime| at + grace <= now;
+    let used: Vec<&String> = s.refs.values().flatten().collect();
+    let blobs: Vec<(String, u64)> = s
+        .blobs
+        .iter()
+        .filter(|(d, (_, at))| !used.contains(d) && old(*at))
+        .map(|(d, (b, _))| (d.clone(), b.len() as u64))
+        .collect();
+    let images: Vec<(String, u64)> = s
+        .orphans
+        .iter()
+        .filter(|(_, _, at)| old(*at))
+        .map(|(p, b, _)| (p.clone(), *b))
+        .collect();
+    let details: Vec<Value> = images
+        .iter()
+        .cloned()
+        .chain(blobs.iter().map(|(d, b)| (format!("blobs/sha256/{d}"), *b)))
+        .map(|(what, bytes)| json!({"what": what, "reason": "unreferenced", "bytes": bytes}))
+        .collect();
+    let freed: u64 = details.iter().filter_map(|d| d["bytes"].as_u64()).sum();
+    if !dry {
+        s.blobs.retain(|d, _| !blobs.iter().any(|(b, _)| b == d));
+        s.orphans.retain(|(_, _, at)| !old(*at));
+    }
+    Reply::json(
+        200,
+        &json!({
+            "removed": details.iter().map(|d| d["what"].clone()).collect::<Vec<_>>(),
+            "freed_bytes": freed, "dry_run": dry, "details": details,
+            "kept": s.snapshots.iter().map(|x| x["id"].clone()).collect::<Vec<_>>(),
+            "warnings": [],
+        }),
+    )
 }
 
 fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
@@ -1290,6 +1449,54 @@ mod tests {
         let e = spawn("a").unwrap_err();
         assert_eq!((e.code.as_str(), e.kind()), ("not_found", Some("snapshot")));
         assert!(t.engine.snapshots().is_empty());
+    }
+
+    #[test]
+    fn restores_are_recorded_and_the_sweep_has_a_grace() {
+        let t = TestEnv::new();
+        let ctx = t.ctx();
+        let c = crate::client::Client::open(&ctx, &mut |_| {}).unwrap();
+        t.engine.add_snapshot("snp_1", "box-a");
+        assert!(
+            t.engine.snapshots()[0].get("last_restored_at").is_none(),
+            "never restored"
+        );
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_797_588_000);
+        t.engine.set_clock(at);
+        let i: Value = c
+            .json(
+                "POST",
+                "/v1/instances",
+                Some(&json!({"snapshot": "snp_1", "name": "a"})),
+            )
+            .unwrap();
+        assert_eq!(t.engine.snapshots()[0]["last_restored_at"], rfc3339(at));
+        let later = at + Duration::from_secs(60);
+        t.engine.set_clock(later);
+        c.reset(i["id"].as_str().unwrap()).unwrap();
+        assert_eq!(t.engine.snapshots()[0]["last_restored_at"], rfc3339(later));
+
+        // Removed: its image is left for the sweep, as old as the snapshot (2026-12-01).
+        c.kill("a").unwrap();
+        c.delete_snapshot("snp_1", false).unwrap();
+        let prune = |body: Value| c.json::<Value>("POST", "/v1/snapshots/prune", Some(&body));
+        let dry = prune(json!({"dry_run": true, "grace_s": 0})).unwrap();
+        assert_eq!(dry["freed_bytes"], IMAGE_BYTES);
+        assert_eq!(dry["details"][0]["what"], "images/snp_1.ext4");
+        // An upload just now: kept by the default grace, not by none.
+        let f = t.path("b");
+        std::fs::write(&f, "b").unwrap();
+        let (sha, n) = crate::inputs::sha256_file(&f).unwrap();
+        c.put_blob(&sha, &f, n).unwrap();
+        assert_eq!(prune(json!({})).unwrap()["freed_bytes"], IMAGE_BYTES);
+        assert!(t.engine.has_blob(&sha));
+        assert_eq!(prune(json!({"grace_s": 0})).unwrap()["freed_bytes"], 1);
+        assert!(!t.engine.has_blob(&sha));
+        // Without the feature: no grace, and the field refused.
+        c.put_blob(&sha, &f, n).unwrap();
+        t.engine.set_features(&["blobs"]);
+        assert!(prune(json!({"grace_s": 600})).is_err());
+        assert_eq!(prune(json!({})).unwrap()["freed_bytes"], 1);
     }
 
     #[cfg(unix)]

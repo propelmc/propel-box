@@ -306,6 +306,11 @@ pub fn from_engine(o: crate::api::ErrorObject) -> Error {
 /// A busy store's message ([`Error::store_busy`]).
 const STORE_BUSY: &str = "The Propel runtime's snapshot store is busy (another build or cleanup)";
 
+/// A busy store's refusal that came without a body (a `HEAD`'s `409`), as a body would say it.
+pub fn store_busy() -> Error {
+    Error::new(code::IN_USE, STORE_BUSY).with_details(serde_json::json!({"kind": "store"}))
+}
+
 /// The hint an error's code calls for, on `os`.
 pub fn remedy(e: Error, os: Os) -> Error {
     if e.hint.is_some() {
@@ -485,6 +490,9 @@ mod tests {
         );
         assert_eq!(busy.message, STORE_BUSY);
         assert_eq!(busy.hint.as_deref(), Some("Try again in a moment"));
+        let bodiless = remedy(store_busy(), Os::Linux);
+        assert!(bodiless.store_busy());
+        assert_eq!((bodiless.message, bodiless.hint), (busy.message, busy.hint));
     }
 
     #[test]

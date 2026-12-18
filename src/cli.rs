@@ -30,16 +30,19 @@ after the restore, and the kernel's generator, stay fresh (README: Randomness).
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
 A build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB server at a
 time); a smaller --mem fits more at once.
-Afterwards, box snapshots that can't be restored any more go, then the least recently used while
-they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB; 0: no limit). Never one in use
-or the one the run used; the budget never takes one created or used in the last 10 minutes. The
-budget counts box snapshots' own disk; server images and uploads are freed by 'propel box prune'.";
+Afterwards, box snapshots that can't be restored any more go, then the least recently used (last
+restored from, else built) while they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB;
+0: no limit). Never one in use or the one the run used; the budget never takes one created or
+used in the last 10 minutes. The budget counts box snapshots' own disk; once something went, the
+runtime also sweeps the server images and uploads nothing uses any more, except what changed in
+the last 10 minutes (an older runtime, without that grace, leaves them to 'propel box prune').";
 
 /// `prune --help`'s note.
 pub const PRUNE_NOTE: &str = "\
 Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not
-after NAME…), the runtime sweeps server images and uploads nothing uses any more; not while its
-snapshot store stays busy, nor when the sweep would also take another tool's snapshot.";
+after NAME…), the runtime sweeps server images and uploads nothing uses, however recent; not
+while its snapshot store stays busy, nor when the sweep would take another tool's snapshot. A box
+starting meanwhile uploads again what it lost.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -524,6 +527,16 @@ mod tests {
         }
         assert!(help.contains("smaller --mem") && help.contains("PROPEL_BOX_CACHE_MAX"));
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for both in [
+            "the least recently used (last restored from, else built)",
+            "once something went, the runtime also sweeps the server images and uploads nothing uses any more, except what changed in the last 10 minutes",
+            "an older runtime, without that grace, leaves them to propel box prune",
+        ] {
+            assert!(
+                flat.replace('\'', "").contains(both) && readme.contains(both),
+                "{both}"
+            );
+        }
         let cache = crate::commands::cache::GRACE.as_secs() / 60;
         assert!(flat.contains(&format!("in the last {cache} minutes")), "{flat}");
         assert!(flat.contains(&format!("default {}GiB", crate::commands::cache::CACHE_MAX >> 30)));
@@ -533,10 +546,13 @@ mod tests {
             .render_long_help()
             .to_string();
         let prune = prune.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            prune.contains("can't be restored any more") && prune.contains("sweeps"),
-            "{prune}"
-        );
+        assert!(prune.contains("can't be restored any more"), "{prune}");
+        for both in [
+            "sweeps server images and uploads nothing uses, however recent",
+            "uploads again what it lost",
+        ] {
+            assert!(prune.contains(both) && readme.contains(both), "{both}");
+        }
     }
 
     #[test]

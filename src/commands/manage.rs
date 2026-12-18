@@ -12,7 +12,7 @@
 use super::{Out, find_box, instance_json, is_box};
 use crate::api::strip_ansi;
 use crate::cli::{ExecArgs, LogsArgs, Step, StopArgs, TargetArgs};
-use crate::error::{Error, Result, exit};
+use crate::error::{Error, Result, code, exit};
 use crate::units;
 use serde_json::json;
 
@@ -92,11 +92,12 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
         if !a.follow {
             return Ok(exit::PASS);
         }
-        if let Some(sig) = out.ctx.stopped() {
-            return Err(Error::cancelled(sig));
-        }
-        if !client.instance(&inst.id).is_ok_and(|i| i.is_live()) {
-            return Ok(exit::PASS);
+        out.ctx.check_stopped()?;
+        match client.instance(&inst.id) {
+            Ok(i) if i.is_live() => {}
+            // A stop that cut the check short is still a stop.
+            Err(e) if e.code == code::CANCELLED => return Err(e),
+            _ => return Ok(exit::PASS),
         }
         std::thread::sleep(out.ctx.poll);
     }

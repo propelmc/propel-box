@@ -209,9 +209,8 @@ impl Error {
         self.details.get("kind").and_then(Value::as_str)
     }
 
-    /// The runtime's snapshot store was busy (`in_use` of kind `store`): its lock is try-only, so
-    /// a build, spawn or upload is refused at once while a removal holds it, and a removal while
-    /// any of those runs. Nothing was done: the same request may be sent again.
+    /// The runtime's snapshot store was busy (`in_use` of kind `store`; when, `crate::client`).
+    /// Nothing was done: the same request may be sent again.
     pub fn store_busy(&self) -> bool {
         self.code == code::IN_USE && self.kind() == Some("store")
     }

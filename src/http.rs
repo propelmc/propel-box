@@ -11,8 +11,9 @@
 //!
 //! **An upload asks first** (`Expect: 100-continue`): a file body goes once the runtime answers
 //! `100 Continue`, or after [`CONTINUE_WAIT`] of silence (a server that doesn't say). A runtime
-//! that refuses before reading (a busy store) answers at once, and that answer is read whole
-//! instead of a broken pipe from writing into a closed connection.
+//! that refuses before reading (a busy store, at once or after waiting for it) answers within
+//! that, and the answer is read whole instead of a broken pipe from writing into a closed
+//! connection.
 //!
 //! The token is only ever written into the `Authorization` header; no message names it.
 
@@ -110,7 +111,7 @@ impl<'a> Request<'a> {
             target: target.into(),
             headers: Vec::new(),
             body: Body::Empty,
-            idle: Duration::from_secs(600),
+            idle: DEFAULT_IDLE,
         }
     }
 
@@ -251,10 +252,19 @@ impl Write for Stream {
     }
 }
 
-/// The marker a stopped or idle read carries in its `io::Error`.
-/// How long an upload waits for `100 Continue` (or a refusal) before sending its body anyway.
-const CONTINUE_WAIT: Duration = Duration::from_secs(2);
+/// The longest a request's answer may stay silent unless it says otherwise ([`Request::idle`]).
+pub const DEFAULT_IDLE: Duration = Duration::from_secs(600);
 
+/// How long a newer runtime waits for its busy store before it refuses a request that shares it
+/// (`docs/api-v1.md` "The store lock").
+pub const RUNTIME_STORE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long an upload waits for `100 Continue` (or a refusal) before sending its body anyway:
+/// longer than [`RUNTIME_STORE_WAIT`], after which the runtime reads the body or refuses, so that
+/// refusal is read whole rather than met mid-body (a reset connection, not a busy store).
+const CONTINUE_WAIT: Duration = RUNTIME_STORE_WAIT.saturating_add(Duration::from_secs(5));
+
+/// The marker a stopped or idle read carries in its `io::Error`.
 const STOPPED: &str = "propel-box: stopped";
 const IDLE: &str = "propel-box: idle";
 

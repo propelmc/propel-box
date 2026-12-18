@@ -8,7 +8,9 @@
 //! before it is sent, so a cancelled spawn can still be removed) → scan the log for plugin
 //! failures ([`crate::logscan`]) → work → clean up → retention. A spawn answered `not_found` for
 //! the snapshot it just built or found (another run removed it in between) uploads and builds
-//! again, once; twice is a restore failure (11). A busy store is waited for ([`crate::client`]).
+//! again, once; twice is a restore failure (11). A build that finds an input it was sent gone
+//! (another run's prune swept it: `blob sha256:… was not uploaded`) uploads and builds again,
+//! once; twice is that error (14). A busy store is waited for ([`crate::client`]).
 //!
 //! **Waiting for room:** `--wait-capacity` bounds the build's wait and then, afresh, the restore's
 //! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
@@ -34,11 +36,12 @@
 //! whose plugins failed (it would fail again; a cached one is never removed). `--keep-on-fail`
 //! leaves both after a failure, for a look. Then retention ([`cache::retain`]) tidies the box
 //! snapshots, keeping the one this run used; not after a stop signal or when the runtime is down
-//! ([`Error::runtime_down`]). It never fails the run: what it removed is one status line
-//! (`pruned` in `--json`), even when it then stopped; why it stopped a warning, except a stop
-//! signal, which ends it at once and silently (a `run` that passed still exits 0, its box gone
-//! already; a `start` stopped before it printed the box's name removes the box, 130/143). A `PROPEL_BOX_CACHE_MAX` that isn't a size is
-//! refused up front (14), like a bad flag.
+//! ([`Error::runtime_down`]). It never fails the run: what it removed and swept is one status
+//! line (`pruned` and `swept_bytes` in `--json`), even when it then stopped; why it stopped a
+//! warning, except a stop signal, which ends it at once and silently (a `run` that passed still
+//! exits 0, its box gone already; a `start` stopped before it printed the box's name removes the
+//! box, 130/143). A `PROPEL_BOX_CACHE_MAX` that isn't a size is refused up front (14), like a
+//! bad flag.
 //!
 //! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
@@ -210,7 +213,7 @@ impl<'c> Session<'c> {
         if let Some(n) = &self.built.as_ref().expect("built").bake_note {
             ui.status(n);
         }
-        let mut build_time = self.build(ui)?;
+        let mut build_time = self.build_uploaded(ui)?;
         let mut inst = self.spawn(ui);
         if inst.as_ref().is_err_and(snapshot_gone) {
             // Another run removed it between our build and our spawn: once more, uploads too (a
@@ -223,7 +226,7 @@ impl<'c> Session<'c> {
                 o.remove("snapshot");
             }
             self.upload(ui)?;
-            build_time = self.build(ui)?;
+            build_time = self.build_uploaded(ui)?;
             inst = self.spawn(ui).map_err(removed_again);
         }
         let (inst, restore) = inst?;
@@ -265,6 +268,22 @@ impl<'c> Session<'c> {
             ui.status(&format!("Uploaded {}", units::human_bytes(sent)));
         }
         Ok(())
+    }
+
+    /// [`Session::build`] once its inputs are uploaded. One a prune swept before the build used
+    /// it (the build's `invalid_argument`: `blob sha256:… was not uploaded`) is uploaded again,
+    /// and the build sent once more.
+    fn build_uploaded(&mut self, ui: &mut Ui) -> Result<Duration> {
+        match self.build(ui) {
+            Err(e) if upload_swept(&e) => {
+                ui.status(
+                    "An upload was swept before the build used it (another run's prune); uploading again",
+                );
+                self.upload(ui)?;
+                self.build(ui)
+            }
+            r => r,
+        }
     }
 
     /// Builds (or finds) the snapshot of `self.built`: how long it took.
@@ -366,6 +385,10 @@ impl<'c> Session<'c> {
         if !tally.removed.is_empty() {
             ui.status(&tally.line());
             self.summary["pruned"] = json!(tally.removed);
+            self.summary["swept_bytes"] = json!(tally.swept_bytes);
+        }
+        for w in &tally.warnings {
+            ui.warning(w);
         }
         if let Some(e) = error.filter(|e| e.code != code::CANCELLED) {
             ui.warning(&format!("Couldn't tidy the box snapshots: {}", e.message));
@@ -457,6 +480,12 @@ impl<'c> Session<'c> {
             }
         }
     }
+}
+
+/// A build's refusal of an input blob the runtime no longer has (a prune swept it after it was
+/// uploaded or checked): `invalid_argument`, `… blob sha256:… was not uploaded …`.
+fn upload_swept(e: &Error) -> bool {
+    e.code == code::INVALID_ARGUMENT && e.message.contains("was not uploaded")
 }
 
 /// A spawn's `not_found` for its snapshot (not for the request's own route).

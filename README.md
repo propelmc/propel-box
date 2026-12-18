@@ -39,11 +39,13 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 - **Room:** a build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB
   server at a time); a smaller `--mem` fits more at once.
 - **Old snapshots go by themselves:** after each `run` and `start`, box snapshots that can never
-  be restored here again are removed, then the least recently used while they take
-  more than 10 GiB of disk (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number is MiB; `0`: no limit).
-  Never one in use, the one the run used, or another tool's; the budget never takes one created
-  or used in the last 10 minutes. The budget counts box snapshots' own disk; server images and
-  uploads are freed by `propel box prune`.
+  be restored here again are removed, then the least recently used (last restored from, else
+  built) while they take more than 10 GiB of disk (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number
+  is MiB; `0`: no limit). Never one in use, the one the run used, or another tool's; the budget
+  never takes one created or used in the last 10 minutes. The budget counts box snapshots' own
+  disk; once something went, the runtime also sweeps the server images and uploads nothing uses
+  any more, except what changed in the last 10 minutes (an older runtime, without that grace,
+  leaves them to `propel box prune`).
 
 ## `propel box run [SERVER] [OPTIONS] [-- COMMAND …]`
 
@@ -89,9 +91,10 @@ unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143`
   restored any more).
 - `propel box prune [--keep N] [--max-age DUR] [--all]` removes cached box snapshots (by default
   only those that can't be restored any more; never one in use; `--keep N` keeps the N newest of
-  each server), then sweeps server images and uploads nothing uses (not while the runtime's store
-  stays busy, nor when the sweep would take another tool's snapshot); `propel box prune NAME…`
-  just those, without the sweep.
+  each server), then sweeps server images and uploads nothing uses, however recent (not while
+  the runtime's store stays busy, nor when the sweep would take another tool's snapshot; a box
+  starting meanwhile uploads again what it lost); `propel box prune NAME…` just those, without
+  the sweep.
 - `propel box --doctor [--json]`: the checks `propel doctor` shows for Propel Box.
 
 ## Development

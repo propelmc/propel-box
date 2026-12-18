@@ -96,7 +96,9 @@ pub struct ExecRequest {
 /// stale snapshot (they may be someone else's), so the engine sweeps only what nothing uses
 /// (unreferenced blobs and images, leftovers, broken snapshots). `expired`/`stale: false` say the
 /// same to a daemon older than `keep_*`. A `dry_run` first shows whether that would touch a
-/// snapshot that isn't Propel Box's (`commands::cache`).
+/// snapshot that isn't Propel Box's (`commands::cache`). `grace_s` keeps unreferenced files
+/// changed that recently; only a runtime with `snapshots.prune_grace` knows the field (an older
+/// one refuses it), so it is sent only to one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PruneRequest {
     pub keep_expired: bool,
@@ -104,6 +106,8 @@ pub struct PruneRequest {
     pub expired: bool,
     pub stale: bool,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grace_s: Option<u64>,
 }
 
 /// `{"server": {type, version, build}}` of a snapshot's `guest`.
@@ -131,6 +135,9 @@ pub struct Snapshot {
     pub name: Option<String>,
     pub state: Option<String>,
     pub created_at: Option<String>,
+    /// When an instance restored from it last came up (a spawn or reset once ready); absent when
+    /// none has, and on runtimes older than the field.
+    pub last_restored_at: Option<String>,
     pub expires_at: Option<String>,
     pub max_age_s: Option<u64>,
     pub guest: Guest,
@@ -463,6 +470,15 @@ mod tests {
             "its directory, not the hot file, while the disk tier is pending"
         );
         assert!(!s.dead());
+        assert_eq!(s.last_restored_at, None, "never restored from");
+        let used: Snapshot = serde_json::from_value(serde_json::json!({
+            "id": "snp_1", "last_restored_at": "2026-12-18T10:00:00.000000001Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            used.last_restored_at.as_deref(),
+            Some("2026-12-18T10:00:00.000000001Z")
+        );
     }
 
     #[test]
