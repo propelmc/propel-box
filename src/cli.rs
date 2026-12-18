@@ -501,6 +501,10 @@ mod tests {
         assert!(help.contains("onEnable() once"));
         assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
         assert!(help.contains("smaller --mem") && help.contains("PROPEL_BOX_CACHE_MAX"));
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cache = crate::commands::cache::GRACE.as_secs() / 60;
+        assert!(flat.contains(&format!("in the last {cache} minutes")), "{flat}");
+        assert!(flat.contains(&format!("default {}GiB", crate::commands::cache::CACHE_MAX >> 30)));
         let prune = Cli::command()
             .find_subcommand_mut("prune")
             .unwrap()
