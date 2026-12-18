@@ -23,14 +23,10 @@ Plugins load and run onEnable() once, when the snapshot is built, not on every r
 Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
 state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
 generator) is the same in every restore.
---replay-random renews neither, for repros that need every restore to draw the same numbers: the
-JVM's generators (Random, Math.random(), ThreadLocalRandom, SecureRandom's DRBG, entity UUIDs,
-the worlds') go on from the snapshot's state, also after 'propel box reset'. The server's ticks
-draw from them too, so what a command gets depends on how many ran since the restore: for
-commands to line up, freeze the game in the snapshot (a recipe's warmup \"tick freeze\"). Not
-replayed: a generator made after the restore without a seed (it is seeded from the clock), and
-the kernel's (/dev/urandom, UUID.randomUUID(), Java's default SecureRandom), which the VM reseeds
-by itself.
+--replay-random keeps the JVM's random state from the snapshot instead (also after 'propel box
+reset'), so every restore draws the same numbers. The server's ticks draw too: for commands to
+line up, freeze the game in the snapshot (a recipe's warmup \"tick freeze\"). A new Random() made
+after the restore, and the kernel's generator, stay fresh (README: Randomness).
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
 A build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB server at a
 time); a smaller --mem fits more at once.
@@ -144,7 +140,7 @@ pub struct ServerArgs {
     /// Go on when a plugin fails to load or enable
     #[arg(long)]
     pub allow_plugin_errors: bool,
-    /// Restore with the snapshot's random state, the same in every restore (see below)
+    /// Keep the snapshot's random state, so every restore draws the same numbers (see below)
     #[arg(long)]
     pub replay_random: bool,
 }
@@ -512,7 +508,20 @@ mod tests {
             .to_string();
         assert!(help.contains("onEnable() once"));
         assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
-        assert!(help.contains("--replay-random renews neither"), "{help}");
+        // The README says the same at length.
+        let readme = include_str!("../README.md").replace('`', "");
+        let readme = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for both in [
+            "--replay-random keeps the JVM's random state from the snapshot instead",
+            "propel box reset",
+            "so every restore draws the same numbers",
+            "for commands to line up, freeze the game in the snapshot",
+            "tick freeze",
+            "A new Random() made after the restore",
+        ] {
+            assert!(flat.contains(both) && readme.contains(both), "{both}");
+        }
         assert!(help.contains("smaller --mem") && help.contains("PROPEL_BOX_CACHE_MAX"));
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
         let cache = crate::commands::cache::GRACE.as_secs() / 60;

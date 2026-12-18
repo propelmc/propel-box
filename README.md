@@ -25,14 +25,15 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 - **Randomness:** each restore gets fresh random numbers by default (the runtime renews the
   kernel's and the JVM's random state), but anything drawn before the snapshot (in `onEnable()`,
   at startup, or from a seeded generator) is the same in every restore.
-  `--replay-random` renews neither, for repros that need every restore to draw the same numbers:
-  the JVM's generators (`Random`, `Math.random()`, `ThreadLocalRandom`, `SecureRandom`'s DRBG,
-  entity UUIDs, the worlds') go on from the snapshot's state, also after `propel box reset`. The
-  server's ticks draw from them too, so what a command gets depends on how many ran since the
-  restore: for commands to line up, freeze the game in the snapshot (in a recipe's
-  `[snapshot]`, `warmup = [{ line = "tick freeze", expect = "frozen" }]`). Not replayed: a generator made after
-  the restore without a seed (it is seeded from the clock), and the kernel's (`/dev/urandom`,
-  `UUID.randomUUID()`, Java's default `SecureRandom`), which the VM reseeds by itself.
+  `--replay-random` keeps the JVM's random state from the snapshot instead (also after
+  `propel box reset`), so every restore draws the same numbers: `Random`, `Math.random()`,
+  `ThreadLocalRandom`, `SecureRandom`'s DRBG, entity UUIDs and each world's generator go on from
+  where the snapshot left them. The server's ticks draw too, so what a command gets depends on how
+  many ran since the restore: for commands to line up, freeze the game in the snapshot (in a
+  recipe's `[snapshot]`: `warmup = [{ line = "tick freeze", expect = "frozen" }]`). A
+  `new Random()` made after the restore (it mixes in the clock), and the kernel's generator
+  (`/dev/urandom`, `UUID.randomUUID()`, Java's default `SecureRandom`), which the VM normally
+  reseeds by itself, stay fresh.
 - **`propel dev` or `propel box`:** iterating on a plugin, with live reload, is `propel dev`;
   repeatable runs, CI and repros are `propel box`.
 - **Room:** a build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB
@@ -65,7 +66,7 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--label NAME` | the server's name |
 | `--wait-capacity DUR` | how long to wait for room to build the snapshot, and again to start the server (default `60s`; `0` fails at once) |
 | `--allow-plugin-errors` | go on when a plugin fails to load or enable |
-| `--replay-random` | restore with the snapshot's random state, the same in every restore (see **Randomness**) |
+| `--replay-random` | keep the snapshot's random state, so every restore draws the same numbers (see **Randomness**) |
 | `--json` | one JSON object on stdout (on stderr when a `COMMAND` owns stdout) |
 
 With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. The server is

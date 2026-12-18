@@ -19,9 +19,9 @@
 //!
 //! **`--replay-random`** restores with `inject_entropy: false`: the runtime renews neither the
 //! kernel's nor the JVM's random state, so the JVM's generators go on from the snapshot's (a
-//! `reset` keeps that). It needs `guest.renew_entropy` (a runtime whose restores renew it, so the
-//! flag means what it says), checked before anything is built (13 otherwise); the snapshot is the
-//! same either way.
+//! `reset` keeps that; `replay_random` in `--json`). Only a runtime whose restores renew it can
+//! take the flag ([`crate::client::REPLAY_RANDOM`]), checked before anything is built (13
+//! otherwise); the snapshot is the same either way.
 //!
 //! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
 //! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
@@ -69,7 +69,6 @@ pub struct Plan {
     pub wait_capacity: Duration,
     pub keep_on_fail: bool,
     pub allow_plugin_errors: bool,
-    /// `--replay-random`: restore without renewing the random state (`inject_entropy: false`).
     pub replay_random: bool,
     /// The box snapshots' disk budget (`PROPEL_BOX_CACHE_MAX`; `0`: none).
     pub cache_max: u64,
@@ -164,6 +163,7 @@ struct Session<'c> {
 
 impl<'c> Session<'c> {
     fn new(out: &'c Out<'c>, plan: Plan) -> Session<'c> {
+        let summary = json!({ "replay_random": plan.replay_random });
         Session {
             out,
             plan,
@@ -173,7 +173,7 @@ impl<'c> Session<'c> {
             instance_name: None,
             instance: None,
             broken: false,
-            summary: json!({}),
+            summary,
         }
     }
 
@@ -197,13 +197,13 @@ impl<'c> Session<'c> {
         self.client = Some(self.out.connect(ui)?);
         let client = self.client();
         if !built.inputs.is_empty() {
-            client.require(crate::client::BLOBS, "local plugins, files or worlds")?;
+            client.require(crate::client::LOCAL_INPUTS)?;
         }
         if self.plan.meta.is_some() {
-            client.require(crate::client::METADATA, "--meta")?;
+            client.require(crate::client::META)?;
         }
         if self.plan.replay_random {
-            client.require(crate::client::RENEW_ENTROPY, "--replay-random")?;
+            client.require(crate::client::REPLAY_RANDOM)?;
         }
         self.built = Some(built);
         self.upload(ui)?;

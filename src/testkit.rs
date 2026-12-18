@@ -40,6 +40,11 @@ pub const FEATURES: [&str; 4] = [
     "plugins.resolve",
 ];
 
+/// [`FEATURES`] without `feature`.
+pub fn features_without(feature: &str) -> Vec<&'static str> {
+    FEATURES.into_iter().filter(|f| *f != feature).collect()
+}
+
 /// `connect --json`'s answer.
 pub fn connect_json(endpoint: &str, token_file: Option<&str>, running: bool) -> String {
     connect_json_with(endpoint, token_file, running, &FEATURES)

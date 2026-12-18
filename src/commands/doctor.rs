@@ -13,12 +13,6 @@ use crate::error::Result;
 use crate::ui::{FAIL, OK, WARN};
 use serde::Serialize;
 
-/// The runtime features only a flag needs, and the flag.
-const OPTIONAL: [(&str, &str); 2] = [
-    (crate::client::METADATA, "--meta"),
-    (crate::client::RENEW_ENTROPY, "--replay-random"),
-];
-
 /// How long the health request may wait: with `connect --no-start`'s 7 s, under `propel doctor`'s 10.
 const HEALTH_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -150,18 +144,18 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                     ));
                     let f = h.features;
                     let has = |x: &str| f.iter().any(|y| y == x);
-                    // What only a flag needs: missing, it is a warning naming the flags.
-                    let lacking: Vec<&str> = OPTIONAL
+                    let lacking: Vec<&str> = crate::client::FLAG_NEEDS
                         .iter()
-                        .filter(|(feature, _)| !has(feature))
-                        .map(|(_, flag)| *flag)
+                        .filter(|n| !has(n.feature))
+                        .map(|n| n.what)
                         .collect();
-                    let c = if !has(crate::client::BLOBS) {
+                    let inputs = crate::client::LOCAL_INPUTS;
+                    let c = if !has(inputs.feature) {
                         let mut c = check(
                             "box.features",
                             "Runtime features",
                             "fail",
-                            "This runtime can't take local plugins, files or worlds",
+                            format!("This runtime can't take {}", inputs.what),
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
@@ -170,11 +164,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                             "box.features",
                             "Runtime features",
                             "warn",
-                            format!(
-                                "{} need{} a newer runtime",
-                                lacking.join(" and "),
-                                if lacking.len() == 1 { "s" } else { "" }
-                            ),
+                            format!("This runtime can't take {}", lacking.join(" or ")),
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
@@ -316,13 +306,16 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             v["checks"][2]["summary"],
-            "--meta and --replay-random need a newer runtime"
+            "This runtime can't take --meta or --replay-random"
         );
         t.engine.set_features(&["blobs", "instances.metadata"]);
         let (code, out, _) = t.run(&["--doctor", "--json"]);
         assert_eq!(code, 0);
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["checks"][2]["summary"], "--replay-random needs a newer runtime");
+        assert_eq!(
+            v["checks"][2]["summary"],
+            "This runtime can't take --replay-random"
+        );
 
         t.engine
             .script("GET /v1/health", Reply::raw(200, "{}").without_api());
