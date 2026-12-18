@@ -576,3 +576,15 @@ fn a_windows_command_is_found_through_pathext() {
     ctx.os = Os::Linux;
     assert_eq!(program(&ctx, "npm"), std::path::PathBuf::from("npm"));
 }
+
+#[test]
+fn a_server_that_vanishes_is_a_crash() {
+    let t = TestEnv::new();
+    t.engine.script(
+        "GET /v1/instances/",
+        Reply::status(404, "not_found", "no instance"),
+    );
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 11, "{err}");
+    assert!(err.contains("The server is gone"), "{err}");
+}

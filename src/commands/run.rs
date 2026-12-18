@@ -265,7 +265,7 @@ impl<'c> Session<'c> {
             None,
         );
         self.instance = Some(inst);
-        self.check_plugins(ui)
+        self.check_plugins(ui).map_err(gone)
     }
 
     /// A build error: a plugin failure when its log tail says so.
@@ -341,6 +341,20 @@ impl<'c> Session<'c> {
     }
 }
 
+/// Our own server answering `not_found` mid-run: it exited (the runtime forgets an exited
+/// instance's log), which is a crash, not a configuration problem.
+fn gone(e: Error) -> Error {
+    if e.code != code::NOT_FOUND {
+        return e;
+    }
+    let mut g = Error::new(
+        code::GUEST_CRASHED,
+        "The server is gone (it exited or was stopped)",
+    );
+    g.details = e.details;
+    g
+}
+
 /// A plugin failure: the failing lines, then the log's tail; `details.lines` the failing lines.
 fn plugin_failure(message: &str, found: Vec<String>, tail: Vec<String>) -> Error {
     let mut e = Error::new(code::PLUGIN_FAILED, message)
@@ -376,7 +390,7 @@ pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
     s.summary["execs"] = json!([]);
     let result = s
         .up(&mut ui)
-        .and_then(|()| work(&mut s, &mut ui, &steps, &args.command));
+        .and_then(|()| work(&mut s, &mut ui, &steps, &args.command).map_err(gone));
     let (result, failed) = outcome(out.ctx, result);
     s.cleanup(&mut ui, failed);
     ui.end_view();

@@ -220,14 +220,15 @@ impl Instance {
         matches!(self.state.as_str(), "ready" | "starting")
     }
 
-    /// The game port's address for clients (`127.0.0.1:<port>`): its `host`, else `direct`.
+    /// The game port's address for clients: its `host` (`127.0.0.1:<port>`). Never `direct`, the
+    /// guest itself, which only the runtime's own host (inside the VM on macOS) can reach.
     pub fn address(&self) -> Option<&str> {
         let game = self
             .ports
             .iter()
             .find(|p| p.role.as_deref() == Some("game"))
             .or_else(|| self.ports.first())?;
-        game.host.as_deref().or(game.direct.as_deref())
+        game.host.as_deref()
     }
 
     /// What people call it: its name, else its id.
@@ -427,7 +428,9 @@ mod tests {
             direct: Some("10.201.0.2:8123".into()),
             ..Port::default()
         });
-        assert_eq!(i.address(), Some("10.201.0.2:8123"));
+        assert_eq!(i.address(), None, "direct is never handed out");
+        i.ports[0].host = Some("127.0.0.1:25601".into());
+        assert_eq!(i.address(), Some("127.0.0.1:25601"));
         i.name = Some("n".into());
         assert_eq!(i.handle(), "n");
     }
