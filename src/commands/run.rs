@@ -7,7 +7,8 @@
 //! phases' messages under the spinner, keepalives never) → restore (`POST /v1/instances`, named
 //! before it is sent, so a cancelled spawn can still be removed) → scan the log for plugin
 //! failures ([`crate::logscan`]) → work → clean up → retention. A spawn answered `not_found` for
-//! the snapshot just built (another run's retention removed it in between) builds it again, once.
+//! the snapshot just built (another run's cleanup removed it in between) builds it again, once;
+//! twice is a restore failure (11). A busy store is waited for ([`crate::client`]).
 //!
 //! **Waiting for room:** `--wait-capacity` bounds the build's wait and then, afresh, the restore's
 //! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
@@ -26,9 +27,11 @@
 //! command): the server is killed; a `--no-cache` snapshot is removed, and so is one this run built
 //! whose plugins failed (it would fail again; a cached one is never removed). `--keep-on-fail`
 //! leaves both after a failure, for a look. Then retention ([`cache::retain`]) tidies the box
-//! snapshots, keeping the one this run used; not after a stop signal or a runtime that failed the
-//! run, and never failing it (one status line when it removed something, `pruned` in `--json`).
-//! A `PROPEL_BOX_CACHE_MAX` that isn't a size is refused up front (14), like a bad flag.
+//! snapshots, keeping the one this run used; not after a stop signal or when the runtime is down
+//! ([`Error::runtime_down`]). It never fails the run: what it removed is one status line
+//! (`pruned` in `--json`), even when it then stopped; why it stopped a warning, except a stop
+//! signal, which ends it at once and silently. A `PROPEL_BOX_CACHE_MAX` that isn't a size is
+//! refused up front (14), like a bad flag.
 //!
 //! **Exit codes:** 0; the command's own; 10 an `--expect` that didn't match or an `--exec` that
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
@@ -37,7 +40,7 @@
 use super::{Out, cache, instance_json};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
-use crate::client::Client;
+use crate::client::{Client, Removal};
 use crate::error::{Error, Result, code, exit};
 use crate::recipe::{self, Built, Layers, Spec};
 use crate::ui::{self, Ui};
@@ -205,14 +208,27 @@ impl<'c> Session<'c> {
         self.built = Some(built);
         let mut build_time = self.build(ui)?;
         let mut inst = self.spawn(ui);
-        if let Err(e) = &inst
-            && e.code == code::NOT_FOUND
-            && e.kind() == Some("snapshot")
-        {
-            // Another run's retention removed it between our build and our spawn: once more.
+        if inst.as_ref().is_err_and(snapshot_gone) {
+            // Another run's cleanup removed it between our build and our spawn: once more.
             ui.status("The snapshot was removed meanwhile (another run's cleanup); building it again");
+            self.snapshot = None;
+            if let Some(o) = self.summary.as_object_mut() {
+                o.remove("snapshot");
+            }
             build_time = self.build(ui)?;
-            inst = self.spawn(ui);
+            inst = self.spawn(ui).map_err(|e| {
+                if !snapshot_gone(&e) {
+                    return e;
+                }
+                Error::new(
+                    code::RESTORE_FAILED,
+                    "The snapshot was removed again before the server could start from it",
+                )
+                .with_hint(
+                    "Other runs' cleanup keeps removing it: raise PROPEL_BOX_CACHE_MAX, or run fewer boxes at once",
+                )
+                .with_details(*e.details)
+            });
         }
         let (inst, restore) = inst?;
         self.summary["instance"] = instance_json(&inst);
@@ -284,14 +300,15 @@ impl<'c> Session<'c> {
             metadata: self.plan.meta.clone(),
         });
         sp.finish();
+        // Not `Error::runtime_down`: this asks whether an answer came at all. A refused spawn
+        // (a 401 or another API included) leaves nothing behind, and the name may be someone
+        // else's live instance; one cut short, lost or not understood may have started.
         if let Err(e) = &inst
             && !matches!(
                 e.code.as_str(),
                 code::CANCELLED | code::DAEMON_UNREACHABLE | code::INTERNAL
             )
         {
-            // The engine answered: a refused spawn leaves nothing behind, and the name may be
-            // someone else's live instance.
             self.instance_name = None;
         }
         let wait = self.plan.wait_capacity;
@@ -312,32 +329,28 @@ impl<'c> Session<'c> {
     }
 
     /// Retention ([`cache::retain`]), once this run is cleaned up, unless a stop signal ended it
-    /// (it exits at once; the next run catches up) or the runtime failed it (unreachable,
-    /// incompatible: nothing to tidy, and cleaning up waits on calm requests). Never fails the
-    /// run: a warning.
+    /// (it exits at once; the next run catches up) or the runtime is down (nothing to tidy).
+    /// Its requests are brisk: a stop cuts them short, and a hung runtime can't hold the exit.
+    /// Never fails the run: what it removed, then a warning why it stopped (none for a stop).
     fn retain(&mut self, ui: &mut Ui, result: &Result<u8>) {
         let Some(client) = &self.client else { return };
-        let runtime_failed = result.as_ref().is_err_and(|e| {
-            matches!(
-                e.code.as_str(),
-                code::DAEMON_UNREACHABLE | code::UNAUTHORIZED | code::VERSION_MISMATCH
-            )
-        });
-        if self.out.ctx.stopped().is_some() || runtime_failed {
+        let ctx = self.out.ctx;
+        if ctx.stopped().is_some() || result.as_ref().is_err_and(Error::runtime_down) {
             return;
         }
+        client.brisk();
         let used = self.snapshot.as_ref().map(|s| s.id.as_str());
-        match cache::retain(client, self.out.ctx, self.plan.cache_max, used) {
-            Ok(r) if r.removed.is_empty() => {}
-            Ok(r) => {
-                ui.status(&format!(
-                    "Removed {} old box snapshot(s), {} of disk",
-                    r.removed.len(),
-                    units::human_bytes(r.disk_bytes)
-                ));
-                self.summary["pruned"] = json!(r.removed);
-            }
-            Err(e) => ui.warning(&format!("Couldn't tidy the box snapshots: {}", e.message)),
+        let (tally, error) = cache::retain(client, ctx, self.plan.cache_max, used);
+        if !tally.removed.is_empty() {
+            ui.status(&format!(
+                "Removed {} old box snapshot(s), {} of disk",
+                tally.removed.len(),
+                units::human_bytes(tally.disk_bytes)
+            ));
+            self.summary["pruned"] = json!(tally.removed);
+        }
+        if let Some(e) = error.filter(|e| e.code != code::CANCELLED) {
+            ui.warning(&format!("Couldn't tidy the box snapshots: {}", e.message));
         }
     }
 
@@ -417,13 +430,20 @@ impl<'c> Session<'c> {
         }
         // A broken snapshot goes only when this run built it: a cached one may be another run's.
         let remove = |s: &Snapshot| self.plan.layers.no_cache || (self.broken && !s.cached);
-        if let Some(s) = self.snapshot.as_ref().filter(|s| remove(s))
-            && let Err(e) =
-                client.remove_snapshot(&s.id, self.plan.layers.no_cache, crate::client::STORE_WAIT)
-        {
-            ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
+        if let Some(s) = self.snapshot.as_ref().filter(|s| remove(s)) {
+            match client.remove_snapshot(&s.id, self.plan.layers.no_cache) {
+                Ok(Removal::Removed | Removal::Gone) => {}
+                Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => {
+                    ui.warning(&format!("Couldn't remove snapshot {}: {}", s.id, e.message));
+                }
+            }
         }
     }
+}
+
+/// A spawn's `not_found` for its snapshot (not for the request's own route).
+fn snapshot_gone(e: &Error) -> bool {
+    e.code == code::NOT_FOUND && e.kind() == Some("snapshot")
 }
 
 /// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc).
@@ -861,12 +881,11 @@ pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
     let (result, failed) = outcome(out.ctx, s.up(&mut ui).map(|()| exit::PASS));
     if result.is_err() {
         s.cleanup(&mut ui, failed);
-    }
-    s.retain(&mut ui, &result);
-    if result.is_err() {
+        s.retain(&mut ui, &result);
         ui.end_view();
         return result;
     }
+    s.retain(&mut ui, &result);
     let inst = s.instance.clone().expect("spawned");
     let name = inst.handle().to_owned();
     let addr = inst.address().unwrap_or("").to_owned();

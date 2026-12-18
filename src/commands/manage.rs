@@ -121,7 +121,7 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
         }
         // A --no-cache box's snapshot goes with it.
         if i.snapshot_name.as_deref().is_some_and(crate::recipe::is_tmp_name) {
-            let _ = client.remove_snapshot(&i.snapshot, true, crate::client::STORE_WAIT);
+            let _ = client.remove_snapshot(&i.snapshot, true);
         }
         ui.success(&format!("Stopped {}", i.handle()), None);
         stopped.push(json!({ "id": i.id, "name": i.name }));
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(code, 0);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v, json!({"box": "b9", "lines": ["boot", "restored"], "next": 14}));
-        assert!(t.engine.seen_of("GET /v1/instances/i-9/logs?from=0").len() == 1);
+        assert_eq!(t.engine.seen_of("GET /v1/instances/i-9/logs?from=0").len(), 1);
         let (_, out, _) = t.run(&["logs", "b9", "--json", "--tail", "1"]);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["lines"], json!(["restored"]));

@@ -1,7 +1,8 @@
 //! What Propel Box takes from the machine, injected so tests run in-process against a fake
 //! engine: the environment ([`Env`]), the output sinks and whether they are terminals, the
 //! platform, a process [`Runner`] for the engine's machine CLI (`connect --json`), the signal
-//! flag (`signals.rs`), and how a `-- <COMMAND>`'s stdio is wired.
+//! flag (`signals.rs`), how a `-- <COMMAND>`'s stdio is wired, and how long waits last (the
+//! signal poll, a busy store).
 //!
 //! The environment the front door hands a module (`HANDOFF_VARS` in `propelmc/propel`'s
 //! `dispatch.rs`) is read from [`Env`]: `PROPEL_BIN`, `PROPEL_ENGINE`, `PROPEL_HOME`,
@@ -9,6 +10,7 @@
 //! `PROPEL_API_TOKEN` (with `PROPEL_HOST`: a runtime reached directly, as in CI), `PATH`, and
 //! `NO_COLOR`.
 
+use crate::client::StoreWait;
 use crate::ui::{Sink, Style};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -246,6 +248,8 @@ pub struct Ctx {
     pub inherit_stdio: bool,
     /// How often a blocking wait (an HTTP read, a child) looks at [`Ctx::signal`].
     pub poll: Duration,
+    /// How long requests wait for the runtime's busy store ([`StoreWait::REAL`]; tests: less).
+    pub store_wait: StoreWait,
     /// Where scratch files go (a packed world).
     pub temp: PathBuf,
     pub version: String,
@@ -268,6 +272,7 @@ impl Ctx {
             signal,
             inherit_stdio: true,
             poll: Duration::from_millis(200),
+            store_wait: StoreWait::REAL,
             temp: std::env::temp_dir(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }

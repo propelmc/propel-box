@@ -44,6 +44,7 @@ pub mod code {
     pub const ENV_UNSUPPORTED: &str = "env_unsupported";
     pub const NOT_IMPLEMENTED: &str = "not_implemented";
     pub const BOOT_FAILED: &str = "boot_failed";
+    pub const RESTORE_FAILED: &str = "restore_failed";
     pub const GUEST_CRASHED: &str = "guest_crashed";
     /// Propel Box's own: a plugin failed to load or enable at the snapshot's boot.
     pub const PLUGIN_FAILED: &str = "plugin_failed";
@@ -208,6 +209,23 @@ impl Error {
         self.details.get("kind").and_then(Value::as_str)
     }
 
+    /// The runtime's snapshot store was busy (`in_use` of kind `store`): its lock is try-only, so
+    /// a build, spawn or upload is refused at once while a removal holds it, and a removal while
+    /// any of those runs. Nothing was done: the same request may be sent again.
+    pub fn store_busy(&self) -> bool {
+        self.code == code::IN_USE && self.kind() == Some("store")
+    }
+
+    /// The runtime itself failed: it doesn't answer, refuses our token, or speaks another API. A
+    /// runtime only missing a feature (`version_mismatch` naming `details.feature`) is up.
+    pub fn runtime_down(&self) -> bool {
+        match self.code.as_str() {
+            code::DAEMON_UNREACHABLE | code::UNAUTHORIZED => true,
+            code::VERSION_MISMATCH => self.details.get("feature").is_none(),
+            _ => false,
+        }
+    }
+
     pub fn exit_code(&self) -> u8 {
         self.exit.unwrap_or_else(|| exit_code(&self.code))
     }
@@ -305,6 +323,27 @@ mod tests {
                 .kind(),
             Some("store")
         );
+    }
+
+    #[test]
+    fn store_busy_and_runtime_down() {
+        let busy = Error::new(code::IN_USE, "x").with_details(serde_json::json!({"kind": "store"}));
+        assert!(busy.store_busy() && !busy.runtime_down());
+        let used = Error::new(code::IN_USE, "x").with_details(serde_json::json!({"kind": "snapshot"}));
+        assert!(!used.store_busy());
+        assert!(
+            !Error::invalid("x")
+                .with_details(serde_json::json!({"kind": "store"}))
+                .store_busy()
+        );
+        assert!(Error::unreachable("x").runtime_down());
+        assert!(Error::new(code::UNAUTHORIZED, "x").runtime_down());
+        assert!(Error::new(code::VERSION_MISMATCH, "api 2").runtime_down());
+        let feature = Error::new(code::VERSION_MISMATCH, "no blobs")
+            .with_details(serde_json::json!({"feature": "blobs"}));
+        assert!(!feature.runtime_down(), "a missing feature on a healthy runtime");
+        assert!(!Error::internal("x").runtime_down());
+        assert!(!Error::cancelled(2).runtime_down());
     }
 
     #[test]

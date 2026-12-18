@@ -58,26 +58,38 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     Ok(Duration::from_millis(total))
 }
 
-/// A size in MiB (`tera`: `T` units too), `None` when `s` isn't one.
-fn size_mib(s: &str, tera: bool) -> Option<u64> {
+/// Size units (any case), in MiB.
+const UNITS: &[(&str, u64)] = &[
+    ("", 1),
+    ("m", 1),
+    ("mb", 1),
+    ("mib", 1),
+    ("g", GIB),
+    ("gb", GIB),
+    ("gib", GIB),
+    ("t", TIB),
+    ("tb", TIB),
+    ("tib", TIB),
+];
+const GIB: u64 = 1 << 10;
+const TIB: u64 = 1 << 20;
+
+/// `s` in MiB: an integer and a unit no larger than `largest` MiB; `None` when it isn't one.
+fn size_mib(s: &str, largest: u64) -> Option<u64> {
     let t = s.trim();
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
         return None;
     }
     let n: u64 = t[..digits].parse().ok()?;
-    let factor = match t[digits..].to_ascii_lowercase().as_str() {
-        "" | "m" | "mb" | "mib" => 1,
-        "g" | "gb" | "gib" => 1024,
-        "t" | "tb" | "tib" if tera => 1024 * 1024,
-        _ => return None,
-    };
-    n.checked_mul(factor)
+    let unit = t[digits..].to_ascii_lowercase();
+    let (_, factor) = UNITS.iter().find(|(u, f)| *u == unit && *f <= largest)?;
+    n.checked_mul(*factor)
 }
 
 /// `s` as MiB.
 pub fn parse_mib(s: &str) -> Result<u32> {
-    size_mib(s, false)
+    size_mib(s, GIB)
         .and_then(|v| u32::try_from(v).ok())
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::invalid(format!("{s:?} is not a memory size (e.g. 2048, 2048M, 4G)")))
@@ -85,7 +97,7 @@ pub fn parse_mib(s: &str) -> Result<u32> {
 
 /// `s` as bytes; `0` is fine.
 pub fn parse_bytes(s: &str) -> Result<u64> {
-    size_mib(s, true)
+    size_mib(s, TIB)
         .and_then(|v| v.checked_mul(1 << 20))
         .ok_or_else(|| Error::invalid(format!("{s:?} is not a size (e.g. 10GiB, 512M, 0)")))
 }

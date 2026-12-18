@@ -148,24 +148,19 @@ impl Snapshot {
         self.eligible && self.state.as_deref().is_none_or(|s| s == "ready")
     }
 
-    /// Whether it can never be restored on this host: not `ready`, or ineligible for good
-    /// (expired, its memory or an image lost, built for this host's old kernel or CPU). One that
-    /// may come back stays: the host's fingerprint unknown for now (`host_unknown`), built for
-    /// the other backend (`fingerprint.vmm.name`) or another object store, or for a newer Propel
-    /// (`unsupported`).
+    /// Whether it can never be restored on this host again ("dead"): ineligible, and either a
+    /// broken listing (no reasons), expired or its memory lost (whatever else is wrong), or every
+    /// reason one that never comes back ([`IneligibleReason::permanent`]). One that may come back
+    /// stays: the host's fingerprint unknown for now (`host_unknown`), built for the other backend
+    /// or another object store, a durable volume that moved on, for a newer Propel
+    /// (`unsupported`), or for a reason this build doesn't know.
     pub fn dead(&self) -> bool {
-        if self.state.as_deref().is_some_and(|s| s != "ready") {
-            return true;
-        }
+        let r = &self.ineligible_reasons;
         !self.eligible
-            && !self.ineligible_reasons.iter().any(|r| {
-                matches!(r.kind.as_str(), "host_unknown" | "unsupported")
-                    || (r.kind == "mismatch"
-                        && matches!(
-                            r.field.as_str(),
-                            "fingerprint.vmm.name" | "artifacts.mem.tiers.remote.store"
-                        ))
-            })
+            && (r.is_empty()
+                || r.iter()
+                    .any(|r| matches!(r.kind.as_str(), "expired" | "memory_lost"))
+                || r.iter().all(IneligibleReason::permanent))
     }
 
     /// The disk its removal frees: its disk tier (compressed memory) and vmstate; without a
@@ -231,11 +226,32 @@ pub struct FileSize {
     pub bytes: u64,
 }
 
+/// Why a snapshot isn't restorable here (`docs/api-v1.md` "IneligibleReason").
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct IneligibleReason {
     pub field: String,
     pub kind: String,
+}
+
+impl IneligibleReason {
+    /// A reason that never goes away on this host (the engine's `eligibility.rs`): not `ready`
+    /// (`invalid`), expired, its memory or a drive image lost or resized, or built for another
+    /// kernel, CPU, VMM build or runtime assets. A `mismatch` that can come back isn't: the
+    /// other backend (`fingerprint.vmm.name`, gVisor or Firecracker), an object store this
+    /// daemon may be given (`artifacts.mem.tiers.remote.store`), a durable volume's generation
+    /// (`fingerprint.disk_generation`, free again once its lease ends). Nor is `host_unknown`,
+    /// `unsupported` (a newer Propel restores it) or a kind this build doesn't know.
+    pub fn permanent(&self) -> bool {
+        match self.kind.as_str() {
+            "not_ready" | "expired" | "memory_lost" | "image_missing" | "image_size_mismatch" => true,
+            "mismatch" => !matches!(
+                self.field.as_str(),
+                "fingerprint.vmm.name" | "artifacts.mem.tiers.remote.store" | "fingerprint.disk_generation"
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// One line of a streamed build (`BuildEvent`).
@@ -459,27 +475,49 @@ mod tests {
             .unwrap()
         };
         let r = |field: &str, kind: &str| serde_json::json!({"field": field, "kind": kind});
+        let dead = |reasons: &[serde_json::Value]| snap(false, serde_json::json!(reasons)).dead();
         assert!(!snap(true, serde_json::json!([])).dead());
-        assert!(snap(false, serde_json::json!([])).dead());
-        assert!(snap(false, serde_json::json!([r("expires_at", "expired")])).dead());
-        assert!(
-            snap(
-                false,
-                serde_json::json!([r("fingerprint.host_kernel.release", "mismatch")])
-            )
-            .dead()
-        );
-        for keep in [
-            r("fingerprint", "host_unknown"),
+        assert!(dead(&[]), "a broken listing");
+        for gone in [
+            r("state", "not_ready"),
+            r("expires_at", "expired"),
+            r("artifacts.mem.tiers", "memory_lost"),
+            r("artifacts.images[0].path", "image_missing"),
+            r("artifacts.images[1].path", "image_size_mismatch"),
+            r("fingerprint.host_kernel.release", "mismatch"),
+            r("fingerprint.cpu_fingerprint", "mismatch"),
+            r("fingerprint.vmm.version", "mismatch"),
+        ] {
+            assert!(dead(std::slice::from_ref(&gone)), "{gone}");
+        }
+        for back in [
+            r("host", "host_unknown"),
             r("fingerprint.vmm.name", "mismatch"),
             r("artifacts.mem.tiers.remote.store", "mismatch"),
+            r("fingerprint.disk_generation", "mismatch"),
             r("fingerprint.disk_mode", "unsupported"),
+            r("state", "unsupported"),
+            r("somewhere", "a_kind_from_a_newer_engine"),
         ] {
-            assert!(!snap(false, serde_json::json!([r("expires_at", "expired"), keep])).dead());
+            assert!(!dead(std::slice::from_ref(&back)), "{back}");
+            assert!(
+                !dead(&[r("fingerprint.arch", "mismatch"), back.clone()]),
+                "one reason that may come back keeps it: {back}"
+            );
         }
-        let mut broken = snap(true, serde_json::json!([]));
-        broken.state = Some("broken".into());
-        assert!(broken.dead());
+        // Expired or its memory lost: gone whatever else is wrong.
+        assert!(dead(&[
+            r("expires_at", "expired"),
+            r("fingerprint.vmm.name", "mismatch")
+        ]));
+        assert!(dead(&[
+            r("host", "host_unknown"),
+            r("artifacts.mem.tiers", "memory_lost")
+        ]));
+        // A state the engine doesn't know is `unsupported`, not a shortcut to dead.
+        let mut newer = snap(false, serde_json::json!([r("state", "unsupported")]));
+        newer.state = Some("sealed".into());
+        assert!(!newer.dead());
     }
 
     #[test]

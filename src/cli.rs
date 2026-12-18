@@ -24,7 +24,17 @@ Each restore gets fresh random numbers (the runtime renews the kernel's and the 
 state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
 generator) is the same in every restore.
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
-A 6 GiB runtime builds one 2 GiB server at a time; with --mem 1G, two.";
+A build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB server at a
+time); a smaller --mem fits more at once.
+Afterwards, box snapshots that can't be restored any more go, then the least recently used while
+they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB; 0: no limit), never one created
+or used in the last 10 minutes. The budget counts box snapshots' own disk; server images and
+uploads are freed by 'propel box prune'.";
+
+/// `prune --help`'s note.
+pub const PRUNE_NOTE: &str = "\
+Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not
+after NAME…), the runtime sweeps server images and uploads nothing uses any more.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -70,6 +80,7 @@ pub enum Command {
     /// List running boxes and cached box snapshots
     Ls,
     /// Remove cached box snapshots
+    #[command(after_help = PRUNE_NOTE)]
     Prune(PruneArgs),
 }
 
@@ -207,7 +218,7 @@ pub struct PruneArgs {
     /// Keep the N newest usable box snapshots of each server
     #[arg(long, value_name = "N")]
     pub keep: Option<usize>,
-    /// Remove box snapshots older than this (default: only expired ones)
+    /// Also remove box snapshots older than this (default: only those that can't be restored any more)
     #[arg(long, value_name = "DURATION")]
     pub max_age: Option<String>,
     /// Remove every box snapshot not in use
@@ -489,7 +500,17 @@ mod tests {
             .to_string();
         assert!(help.contains("onEnable() once"));
         assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
-        assert!(help.contains("--mem 1G"));
+        assert!(help.contains("smaller --mem") && help.contains("PROPEL_BOX_CACHE_MAX"));
+        let prune = Cli::command()
+            .find_subcommand_mut("prune")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let prune = prune.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            prune.contains("can't be restored any more") && prune.contains("sweeps"),
+            "{prune}"
+        );
     }
 
     #[test]

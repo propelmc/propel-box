@@ -27,12 +27,13 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   at startup, or from a seeded generator) is the same in every restore.
 - **`propel dev` or `propel box`:** iterating on a plugin, with live reload, is `propel dev`;
   repeatable runs, CI and repros are `propel box`.
-- **Room:** a build needs more RAM than the server it snapshots: a 6 GiB runtime builds one 2 GiB
-  server at a time, or two with `--mem 1G`.
+- **Room:** a build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB
+  server at a time); a smaller `--mem` fits more at once.
 - **Old snapshots go by themselves:** after each `run` and `start`, box snapshots that can never
-  be restored here again are removed, then the oldest while they take more than 10 GiB of disk
-  (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number is MiB; `0`: no limit). Never one in use, never
-  another tool's.
+  be restored here again are removed, then the least recently used while they take
+  more than 10 GiB of disk (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number is MiB; `0`: no limit).
+  Never one in use, one created or used in the last 10 minutes, or another tool's. The budget
+  counts box snapshots' own disk; server images and uploads are freed by `propel box prune`.
 
 ## `propel box run [SERVER] [OPTIONS] [-- COMMAND …]`
 
@@ -71,9 +72,13 @@ unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143`
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`, `reset BOX`, `stop BOX | --all`.
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.
-- `propel box ls`: boxes (exited ones too) and cached snapshots, with the disk each takes.
-- `propel box prune [--keep N] [--max-age DUR] [--all]` removes cached box snapshots (never one in
-  use; `--keep N` keeps the N newest of each server); `propel box prune NAME…` just those.
+- `propel box ls`: boxes (exited ones too) and cached snapshots, with the disk each takes and
+  whether it is `ready`, `in use`, `not here` (built for another host or backend; it may come
+  back) or `unusable` (it can't be restored any more).
+- `propel box prune [--keep N] [--max-age DUR] [--all]` removes cached box snapshots (by default
+  only those that can't be restored any more; never one in use; `--keep N` keeps the N newest of
+  each server), then sweeps server images and uploads nothing uses; `propel box prune NAME…` just
+  those, without the sweep.
 - `propel box --doctor [--json]`: the checks `propel doctor` shows for Propel Box.
 
 ## Development
