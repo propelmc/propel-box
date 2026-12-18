@@ -1,42 +1,105 @@
 //! The recipe `propel box run` builds: a server spec, a `propel.toml`, or both, with the
 //! command line's plugins, files, properties, world and memory layered on top.
 //!
-//! **Server specs** ([`Spec`]) are a recipe's `[server] type`: `paper@1.21.4`,
-//! `purpur@26.2#2618`, `folia@…`, `velocity@3.4.0#…`, `fabric@1.21.4[+loader]`. Given with
-//! `--recipe`, the spec replaces the recipe's server (and drops a custom `jar`/`url`/`sha256`/
-//! `seed_files`, which belong to the old one).
+//! **Server specs** ([`Spec`]) are a recipe's `[server] type`, in the engine's grammar:
+//! `<software>@<version>[#<build>]` (`paper@1.21.4`, `purpur@26.2#2618`, `folia@…`,
+//! `velocity@3.4.0#…`) or `fabric@<version>[+<loader>]`; a build is a number ≥ 1, a loader only
+//! Fabric's, so a typo fails before anything is uploaded. Given with `--recipe`, the spec replaces
+//! the recipe's server (and drops a custom `jar`/`url`/`sha256`/`seed_files`, which belong to the
+//! old one, before the recipe's inputs are read), but only within its kind: Paper, Purpur and
+//! Folia replace each other, a Fabric or Velocity recipe takes only its own software (its mods,
+//! plugins and settings are for it).
 //!
 //! **Local inputs stay confined.** A `--recipe`'s own local paths (`path` plugins and mods,
 //! `files[].src`, `world.path`, `server.jar`, Velocity's `forwarding_secret_file`) must be
-//! relative, without `..`, and resolve (symlinks followed) inside the recipe's directory, exactly
-//! as the engine's own client requires; they keep their names in the recipe. The command line's
-//! host paths are never written into the recipe: each becomes a virtual relative path
-//! (`box-cli/plugins/<k>/<name>.jar`, `box-cli/files/<k>/<name>`, `box-cli/world`), so the
-//! recipe, and through it the snapshot, doesn't change with where a file sits on this host. Every
-//! input is hashed and named by digest ([`crate::inputs`]).
+//! relative, without `..`, and resolve (symlinks followed) inside the recipe's directory, as the
+//! engine's own client requires (and, stricter than it, without `\`, which reads differently on
+//! Windows); they keep their names as written (a symlinked jar is named by its link, as the engine
+//! names it). The command line's host paths are never written into the recipe: each becomes a
+//! virtual relative path (`box-cli/plugins/<k>/<name>.jar`, `box-cli/files/<k>/<name>`,
+//! `box-cli/world`), so the recipe, and through it the snapshot, doesn't change with where a file
+//! sits on this host. Every input is hashed and named by digest ([`crate::inputs`]).
+//!
+//! **The command line is checked before anything is uploaded,** by the engine's own rules: a
+//! `--file` DEST is a `/`-separated relative path in the server directory (normalized as the
+//! engine does: `./a//b` is `a/b`; no absolute path, `..` or `\`), never a file Propel writes
+//! (`eula.txt`, `server.properties`, `.propel`, `velocity.toml`, `forwarding.secret`, or anything
+//! under them; the server jar `paper.jar`) and never one another `--file` or the recipe already
+//! writes; `--mem` is an even number of MiB in 512..=262144; a `--prop` key or value holds no
+//! control character; a `--plugin` that isn't a host path is `modrinth:<project>@<version>`
+//! ([`is_remote`] is the engine's test for a source, shared with the recipe's own entries; a URL
+//! plugin needs its sha256, so only a recipe's `[[plugins]]` table can name one).
+//!
+//! **`--prop` values are typed** as the engine reads TOML: `true`/`false`, an integer only when it
+//! is written as one (`20`, `-3`; not `007` or `+5`) and within the engine's range (|n| ≤ 2^53 − 1;
+//! a long `level-seed` stays a string), else a string.
 //!
 //! **Smart defaults** (each only when neither the command line nor the recipe says otherwise):
-//! - `snapshot.bake = false` (a single-boot build: one server start, not two) when every plugin is
-//!   a local jar whose descriptor declares no `libraries:` or `loader:` ([`crate::plugins`]); a
-//!   Modrinth or URL plugin, or a jar that can't be read, keeps the bake.
+//! - `snapshot.bake = false` (a single-boot build: one server start, without the bake boot, so
+//!   each plugin's first start is offline) when every plugin is a local jar whose descriptor
+//!   declares no `libraries:`, `loader:` or `bootstrapper:` ([`crate::plugins`]); a Modrinth or
+//!   URL plugin, a jar that can't be read, or a file put under `plugins/` or `mods/` keeps the
+//!   bake. [`Built::auto_no_bake`] says it was left out this way (a plugin failure then suggests
+//!   `--bake`).
 //! - `snapshot.warmup_join = false` when nothing will log in (`--exec` only): the build skips its
 //!   warmup login.
 //!
-//! **Snapshot names** ([`Built::name`]) are `box-<what>-<digest>`: what it runs (the recipe's
-//! `name`, else the server and version) and 8 hex digits of the recipe and its inputs' digests,
-//! so a name is a cache entry and `propel box ls` / `prune` find Propel Box's own snapshots by the
-//! `box-` prefix. `--no-cache` builds are `box-tmp-…`.
+//! **Snapshot names** ([`Built::name`]) are `box-<what>-<digest>` ([`PREFIX`]): what it runs (the
+//! recipe's `name`, else the server and version) and 8 hex digits of the recipe and its inputs'
+//! digests, so a name is a cache entry and `propel box ls` / `prune` find Propel Box's own
+//! snapshots by the prefix ([`is_box_name`]). `--no-cache` builds are `box-tmp-…` ([`TMP_PREFIX`],
+//! [`is_tmp_name`]).
 
 use crate::error::{Error, Result, code};
 use crate::inputs::{self, Input, Slot};
 use crate::plugins::{self, Verdict};
 use crate::world;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use toml::{Table, Value};
 
 /// The servers a spec may name.
 pub const SOFTWARE: &[&str] = &["paper", "purpur", "folia", "fabric", "velocity"];
+
+/// The prefix of every snapshot Propel Box builds.
+pub const PREFIX: &str = "box-";
+/// The prefix of a `--no-cache` snapshot (also a [`PREFIX`] name).
+pub const TMP_PREFIX: &str = "box-tmp-";
+
+/// Whether `name` is a snapshot Propel Box built (and may remove).
+pub fn is_box_name(name: &str) -> bool {
+    name.starts_with(PREFIX)
+}
+
+/// Whether `name` is a `--no-cache` snapshot.
+pub fn is_tmp_name(name: &str) -> bool {
+    name.starts_with(TMP_PREFIX)
+}
+
+/// The largest integer the engine takes in a recipe (`2^53 − 1`, what its JCS hashes exactly).
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// The engine's `vm.memory_mib` bounds (an even number in between).
+const MEM_MIB: std::ops::RangeInclusive<u32> = 512..=262_144;
+
+/// Server-directory paths the engine writes itself: no input may write them or anything under
+/// them (the engine's `PROPEL_WRITES`), nor the server jar ([`SERVER_JAR`]).
+const PROPEL_WRITES: &[&str] = &[
+    "eula.txt",
+    "server.properties",
+    ".propel",
+    "velocity.toml",
+    "forwarding.secret",
+];
+
+/// The server jar's name in the server directory.
+const SERVER_JAR: &str = "paper.jar";
+
+/// A version as the engine takes one (`26.3`, `1.21.11-rc3`): safe in a URL path.
+fn valid_version(v: &str) -> bool {
+    !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
 
 /// A server spec, `<software>@<version>[#<build>|+<loader>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,10 +114,11 @@ impl Spec {
         let s = s.trim();
         let bad = |m: String| {
             Error::invalid(m).with_hint(
-                "A server is <software>@<version>[#<build>], e.g. paper@1.21.4 or purpur@1.21.4#2400",
+                "A server is <software>@<version>[#<build>], or fabric@<version>[+<loader>]: \
+                 e.g. paper@1.21.4, purpur@1.21.4#2400 or fabric@1.21.4+0.16.9",
             )
         };
-        let (software, version) = s
+        let (software, rest) = s
             .split_once('@')
             .ok_or_else(|| bad(format!("{s:?} names no version")))?;
         let software = software.to_ascii_lowercase();
@@ -64,20 +128,54 @@ impl Spec {
                 SOFTWARE.join(", ")
             )));
         }
+        // The engine's `parse_server_type`: `#` first, then `+`.
+        let (version, build, loader) = match rest.split_once('#') {
+            Some((v, b)) => {
+                let n = b
+                    .bytes()
+                    .all(|c| c.is_ascii_digit())
+                    .then(|| b.parse::<u32>().ok())
+                    .flatten();
+                if !n.is_some_and(|n| n > 0) {
+                    return Err(bad(format!("{s:?}: the build after '#' must be a number ≥ 1")));
+                }
+                (v, Some(b), None)
+            }
+            None => match rest.split_once('+') {
+                Some((_, "")) => {
+                    return Err(bad(format!("{s:?}: the loader after '+' is missing")));
+                }
+                Some((v, l)) => (v, None, Some(l)),
+                None => (rest, None, None),
+            },
+        };
         if version.is_empty() {
             return Err(bad(format!("{s:?} names no version")));
         }
-        if !version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '#' | '+'))
-        {
+        if !valid_version(version) {
             return Err(bad(format!(
-                "{s:?}: the version has a character a version can't have"
+                "{s:?}: the version {version:?} has a character a version can't have"
+            )));
+        }
+        if let Some(l) = loader {
+            if software != "fabric" {
+                return Err(bad(format!(
+                    "{s:?}: \"+{l}\" names a Fabric loader; {software} pins a build with #<build>"
+                )));
+            }
+            if !valid_version(l) {
+                return Err(bad(format!("{s:?}: {l:?} is not a Fabric loader version")));
+            }
+        }
+        if let (Some(b), "fabric") = (build, software.as_str()) {
+            return Err(bad(format!(
+                "{s:?}: Fabric has no build numbers; pin its loader with fabric@{version}+<loader> \
+                 (not #{b})"
             )));
         }
         Ok(Spec {
             software,
-            version: version.to_owned(),
+            version: rest.to_owned(),
         })
     }
 
@@ -122,8 +220,12 @@ pub struct Built {
     /// What it runs, for people: `purpur 26.2#2618`.
     pub label: String,
     pub software: String,
-    /// Why the bake was left out (`Some`), or kept although asked to decide (`None`).
+    /// Why the bake was left out, or kept although Propel Box was to decide (`None`: as asked,
+    /// or nothing to decide).
     pub bake_note: Option<String>,
+    /// The bake was left out automatically (`snapshot.bake = false` from the plugins' descriptors,
+    /// not asked for): each plugin's first start was offline, so `--bake` may fix a plugin failure.
+    pub auto_no_bake: bool,
     /// Kept until the world is uploaded.
     _world: Option<world::Packed>,
 }
@@ -146,7 +248,9 @@ fn array<'t>(t: &'t mut Table, key: &str) -> Result<&'t mut Vec<Value>> {
         .ok_or_else(|| recipe_invalid(format!("{key}: must be an array")))
 }
 
-/// A recipe path that is relative and doesn't climb (`..`, a root, a drive).
+/// A recipe path that is relative and doesn't climb (`..`, a root, a drive): the engine's
+/// `is_confined`, and stricter, without `\` (a separator on Windows only, so a path would read
+/// differently there).
 fn lexically_confined(p: &str) -> bool {
     !p.is_empty()
         && !p.contains('\\')
@@ -228,15 +332,172 @@ fn jars(path: &Path, what: &str, inside: Option<&Path>) -> Result<Vec<(PathBuf, 
     Ok(out)
 }
 
-/// A `--prop` value, typed: `true`/`false`, an integer, else a string.
+/// A `--prop` value, typed: exactly `true`/`false`, an integer written as one (no sign or leading
+/// zero it wouldn't print with) within the engine's range, else a string.
 fn prop_value(v: &str) -> Value {
     match v {
         "true" => Value::Boolean(true),
         "false" => Value::Boolean(false),
-        _ => v
-            .parse::<i64>()
-            .map_or_else(|_| Value::String(v.to_owned()), Value::Integer),
+        _ => match v.parse::<i64>() {
+            Ok(n) if n.unsigned_abs() <= MAX_SAFE_INTEGER && n.to_string() == v => Value::Integer(n),
+            _ => Value::String(v.to_owned()),
+        },
     }
+}
+
+/// A destination in the server directory in the engine's canonical form (`./a//b/` is `a/b`), or
+/// `None` when it is empty, absolute, climbs out with `..` or has a `\` (the engine's
+/// `normalize_dest`).
+fn normalize_dest(p: &str) -> Option<String> {
+    if p.starts_with('/') || p.contains('\\') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => return None,
+            n => parts.push(n),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Whether a normalized destination is one the engine writes itself, or under one.
+fn written_by_propel(dest: &str) -> bool {
+    dest == SERVER_JAR
+        || PROPEL_WRITES
+            .iter()
+            .any(|r| dest == *r || dest.strip_prefix(r).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// Whether a plugin string names a remote source rather than a path, as the engine reads a
+/// recipe's shorthand: `modrinth:…`, `http(s)://…`, or any `<scheme>:` of two or more characters
+/// (a single letter, `C:x.jar`, is a path).
+fn is_remote(s: &str) -> bool {
+    s.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    })
+}
+
+/// Checks what the command line adds that needs no file read, by the engine's rules, so a mistake
+/// fails before anything is hashed or uploaded. Returns the `--file` destinations, normalized.
+fn check_flags(l: &Layers) -> Result<Vec<String>> {
+    if let Some(m) = l.mem_mib
+        && (!MEM_MIB.contains(&m) || m % 2 != 0)
+    {
+        return Err(Error::invalid(format!(
+            "--mem {m} MiB: must be an even number of MiB from {} to {} (256G)",
+            MEM_MIB.start(),
+            MEM_MIB.end()
+        )));
+    }
+    for (k, v) in &l.props {
+        if k.chars().chain(v.chars()).any(char::is_control) {
+            return Err(Error::invalid(format!(
+                "--prop {k:?}={v:?}: a key or value can't hold a control character (a line break, a tab)"
+            )));
+        }
+    }
+    for p in &l.plugins {
+        if !is_remote(p) || Path::new(p).exists() {
+            continue;
+        }
+        let hint = "--plugin takes a .jar, a directory of jars, or modrinth:<project>@<version>";
+        if let Some(rest) = p.strip_prefix("modrinth:") {
+            match rest.split_once('@') {
+                Some((project, version)) if !project.trim().is_empty() && !version.trim().is_empty() => {}
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "--plugin {p}: expected modrinth:<project>@<exact version>"
+                    ))
+                    .with_hint("e.g. modrinth:luckperms@5.5.71"));
+                }
+            }
+        } else if p.starts_with("http://") || p.starts_with("https://") {
+            return Err(
+                Error::invalid(format!("--plugin {p}: a URL plugin needs its sha256")).with_hint(
+                    "Download the .jar and pass its path, or name it in a recipe (--recipe): a \
+                     [[plugins]] table with source = \"url\", url and sha256",
+                ),
+            );
+        } else {
+            let scheme = p.split(':').next().unwrap_or_default();
+            return Err(Error::invalid(format!(
+                "--plugin {p}: no such file, and {scheme:?} isn't a plugin source"
+            ))
+            .with_hint(hint));
+        }
+    }
+    let mut dests = Vec::new();
+    for (dest, _) in &l.files {
+        let Some(d) = normalize_dest(dest) else {
+            return Err(Error::invalid(format!(
+                "--file {dest}: DEST must be a relative path inside the server directory, \
+                 /-separated (no absolute path, .. or \\)"
+            )));
+        };
+        if written_by_propel(&d) {
+            let e = Error::invalid(format!("--file {dest}: Propel writes {d:?} itself"));
+            return Err(if d == "server.properties" {
+                e.with_hint("Set server.properties values with --prop KEY=VALUE")
+            } else {
+                e
+            });
+        }
+        if dests.contains(&d) {
+            return Err(Error::invalid(format!(
+                "--file {dest}: another --file already writes {d:?}"
+            )));
+        }
+        dests.push(d);
+    }
+    Ok(dests)
+}
+
+/// A server type's software (`paper` in `paper@1.21.4#5`), lowercase.
+fn software_of(server_type: &str) -> String {
+    server_type
+        .split(['@', '#', '+'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Replaces the base recipe's server with `spec`'s: only within its kind (Paper, Purpur and Folia
+/// replace each other; Fabric and Velocity only themselves), dropping what belonged to the old one.
+fn replace_server(t: &mut Table, spec: &Spec) -> Result<()> {
+    let server = table(t, "server")?;
+    if let Some(old) = server.get("type").and_then(Value::as_str) {
+        let old = software_of(old);
+        let special = |s: &str| matches!(s, "fabric" | "velocity");
+        if old != spec.software && (special(&old) || special(&spec.software)) {
+            return Err(Error::invalid(format!(
+                "{} can't replace the recipe's {old} server; its plugins, mods and settings are for {old}",
+                spec.server_type()
+            ))
+            .with_hint(format!(
+                "Leave the server to the recipe (no spec), or name a {} one",
+                if special(&old) {
+                    old.as_str()
+                } else {
+                    "paper, purpur or folia"
+                }
+            )));
+        }
+    }
+    for k in ["jar", "url", "sha256", "seed_files"] {
+        server.remove(k);
+    }
+    if spec.software != "fabric" {
+        server.remove("installer");
+    }
+    server.insert("type".into(), Value::String(spec.server_type()));
+    Ok(())
 }
 
 /// `s` as snapshot-name characters: lowercase `[a-z0-9._-]`, nothing else.
@@ -292,39 +553,27 @@ fn hoist(t: &mut Table, key: &str) -> Result<()> {
 /// The path of a `path` plugin entry (a shorthand string or a `source = "path"` table).
 fn plugin_path(v: &Value) -> Option<&str> {
     match v {
-        Value::String(s) => {
-            let scheme = s.split_once(':').map(|(a, _)| a);
-            match scheme {
-                Some(a) if a.len() >= 2 && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '+') => None,
-                _ => Some(s.as_str()),
-            }
-        }
+        Value::String(s) => (!is_remote(s)).then_some(s.as_str()),
         Value::Table(t) if t.get("source").and_then(Value::as_str) == Some("path") => t.get("path")?.as_str(),
         _ => None,
     }
 }
 
-/// Builds the recipe for `l`. Scratch (a packed world) goes to `scratch`.
+/// Builds the recipe for `l`. Scratch (a packed world) goes to `scratch`. Nothing is uploaded
+/// here: every mistake this can see fails before the caller uploads anything.
 pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
+    let cli_dests = check_flags(l)?;
     let mut inputs = Vec::new();
     let (mut t, base_name, lock, origin, base_dir) = match &l.recipe {
         Some(p) => {
             let (mut t, dir, file) = load(p)?;
             hoist(&mut t, "plugins")?;
             hoist(&mut t, "mods")?;
-            base_inputs(&t, &dir, &mut inputs)?;
-            // A spec replaces the recipe's server; drop what belonged to the old one.
+            // A spec replaces the recipe's server first: a `jar` it drops is never read.
             if let Some(spec) = &l.spec {
-                let server = table(&mut t, "server")?;
-                for k in ["jar", "url", "sha256", "seed_files"] {
-                    server.remove(k);
-                }
-                inputs.retain(|i| i.slot != Slot::ServerJar);
-                if spec.software != "fabric" {
-                    server.remove("installer");
-                }
-                server.insert("type".into(), Value::String(spec.server_type()));
+                replace_server(&mut t, spec)?;
             }
+            base_inputs(&t, &dir, &mut inputs)?;
             let name = t.get("name").and_then(Value::as_str).map(str::to_owned);
             let lock = std::fs::read_to_string(dir.join("propel.lock")).ok();
             (t, name, lock, Some(file.display().to_string()), Some(dir))
@@ -346,11 +595,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         .and_then(Value::as_str)
         .ok_or_else(|| recipe_invalid("server.type: missing"))?
         .to_owned();
-    let software = server_type
-        .split(['@', '#', '+'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let software = software_of(&server_type);
     let proxy = software == "velocity";
 
     // The EULA is never implied: --eula, or the recipe's own `eula = true`.
@@ -365,12 +610,33 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         }
     }
 
+    // `--file` destinations the recipe already writes.
+    let base_dests: BTreeSet<String> = t
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.get("dest")?.as_str())
+                .filter_map(normalize_dest)
+                .collect()
+        })
+        .unwrap_or_default();
+    for ((dest, _), d) in l.files.iter().zip(&cli_dests) {
+        if base_dests.contains(d) {
+            return Err(Error::invalid(format!(
+                "--file {dest}: the recipe already writes {d:?}"
+            )));
+        }
+    }
+
     // Command-line plugins (mods for Fabric).
     let key = if software == "fabric" { "mods" } else { "plugins" };
     for (k, p) in l.plugins.iter().enumerate() {
         let list_len = t.get(key).and_then(Value::as_array).map_or(0, Vec::len);
         let idx = u32::try_from(list_len).unwrap_or(u32::MAX);
-        if p.starts_with("modrinth:") {
+        if is_remote(p) && !Path::new(p).exists() {
+            // `modrinth:<project>@<version>` (check_flags refused anything else), as a recipe
+            // writes it.
             array(&mut t, key)?.push(Value::String(p.clone()));
             continue;
         }
@@ -395,7 +661,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         array(&mut t, key)?.push(Value::Table(e));
     }
 
-    for (k, (dest, src)) in l.files.iter().enumerate() {
+    for (k, ((dest, src), d)) in l.files.iter().zip(&cli_dests).enumerate() {
         let meta = std::fs::metadata(src)
             .map_err(|e| Error::invalid(format!("--file {dest}={}: {e}", src.display())))?;
         if !meta.is_file() {
@@ -414,9 +680,9 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
             u32::try_from(t.get("files").and_then(Value::as_array).map_or(0, Vec::len)).unwrap_or(u32::MAX);
         let mut e = Table::new();
         e.insert("src".into(), Value::String(format!("box-cli/files/{k}/{base}")));
-        e.insert("dest".into(), Value::String(dest.clone()));
+        e.insert("dest".into(), Value::String(d.clone()));
         array(&mut t, "files")?.push(Value::Table(e));
-        inputs.push(inputs::input(Slot::File(idx), src, dest)?);
+        inputs.push(inputs::input(Slot::File(idx), src, d)?);
     }
 
     if !l.props.is_empty() {
@@ -450,7 +716,8 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         if proxy {
             return Err(Error::invalid("--world: Velocity is a proxy and has no world"));
         }
-        let p = world::prepare(w, scratch)?;
+        // `--world` must be a world; a recipe's own `world.path` is taken as the engine takes it.
+        let p = world::prepare(w, scratch, base_world.is_none())?;
         inputs.push(Input {
             slot: Slot::World,
             path: p.tar.clone(),
@@ -471,6 +738,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     }
 
     let mut bake_note = None;
+    let mut auto_no_bake = false;
     {
         let has_bake = t.get("snapshot").and_then(|s| s.get("bake")).is_some();
         let has_join = t.get("snapshot").and_then(|s| s.get("warmup_join")).is_some();
@@ -480,7 +748,12 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
             match single_boot(&t, &software, &inputs) {
                 Ok(true) => {
                     table(&mut t, "snapshot")?.insert("bake".into(), Value::Boolean(false));
-                    bake_note = Some("single boot: no plugin downloads anything at start".to_owned());
+                    auto_no_bake = true;
+                    bake_note = Some(
+                        "single boot: built without the bake boot, so each plugin's first start is \
+                         offline (none declares libraries, a loader or a bootstrapper)"
+                            .to_owned(),
+                    );
                 }
                 Ok(false) => {}
                 Err(why) => bake_note = Some(format!("baking: {why}")),
@@ -501,9 +774,9 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     }
     let digest = hex::encode(h.finalize());
     let name = if l.no_cache {
-        snapshot_name("box-tmp-", &what, &random_hex())
+        snapshot_name(TMP_PREFIX, &what, &random_hex())
     } else {
-        snapshot_name("box-", &what, &digest[..8])
+        snapshot_name(PREFIX, &what, &digest[..8])
     };
     Ok(Built {
         toml,
@@ -514,6 +787,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         label,
         software,
         bake_note,
+        auto_no_bake,
         _world: packed,
     })
 }
@@ -569,8 +843,33 @@ fn single_boot(t: &Table, software: &str, inputs: &[Input]) -> std::result::Resu
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if list.is_empty() {
+    let dests: Vec<String> = t
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.get("dest")?.as_str())
+                .filter_map(normalize_dest)
+                .collect()
+        })
+        .unwrap_or_default();
+    // A jar a file puts in plugins/ is a plugin to the engine (it bakes for one).
+    let file_jar = dests.iter().any(|d| {
+        d.strip_prefix("plugins/")
+            .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+    });
+    if list.is_empty() && !file_jar {
         return Ok(false); // nothing to decide: the engine builds single-boot already
+    }
+    if let Some(d) = dests.iter().find(|d| {
+        ["plugins", "mods"].iter().any(|k| {
+            d.strip_prefix(k)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
+    }) {
+        return Err(format!(
+            "a file goes to {d}, which a plugin may use at its first start"
+        ));
     }
     if list.iter().any(|p| plugin_path(p).is_none()) {
         return Err("a Modrinth or URL plugin may download at start".to_owned());
@@ -599,7 +898,23 @@ fn base_inputs(t: &Table, dir: &Path, out: &mut Vec<Input>) -> Result<()> {
             let what = format!("{key}[{i}]");
             let full = confine(dir, rel, &what)?;
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            // A single jar keeps the name as written (a symlink's, not its target's): it is the
+            // jar's name in plugins/, as the engine names it. The canonical path is read.
+            let written = Path::new(rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned);
+            let single = full.is_file();
             for (path, name) in jars(&full, &what, Some(&base))? {
+                let name = match &written {
+                    Some(w) if single && is_jar_name(w) => w.clone(),
+                    _ if single => {
+                        return Err(recipe_invalid(format!(
+                            "{what}: {rel:?} is not named as a .jar file"
+                        )));
+                    }
+                    _ => name,
+                };
                 let slot = if key == "mods" {
                     Slot::Mod(idx)
                 } else {
@@ -679,11 +994,202 @@ mod tests {
             Spec::parse("fabric@1.21.4+0.16.9").unwrap().version,
             "1.21.4+0.16.9"
         );
-        for bad in ["paper", "paper@", "spigot@1.21", "paper@1 2", "@1.21"] {
+        assert_eq!(
+            Spec::parse("velocity@3.4.0#12").unwrap().server_type(),
+            "velocity@3.4.0#12"
+        );
+        for (bad, why) in [
+            ("paper", "no version"),
+            ("paper@", "no version"),
+            ("paper@#5", "no version"),
+            ("spigot@1.21", "isn't a server"),
+            ("paper@1 2", "character"),
+            ("@1.21", "isn't a server"),
+            ("paper@1.21#0", "number ≥ 1"),
+            ("paper@1.21#", "number ≥ 1"),
+            ("paper@1.21#x", "number ≥ 1"),
+            ("paper@1.21#+5", "number ≥ 1"),
+            ("paper@1.21#99999999999", "number ≥ 1"),
+            ("paper@1.21+0.16.9", "Fabric loader"),
+            ("fabric@1.21+", "loader after '+'"),
+            ("fabric@1.21+0 1", "not a Fabric loader"),
+            ("fabric@1.21#5", "no build numbers"),
+        ] {
             let e = Spec::parse(bad).unwrap_err();
             assert_eq!(e.exit_code(), 14, "{bad}");
+            assert!(e.message.contains(why), "{bad}: {}", e.message);
+            assert!(e.hint.unwrap().contains("+<loader>"));
+        }
+    }
+
+    #[test]
+    fn prop_values_are_typed_as_written() {
+        assert_eq!(prop_value("true"), Value::Boolean(true));
+        assert_eq!(prop_value("false"), Value::Boolean(false));
+        assert_eq!(prop_value("20"), Value::Integer(20));
+        assert_eq!(prop_value("-3"), Value::Integer(-3));
+        assert_eq!(
+            prop_value("9007199254740991"),
+            Value::Integer(9_007_199_254_740_991)
+        );
+        assert_eq!(
+            prop_value("-9007199254740991"),
+            Value::Integer(-9_007_199_254_740_991)
+        );
+        for s in [
+            "True",
+            "007",
+            "+5",
+            "-0",
+            "9007199254740992",
+            "-4172144997902289642",
+            "1e3",
+            "",
+        ] {
+            assert_eq!(prop_value(s), Value::String(s.into()), "{s}");
+        }
+    }
+
+    #[test]
+    fn flags_are_checked_before_any_upload() {
+        let d = tempfile::tempdir().unwrap();
+        let ops = d.path().join("ops.json");
+        std::fs::write(&ops, "[]").unwrap();
+        let err = |l: &Layers| build(l, d.path()).unwrap_err();
+
+        // --prop: no control characters.
+        for (k, v) in [
+            ("motd", "a\nb"),
+            ("mo\rtd", "x"),
+            ("motd", "a\tb"),
+            ("motd", "\u{7f}"),
+        ] {
+            let mut l = layers("paper@1.21.4");
+            l.props = vec![(k.into(), v.into())];
+            let e = err(&l);
+            assert_eq!(e.code, "invalid_argument");
+            assert!(
+                e.message.contains("--prop") && e.message.contains("control"),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains('\n'), "escaped");
+        }
+
+        // --mem: the engine's rule.
+        for m in [0, 510, 511, 513, 262_146, 300_000] {
+            let mut l = layers("paper@1.21.4");
+            l.mem_mib = Some(m);
+            let e = err(&l);
+            assert!(e.message.contains("--mem") && e.message.contains("even"), "{m}");
+        }
+        for m in [512, 4096, 262_144] {
+            let mut l = layers("paper@1.21.4");
+            l.mem_mib = Some(m);
+            assert!(build(&l, d.path()).is_ok(), "{m}");
+        }
+
+        // --file DEST: inside the server directory, not Propel's, once.
+        for (dest, why) in [
+            ("", "relative path"),
+            (".", "relative path"),
+            ("./", "relative path"),
+            ("/etc/x", "relative path"),
+            ("../x", "relative path"),
+            ("a/../../x", "relative path"),
+            ("config\\paper.yml", "relative path"),
+            ("eula.txt", "Propel writes"),
+            ("./server.properties", "Propel writes"),
+            (".propel/launch.json", "Propel writes"),
+            ("paper.jar", "Propel writes"),
+            ("velocity.toml", "Propel writes"),
+            ("forwarding.secret", "Propel writes"),
+        ] {
+            let mut l = layers("paper@1.21.4");
+            l.files = vec![(dest.into(), ops.clone())];
+            let e = err(&l);
+            assert_eq!(e.code, "invalid_argument", "{dest}");
+            assert!(e.message.starts_with("--file"), "{dest}: {}", e.message);
+            assert!(e.message.contains(why), "{dest}: {}", e.message);
+        }
+        let mut l = layers("paper@1.21.4");
+        l.files = vec![("server.properties".into(), ops.clone())];
+        assert!(err(&l).hint.unwrap().contains("--prop"));
+        l.files = vec![
+            ("ops.json".into(), ops.clone()),
+            ("./ops.json".into(), ops.clone()),
+        ];
+        assert!(err(&l).message.contains("another --file"));
+        // Normalized as the engine does; a name only starting like Propel's is fine.
+        l.files = vec![
+            ("./config//paper.yml/".into(), ops.clone()),
+            ("eula.txt.bak".into(), ops.clone()),
+            (".propelled".into(), ops.clone()),
+        ];
+        let b = build(&l, d.path()).unwrap();
+        let t = parse(&b);
+        assert_eq!(t["files"][0]["dest"].as_str(), Some("config/paper.yml"));
+        assert_eq!(b.inputs[0].name, "config/paper.yml");
+
+        // --plugin: a host path, or modrinth:<project>@<version>.
+        let mut l = layers("paper@1.21.4");
+        for (p, why) in [
+            ("https://example.com/x.jar", "sha256"),
+            ("http://example.com/x.jar", "sha256"),
+            ("hangar:luckperms", "isn't a plugin source"),
+            ("modrinth:luckperms", "modrinth:<project>@<exact version>"),
+            ("modrinth:@5", "modrinth:<project>@<exact version>"),
+            ("modrinth:luckperms@ ", "modrinth:<project>@<exact version>"),
+        ] {
+            l.plugins = vec![p.into()];
+            let e = err(&l);
+            assert!(e.message.contains(why), "{p}: {}", e.message);
             assert!(e.hint.is_some());
         }
+    }
+
+    #[test]
+    fn remote_plugins_read_as_the_engine_reads_them() {
+        for s in ["modrinth:a@1", "https://x/y.jar", "hangar:x", "a.b-c+d:x"] {
+            assert!(is_remote(s), "{s}");
+        }
+        for s in ["C:x.jar", "plugins", "x.jar", "1x:y", ":x", "a_b:x", "./a:b"] {
+            assert!(!is_remote(s), "{s}");
+        }
+        // A host path that only looks like a source is a path (relative: the working directory,
+        // the crate's under cargo test).
+        // (Unix only: on Windows the name is a file's alternate data stream.)
+        let rel = format!("box-test-{}:plugin.jar", random_hex());
+        if cfg!(unix) && std::fs::write(&rel, b"x").is_ok() {
+            struct Rm<'a>(&'a str);
+            impl Drop for Rm<'_> {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(self.0);
+                }
+            }
+            let _rm = Rm(&rel);
+            jar(Path::new(&rel), &[("plugin.yml", "name: O\n")]);
+            assert!(is_remote(&rel));
+            let d = tempfile::tempdir().unwrap();
+            let mut l = layers("paper@1.21.4");
+            l.plugins = vec![rel.clone()];
+            let b = build(&l, d.path()).unwrap();
+            assert_eq!(b.inputs[0].name, rel);
+            assert_eq!(
+                parse(&b)["plugins"][0]["path"].as_str(),
+                Some(format!("box-cli/plugins/0/{rel}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn box_names() {
+        assert!(is_box_name("box-paper-1.21.4-abcd1234"));
+        assert!(is_box_name("box-tmp-paper-abcd1234"));
+        assert!(!is_box_name("dev-paper"));
+        assert!(!is_box_name("boxy"));
+        assert!(is_tmp_name("box-tmp-paper-abcd1234"));
+        assert!(!is_tmp_name("box-paper-abcd1234"));
     }
 
     #[test]
@@ -780,6 +1286,8 @@ mod tests {
         assert_eq!(t["vm"]["memory_mib"].as_integer(), Some(3072));
         assert_eq!(t["snapshot"]["bake"].as_bool(), Some(false));
         assert!(b.bake_note.as_deref().unwrap().contains("single boot"));
+        assert!(b.bake_note.as_deref().unwrap().contains("without the bake boot"));
+        assert!(b.auto_no_bake);
         let names: Vec<_> = b.inputs.iter().map(|i| (i.slot, i.name.as_str())).collect();
         assert_eq!(
             names,
@@ -805,6 +1313,7 @@ mod tests {
         l.plugins = vec![libs.display().to_string()];
         let b = build(&l, d.path()).unwrap();
         assert!(parse(&b)["snapshot"].get("bake").is_none());
+        assert!(!b.auto_no_bake);
         assert!(b.bake_note.unwrap().contains("libraries"));
         let odd = d.path().join("Odd.jar");
         jar(&odd, &[]);
@@ -828,6 +1337,10 @@ mod tests {
         let b = build(&l, d.path()).unwrap();
         assert_eq!(parse(&b)["snapshot"]["bake"].as_bool(), Some(true));
         assert!(b.bake_note.is_none());
+        l.bake = Some(false);
+        let b = build(&l, d.path()).unwrap();
+        assert_eq!(parse(&b)["snapshot"]["bake"].as_bool(), Some(false));
+        assert!(b.bake_note.is_none() && !b.auto_no_bake, "asked, not automatic");
         // Not a Paper: no decision, mods for Fabric.
         let ok = d.path().join("Ok.jar");
         jar(&ok, &[("plugin.yml", "name: O\n")]);
@@ -838,6 +1351,35 @@ mod tests {
         assert_eq!(t["mods"][0]["path"].as_str(), Some("box-cli/mods/0/Ok.jar"));
         assert!(t["snapshot"].get("bake").is_none());
         assert_eq!(b.inputs[0].slot, Slot::Mod(0));
+    }
+
+    #[test]
+    fn a_file_into_plugins_keeps_the_bake() {
+        let d = tempfile::tempdir().unwrap();
+        let ok = d.path().join("Ok.jar");
+        jar(&ok, &[("plugin.yml", "name: O\n")]);
+        let cfg = d.path().join("config.yml");
+        std::fs::write(&cfg, "storage-method: mysql\n").unwrap();
+        let mut l = layers("paper@1.21.4");
+        l.plugins = vec![ok.display().to_string()];
+        l.files = vec![("plugins/Ok/config.yml".into(), cfg.clone())];
+        let b = build(&l, d.path()).unwrap();
+        assert!(parse(&b)["snapshot"].get("bake").is_none());
+        assert!(!b.auto_no_bake);
+        assert!(b.bake_note.unwrap().contains("plugins/Ok/config.yml"));
+        // A jar a file puts in plugins/ is a plugin, even with no other.
+        l.plugins.clear();
+        l.files = vec![("plugins/Extra.jar".into(), ok.clone())];
+        let b = build(&l, d.path()).unwrap();
+        assert!(b.bake_note.unwrap().contains("plugins/Extra.jar"));
+        // A config file with no plugin: nothing to decide.
+        l.files = vec![("plugins/x/config.yml".into(), cfg.clone())];
+        let b = build(&l, d.path()).unwrap();
+        assert!(b.bake_note.is_none() && !b.auto_no_bake);
+        // mods/ too (a Paper with a stray mods/ file and a plugin).
+        l.plugins = vec![ok.display().to_string()];
+        l.files = vec![("mods".into(), cfg)];
+        assert!(build(&l, d.path()).unwrap().bake_note.unwrap().contains("mods"));
     }
 
     #[test]
@@ -921,6 +1463,21 @@ mod tests {
         assert_eq!(t["server"]["type"].as_str(), Some("purpur@1.21.4"));
         assert!(t["server"].get("jar").is_none());
         assert!(!b.inputs.iter().any(|i| i.slot == Slot::ServerJar));
+        // ... and the jar it replaces is never read.
+        std::fs::remove_file(r.join("server.jar")).unwrap();
+        assert!(build(&l, d.path()).unwrap_err().message.contains("server.jar"));
+        assert!(build(&l2, d.path()).is_ok());
+        // A --file the recipe already writes.
+        let l3 = Layers {
+            files: vec![("./ops.json".into(), r.join("ops.json"))],
+            ..l2.clone()
+        };
+        assert!(
+            build(&l3, d.path())
+                .unwrap_err()
+                .message
+                .contains("the recipe already writes \"ops.json\"")
+        );
 
         // Outside the directory: refused.
         recipe(
@@ -1017,6 +1574,86 @@ mod tests {
         let b = build(&l, d.path()).unwrap();
         assert_eq!(b.inputs[0].slot, Slot::ForwardingSecret);
         assert_eq!(b.label, "velocity 3.4.0");
+    }
+
+    #[test]
+    fn a_spec_replaces_a_server_only_within_its_kind() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("r");
+        std::fs::create_dir_all(&r).unwrap();
+        let over = |base: &str, spec: &str| {
+            recipe(&r, base);
+            build(
+                &Layers {
+                    recipe: Some(r.clone()),
+                    spec: Some(Spec::parse(spec).unwrap()),
+                    eula: true,
+                    ..Layers::default()
+                },
+                d.path(),
+            )
+        };
+        let paper = "[server]\ntype = \"paper@1.21.4\"\neula = true\n";
+        let fabric = "[server]\ntype = \"fabric@1.21.4\"\ninstaller = \"1.0.1\"\neula = true\n";
+        let velocity = "[server]\ntype = \"velocity@3.4.0\"\n";
+        for (base, spec, old) in [
+            (paper, "fabric@1.21.4", "paper"),
+            (paper, "velocity@3.4.0", "paper"),
+            (fabric, "paper@1.21.4", "fabric"),
+            (velocity, "folia@1.21.4", "velocity"),
+        ] {
+            let e = over(base, spec).unwrap_err();
+            assert!(
+                e.message
+                    .contains(&format!("can't replace the recipe's {old} server")),
+                "{spec}: {}",
+                e.message
+            );
+            assert!(e.hint.unwrap().contains(old));
+        }
+        // Within its kind: fine, and Fabric keeps its installer.
+        assert!(over(paper, "folia@1.21.4").is_ok());
+        let t = parse(&over(fabric, "fabric@1.21.5+0.16.9").unwrap());
+        assert_eq!(t["server"]["installer"].as_str(), Some("1.0.1"));
+        let t = parse(&over(velocity, "velocity@3.4.1").unwrap());
+        assert_eq!(t["server"]["type"].as_str(), Some("velocity@3.4.1"));
+        // A recipe that names no type yet takes any.
+        assert!(over("[server]\neula = true\n", "fabric@1.21.4").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_jar_keeps_its_name_as_written() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("r");
+        std::fs::create_dir_all(r.join("store")).unwrap();
+        jar(&r.join("store/real-1.2.3.jar"), &[("plugin.yml", "name: R\n")]);
+        std::os::unix::fs::symlink("store/real-1.2.3.jar", r.join("Real.jar")).unwrap();
+        std::os::unix::fs::symlink("store/real-1.2.3.jar", r.join("Real")).unwrap();
+        recipe(
+            &r,
+            "[server]\ntype = \"paper@1\"\neula = true\nplugins = [\"Real.jar\"]\n",
+        );
+        let l = Layers {
+            recipe: Some(r.clone()),
+            ..Layers::default()
+        };
+        let b = build(&l, d.path()).unwrap();
+        assert_eq!(b.inputs[0].name, "Real.jar");
+        assert!(
+            b.inputs[0].path.ends_with("store/real-1.2.3.jar"),
+            "the canonical path is read"
+        );
+        recipe(
+            &r,
+            "[server]\ntype = \"paper@1\"\neula = true\nplugins = [\"Real\"]\n",
+        );
+        assert!(
+            build(&l, d.path())
+                .unwrap_err()
+                .message
+                .contains("not named as a .jar")
+        );
     }
 
     #[test]
