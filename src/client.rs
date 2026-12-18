@@ -198,10 +198,11 @@ impl<'c> Client<'c> {
             return Ok(r);
         }
         let status = r.status;
-        let retry_after = r
-            .header("Retry-After")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|_| status == 503);
+        let retry_after = if status == 503 {
+            r.header("Retry-After").and_then(|v| v.trim().parse::<u64>().ok())
+        } else {
+            None
+        };
         let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
         let mut e = match serde_json::from_slice::<api::ErrorBody>(&body) {
             Ok(b) => engine::from_engine(b.error),
@@ -295,7 +296,11 @@ impl<'c> Client<'c> {
             .header("Accept", "application/x-ndjson")
             .header("Content-Type", "application/json")
             .body(Body::Bytes(&bytes))
-            .idle(Duration::from_secs(60));
+            // A runtime that queues the build may stay quiet while it waits.
+            .idle(
+                Duration::from_secs(60)
+                    .saturating_add(Duration::from_millis(body.wait_capacity_ms.unwrap_or(0))),
+            );
         let mut r = self.send(&req)?;
         if !r
             .header("Content-Type")

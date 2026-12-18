@@ -6,11 +6,12 @@
 //!
 //! Routes behave like the engine's (`docs/api-v1.md`) as far as Propel Box can tell: a build
 //! with the same name is a cache hit, its stream sends each phase with a `msg` and then a
-//! keepalive (the phase again without one), `wait_capacity_ms` is a field only a runtime with
-//! `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a spawn appends its snapshot's first-boot log (set with
-//! [`FakeEngine::set_boot_log`]) to the instance's log, `exec` answers from
-//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone. Any route can be
-//! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`].
+//! keepalive (the phase again without one), `wait_capacity_ms` is a build field only a runtime
+//! with `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a spawn appends its
+//! snapshot's first-boot log (set with [`FakeEngine::set_boot_log`]) to the instance's log,
+//! `exec` answers from [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone.
+//! Any route can be overridden with [`FakeEngine::script`] (every time) or
+//! [`FakeEngine::script_once`].
 
 use crate::api::strip_ansi;
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
@@ -402,14 +403,16 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
     }
     head.push_str("\r\n");
     let _ = w.write_all(head.as_bytes());
-    if method != "HEAD" && reply.pace.is_zero() {
-        let _ = w.write_all(&reply.body);
-    } else if method != "HEAD" {
-        for l in reply.body.split_inclusive(|b| *b == b'\n') {
-            if w.write_all(l).and_then(|()| w.flush()).is_err() {
-                return;
+    if method != "HEAD" {
+        if reply.pace.is_zero() {
+            let _ = w.write_all(&reply.body);
+        } else {
+            for l in reply.body.split_inclusive(|b| *b == b'\n') {
+                if w.write_all(l).and_then(|()| w.flush()).is_err() {
+                    return;
+                }
+                std::thread::sleep(reply.pace);
             }
-            std::thread::sleep(reply.pace);
         }
     }
     let _ = w.flush();
@@ -623,7 +626,7 @@ fn build(s: &mut State, req: &Value) -> Reply {
         "origin",
         "inputs",
     ];
-    if s.features.iter().any(|f| f == "snapshots.wait_capacity") {
+    if s.features.iter().any(|f| f == crate::client::SNAPSHOT_WAIT) {
         fields.push("wait_capacity_ms");
     }
     if let Some(r) = strict(req, &fields) {
@@ -1046,6 +1049,6 @@ mod tests {
         ctx.env.set("PROPEL_HOST", &format!("unix:{}", sock.display()));
         let c = crate::client::Client::open(&ctx, &mut |_| {}).unwrap();
         assert!(c.snapshots().unwrap().is_empty());
-        assert_eq!(c.features().unwrap().len(), 3);
+        assert_eq!(c.features().unwrap().len(), FEATURES.len());
     }
 }

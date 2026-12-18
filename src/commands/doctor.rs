@@ -289,13 +289,7 @@ mod tests {
         assert!(out.contains("propel update"));
 
         let t = TestEnv::new();
-        t.engine.set_features(&["instances.metadata"]);
-        t.engine_cli(
-            0,
-            &connect_json(&t.engine.url(), Some(&t.token_file.display().to_string()), true)
-                .replace("\"blobs\",", ""),
-            "",
-        );
+        t.set_features(&["instances.metadata"]);
         let (code, out, _) = t.run(&["--doctor", "--json"]);
         assert_eq!(code, 1);
         assert_eq!(statuses(&out)[2].1, "fail");

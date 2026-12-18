@@ -10,8 +10,8 @@
 //!   preceded by one blank line ([`Ui::end_block`] starts a new block); [`Ui::end_view`] prints
 //!   the one trailing blank line before the shell prompt.
 //! - [`Spinner`]: braille frames every 80 ms in cyan with the message dim, on a terminal only;
-//!   elsewhere status updates degrade to plain lines, without cursor control, and a line that
-//!   repeats the one before it is dropped (a log captured from CI reads as a list of changes).
+//!   elsewhere status updates degrade to plain lines, without cursor control, and a line the
+//!   spinner already printed is dropped (a log captured from CI reads as a list of changes).
 //! - `--quiet` drops the header, spinners and info lines and keeps warnings and errors;
 //!   `--json` prints nothing here (the command prints its one JSON object).
 //! - [`Ui::cancelled`] is propel-dev's `  ⚠  Cancelled`.
@@ -302,8 +302,8 @@ pub fn print_error(sink: &Sink, style: Style, json: bool, e: &Error) {
 
 enum SpinKind {
     Silent,
-    /// Lines; the last one printed, so an exact repeat is dropped.
-    Plain(Sink, Style, Mutex<Option<String>>),
+    /// Lines; those printed, so a repeat is dropped.
+    Plain(Sink, Style, Mutex<std::collections::HashSet<String>>),
     Live {
         stop: mpsc::Sender<()>,
         thread: JoinHandle<()>,
@@ -327,7 +327,7 @@ impl Spinner {
 
     fn plain(sink: Sink, style: Style) -> Spinner {
         Spinner {
-            kind: SpinKind::Plain(sink, style, Mutex::new(None)),
+            kind: SpinKind::Plain(sink, style, Mutex::default()),
         }
     }
 
@@ -366,8 +366,13 @@ impl Spinner {
         }
     }
 
+    /// Whether it redraws one line (a terminal), rather than printing one per substatus.
+    pub fn animated(&self) -> bool {
+        matches!(self.kind, SpinKind::Live { .. })
+    }
+
     /// Detail after the message (the engine's latest progress line); off a terminal, a line
-    /// unless it repeats the previous one.
+    /// unless this spinner already printed it.
     pub fn substatus(&self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
@@ -375,11 +380,10 @@ impl Spinner {
         }
         match &self.kind {
             SpinKind::Silent => {}
-            SpinKind::Plain(sink, style, last) => {
-                let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if last.as_deref() != Some(text) {
+            SpinKind::Plain(sink, style, printed) => {
+                let mut printed = printed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if printed.insert(text.to_owned()) {
                     write(sink, &format!("{}\n", style.status(text)));
-                    *last = Some(text.to_owned());
                 }
             }
             SpinKind::Live { sub, .. } => {
@@ -547,9 +551,10 @@ mod tests {
         sp.finish();
         let t = text(&b);
         assert_eq!(
-            t, "\n  Installing\n  step one\n  step two\n  step one\n",
-            "an exact repeat of the line before is dropped"
+            t, "\n  Installing\n  step one\n  step two\n",
+            "a line it already printed is dropped"
         );
+        assert!(!ui.spin("x").animated() && !Spinner::silent().animated());
         assert!(!t.contains('\r'));
     }
 
@@ -558,6 +563,7 @@ mod tests {
         let (b, s) = buf();
         let mut ui = Ui::new(s, C, Mode::Human, true);
         let sp = ui.spin("Downloading");
+        assert!(sp.animated());
         sp.substatus(&"x".repeat(100));
         std::thread::sleep(Duration::from_millis(250));
         sp.finish();

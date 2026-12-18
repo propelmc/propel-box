@@ -11,8 +11,9 @@
 //! **Waiting for room:** `--wait-capacity` bounds the build's wait and then, afresh, the restore's
 //! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
 //! one refuses it at once (`capacity_exhausted`), so it is sent again after the error's
-//! `retry_after_s` until the time is up, one status line saying what it waits for. `0` never
-//! waits.
+//! `retry_after_s` until the time is up, the spinner saying what it waits for (off a terminal one
+//! line, and not again what a refused attempt already said). Running out says how long it
+//! waited. `0` never waits.
 //!
 //! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
 //! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
@@ -188,7 +189,7 @@ impl<'c> Session<'c> {
 
         let started = Instant::now();
         let sp = ui.spin(&format!("Building {}", built.label));
-        let mut req = api::CreateSnapshotRequest {
+        let req = api::CreateSnapshotRequest {
             recipe: built.toml.clone(),
             name: Some(built.name.clone()),
             store: if self.plan.layers.no_cache {
@@ -204,7 +205,7 @@ impl<'c> Session<'c> {
             inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
             wait_capacity_ms: None,
         };
-        let snap = build_snapshot(ctx, client, &mut req, self.plan.wait_capacity, &sp);
+        let snap = build_snapshot(ctx, client, req, self.plan.wait_capacity, &sp);
         sp.finish();
         self.built = Some(built);
         let snap = snap.map_err(|e| self.build_failure(e))?;
@@ -244,13 +245,14 @@ impl<'c> Session<'c> {
             // someone else's live instance.
             self.instance_name = None;
         }
+        let wait = self.plan.wait_capacity;
         let inst = inst.map_err(|e| {
             if e.code == code::NAME_CONFLICT {
                 e.with_hint(format!(
                     "'propel box stop {name}' first, or choose another --label"
                 ))
             } else {
-                e
+                out_of_room(e, wait, "start the server")
             }
         })?;
         let restore = inst
@@ -356,61 +358,57 @@ impl<'c> Session<'c> {
     }
 }
 
-/// Builds (or finds) the snapshot, waiting up to `wait` for room. A runtime with
-/// `snapshots.wait_capacity` queues the build itself (`wait_capacity_ms`); an older one refuses it
-/// with `capacity_exhausted` at once, so it is sent again after the error's `retry_after_s` until
-/// `wait` is up, the spinner saying what it waits for (and not again what a refused attempt
-/// already said). `wait` 0 never waits.
+/// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc).
 fn build_snapshot(
     ctx: &crate::ctx::Ctx,
     client: &Client<'_>,
-    req: &mut api::CreateSnapshotRequest,
+    mut req: api::CreateSnapshotRequest,
     wait: Duration,
     sp: &ui::Spinner,
 ) -> Result<Snapshot> {
     let native = !wait.is_zero() && client.has(crate::client::SNAPSHOT_WAIT)?;
     req.wait_capacity_ms = native.then(|| units::millis(wait));
-    let deadline = Instant::now() + wait;
-    // What a refused attempt showed: a resent build says it again, which isn't news.
-    let mut shown = std::collections::HashSet::new();
+    let deadline = Instant::now().checked_add(wait);
+    let mut waited = false;
     loop {
-        let mut said = Vec::new();
-        let r = client.build(req, &mut |phase, msg| {
-            let line = format!("{phase}: {msg}");
-            if !shown.contains(&line) {
-                sp.substatus(&line);
-            }
-            said.push(line);
-        });
+        // Off a terminal, the spinner drops what a refused attempt already printed.
+        let r = client.build(&req, &mut |phase, msg| sp.substatus(&format!("{phase}: {msg}")));
         let e = match r {
             Err(e) if !native && e.code == code::CAPACITY_EXHAUSTED => e,
-            r => return r,
+            r => return r.map_err(|e| out_of_room(e, wait, "build")),
         };
-        shown.extend(said);
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
         if left.is_zero() {
-            return Err(if wait.is_zero() {
-                e
-            } else {
-                e.with_detail(format!(
-                    "Waited {} for room to build",
-                    units::human_duration(wait)
-                ))
-            });
+            return Err(out_of_room(e, wait, "build"));
         }
-        sp.substatus(&waiting_for(&e));
-        pause(ctx, retry_after(&e).min(left))?;
+        // One line off a terminal; on one, the latest numbers.
+        if !waited || sp.animated() {
+            sp.substatus(&waiting_for(&e));
+            waited = true;
+        }
+        ctx.pause(retry_after(&e).max(ctx.poll).min(left))?;
     }
+}
+
+/// A `capacity_exhausted` after waiting `wait` to `what` (`build`, `start`) says so.
+fn out_of_room(e: Error, wait: Duration, what: &str) -> Error {
+    if e.code != code::CAPACITY_EXHAUSTED || wait.is_zero() {
+        return e;
+    }
+    e.with_detail(format!(
+        "Waited {} for room to {what}",
+        units::human_duration(wait)
+    ))
 }
 
 /// What a `capacity_exhausted` build waits for: `waiting for room: needs 4624 MiB, 1280 MiB
 /// available`.
 fn waiting_for(e: &Error) -> String {
     let d = &e.details;
-    let unit = d["unit"].as_str().unwrap_or("");
+    let unit = d["unit"].as_str().map_or(String::new(), |u| format!(" {u}"));
     match (d["need"].as_u64(), d["available"].as_u64()) {
         (Some(need), Some(avail)) => {
-            format!("waiting for room: needs {need} {unit}, {avail} {unit} available")
+            format!("waiting for room: needs {need}{unit}, {avail}{unit} available")
         }
         _ => "waiting for room".to_owned(),
     }
@@ -420,21 +418,6 @@ fn waiting_for(e: &Error) -> String {
 /// `Retry-After` fills in; 1 s when neither says).
 fn retry_after(e: &Error) -> Duration {
     Duration::from_secs(e.details["retry_after_s"].as_u64().unwrap_or(1))
-}
-
-/// Sleeps `d`, cut short by a stop signal (`cancelled`).
-fn pause(ctx: &crate::ctx::Ctx, d: Duration) -> Result<()> {
-    let until = Instant::now() + d;
-    loop {
-        if let Some(sig) = ctx.stopped() {
-            return Err(Error::cancelled(sig));
-        }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Ok(());
-        }
-        std::thread::sleep(left.min(ctx.poll));
-    }
 }
 
 /// Whether a recipe sets `snapshot.max_age`.
