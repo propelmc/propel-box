@@ -9,6 +9,11 @@
 //! (a build or spawn is cancelled). A connection that sends nothing for `idle` fails with
 //! `daemon_unreachable` (streams send keepalives: a build every 2 s, a followed log every 10 s).
 //!
+//! **An upload asks first** (`Expect: 100-continue`): a file body goes once the runtime answers
+//! `100 Continue`, or after [`CONTINUE_WAIT`] of silence (a server that doesn't say). A runtime
+//! that refuses before reading (a busy store) answers at once, and that answer is read whole
+//! instead of a broken pipe from writing into a closed connection.
+//!
 //! The token is only ever written into the `Authorization` header; no message names it.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -247,6 +252,9 @@ impl Write for Stream {
 }
 
 /// The marker a stopped or idle read carries in its `io::Error`.
+/// How long an upload waits for `100 Continue` (or a refusal) before sending its body anyway.
+const CONTINUE_WAIT: Duration = Duration::from_secs(2);
+
 const STOPPED: &str = "propel-box: stopped";
 const IDLE: &str = "propel-box: idle";
 
@@ -434,6 +442,33 @@ fn classify(e: io::Error, w: Waiter, idle: Duration) -> Failure {
     }
 }
 
+/// The status of the answer's next status line.
+fn status_line(r: &mut impl BufRead) -> io::Result<u16> {
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(v), Some(code)) if v.starts_with("HTTP/1.") => code.parse::<u16>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not an HTTP answer: {:?}", line.trim_end()),
+        )
+    })
+}
+
+/// Reads past an interim (`1xx`) answer's headers.
+fn skip_head(r: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let mut l = String::new();
+        if r.read_line(&mut l)? == 0 || l.trim().is_empty() {
+            return Ok(());
+        }
+    }
+}
+
 /// Sends `req` to `endpoint` (with `token` as its bearer token) and reads the answer's head.
 pub fn send(
     endpoint: &Endpoint,
@@ -467,9 +502,12 @@ pub fn send(
     if len > 0 || !matches!(req.body, Body::Empty) || matches!(req.method, "POST" | "PUT") {
         head.push_str(&format!("Content-Length: {len}\r\n"));
     }
+    let upload = matches!(req.body, Body::File(..));
+    if upload {
+        head.push_str("Expect: 100-continue\r\n");
+    }
     head.push_str("\r\n");
-    let write = |s: &mut Patient| -> io::Result<()> {
-        s.write_all(head.as_bytes())?;
+    let write_body = |s: &mut Patient| -> io::Result<()> {
         match req.body {
             Body::Empty => {}
             Body::Bytes(b) => s.write_all(b)?,
@@ -493,21 +531,35 @@ pub fn send(
         last: Instant::now(),
     };
     let fail = |e: io::Error| classify(e, w, req.idle);
-    write(&mut patient).map_err(fail)?;
-    let mut r = BufReader::new(patient);
-    let mut status_line = String::new();
-    r.read_line(&mut status_line).map_err(fail)?;
-    let mut parts = status_line.split_whitespace();
-    let status = match (parts.next(), parts.next()) {
-        (Some(v), Some(code)) if v.starts_with("HTTP/1.") => code.parse::<u16>().ok(),
-        _ => None,
+    patient.write_all(head.as_bytes()).map_err(fail)?;
+    if !upload {
+        write_body(&mut patient).map_err(fail)?;
     }
-    .ok_or_else(|| {
-        Failure::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("not an HTTP answer: {:?}", status_line.trim_end()),
-        ))
-    })?;
+    let mut r = BufReader::new(patient);
+    let mut early = None;
+    if upload {
+        r.get_mut().idle = CONTINUE_WAIT.min(req.idle);
+        match status_line(&mut r) {
+            Ok(100..=199) => skip_head(&mut r).map_err(fail)?,
+            Ok(s) => early = Some(s),
+            Err(e) if e.to_string() == IDLE => {}
+            Err(e) => return Err(fail(e)),
+        }
+        r.get_mut().idle = req.idle;
+        if early.is_none() {
+            write_body(r.get_mut()).map_err(fail)?;
+        }
+    }
+    let status = match early {
+        Some(s) => s,
+        None => loop {
+            // Past any `100 Continue` the upload didn't wait for.
+            match status_line(&mut r).map_err(fail)? {
+                100..=199 => skip_head(&mut r).map_err(fail)?,
+                s => break s,
+            }
+        },
+    };
     let mut headers = Vec::new();
     loop {
         let mut l = String::new();
@@ -688,22 +740,95 @@ mod tests {
         assert_eq!(r.bytes(100).unwrap(), b"{\"a\":1}");
         let got = String::from_utf8(h.join().unwrap()).unwrap();
         assert!(got.contains("Content-Length: 3\r\n\r\nabc"), "{got}");
+    }
 
+    /// A one-shot server for an upload: reads its head, then (`continue_first`) says `100
+    /// Continue` and reads `len` body bytes, or (`refuse`) answers at once with the body unread;
+    /// otherwise it waits for the body unasked. What it got.
+    fn serve_upload(
+        len: usize,
+        continue_first: bool,
+        reply: &'static [u8],
+    ) -> (Endpoint, std::thread::JoinHandle<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut got = Vec::new();
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                got.extend_from_slice(line.as_bytes());
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut w = s;
+            let refuse = reply.starts_with(b"HTTP/1.1 4");
+            if !refuse {
+                if continue_first {
+                    w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                }
+                let mut body = vec![0u8; len];
+                if r.read_exact(&mut body).is_ok() {
+                    got.extend_from_slice(&body);
+                }
+            }
+            let _ = w.write_all(reply);
+            got
+        });
+        (
+            Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            h,
+        )
+    }
+
+    #[test]
+    fn an_upload_waits_for_100_continue_or_a_refusal() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("blob");
         std::fs::write(&f, b"filebody").unwrap();
-        let (e, h) = serve(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+        let created: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n";
+        let (e, h) = serve_upload(8, true, created);
         let req = Request::new("POST", "/v1/blobs").body(Body::File(&f, 8));
         assert_eq!(send(&e, None, &req, waiter()).unwrap().status, 201);
+        let got = String::from_utf8(h.join().unwrap()).unwrap();
         assert!(
-            String::from_utf8(h.join().unwrap())
-                .unwrap()
-                .ends_with("filebody")
+            got.contains("Expect: 100-continue\r\n") && got.ends_with("filebody"),
+            "{got}"
         );
 
+        // A server that never says: the body goes after a while anyway.
+        let (e, h) = serve_upload(8, false, created);
+        let req = Request::new("POST", "/v1/blobs")
+            .body(Body::File(&f, 8))
+            .idle(Duration::from_millis(300));
+        assert_eq!(send(&e, None, &req, waiter()).unwrap().status, 201);
+        assert!(h.join().unwrap().ends_with(b"filebody"));
+
+        // Refused before the body is read (a busy store): that answer, not a broken pipe, even
+        // for a body far larger than the socket buffers.
+        let big = d.path().join("big");
+        std::fs::write(&big, vec![7u8; 32 << 20]).unwrap();
+        let (e, h) = serve_upload(0, false, b"HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}");
+        let req = Request::new("POST", "/v1/blobs").body(Body::File(&big, 32 << 20));
+        let r = send(&e, None, &req, waiter()).unwrap();
+        assert_eq!(r.status, 409);
+        assert_eq!(r.bytes(10).unwrap(), b"{}");
+        h.join().unwrap();
+
         // A file shorter than promised fails.
-        let (e, h) = serve(b"HTTP/1.1 201 Created\r\n\r\n");
+        let (e, h) = serve_upload(99, true, created);
         let req = Request::new("POST", "/v1/blobs").body(Body::File(&f, 99));
+        assert!(matches!(send(&e, None, &req, waiter()), Err(Failure::Io(_))));
+        h.join().unwrap();
+        // Not an HTTP answer while it waits.
+        let (e, h) = serve_upload(0, false, b"HTTP/1.1 4xx\r\n\r\n");
+        let req = Request::new("POST", "/v1/blobs").body(Body::File(&f, 8));
         assert!(matches!(send(&e, None, &req, waiter()), Err(Failure::Io(_))));
         h.join().unwrap();
     }

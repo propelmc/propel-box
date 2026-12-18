@@ -63,6 +63,11 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **Cleanup always runs** (`commands/run.rs`): an error, a failed check, SIGINT or SIGTERM kill
   the box (named before its spawn is sent) unless `--keep-on-fail`; a `--no-cache` or broken
   snapshot goes too. Propel Box only touches `box-` snapshots and the instances made from them.
+- **Retention never sweeps** (`commands/cache.rs::retain`): after a run it deletes box snapshots
+  one by one, never forced, never the one that run used, one in use or (for the budget) one
+  created or used in the last 10 minutes, and never calls `POST /v1/snapshots/prune` (it drops blobs another run
+  uploaded for a build not yet started). So the budget counts box snapshots' own disk; server
+  images and uploads are freed by `propel box prune`.
 - **Exit codes come from error codes** (`error.rs`): 10 expect, 11 boot, 12 plugin, 13 runtime,
   14 configuration, the command's own, 130/143 stopped.
 

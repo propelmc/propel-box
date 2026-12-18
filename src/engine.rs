@@ -19,8 +19,9 @@
 //! terms (`propel-engine setup` → `propel update`, `propel-engine vm config` → `propel config`,
 //! other mentions → "the Propel runtime"), and the hint under an error comes from its code alone:
 //! `propel doctor` when the runtime doesn't answer, `propel update` when it doesn't match,
-//! `propel config --memory` (macOS) when it has no room. Never `propel-engine`, `propel setup`
-//! or `propel vm`.
+//! `propel config --memory` (macOS) when it has no room. A busy store's message (it names the
+//! store's path and the engine command holding it) is replaced whole. Never `propel-engine`,
+//! `propel setup` or `propel vm`.
 
 use crate::ctx::{Cmd, Ctx, Os};
 use crate::error::{Error, Result, code};
@@ -295,8 +296,15 @@ pub fn from_engine(o: crate::api::ErrorObject) -> Error {
             .map(str::to_owned)
             .collect();
     }
+    if e.store_busy() {
+        // The engine names its store's path and its own commands as the holder.
+        e.message = STORE_BUSY.to_owned();
+    }
     e
 }
+
+/// A busy store's message ([`Error::store_busy`]).
+const STORE_BUSY: &str = "The Propel runtime's snapshot store is busy (another build or cleanup)";
 
 /// The hint an error's code calls for, on `os`.
 pub fn remedy(e: Error, os: Os) -> Error {
@@ -319,6 +327,7 @@ pub fn remedy(e: Error, os: Os) -> Error {
                 _ => format!("{STOP_OTHERS}, or free memory on this machine"),
             }
         }
+        "in_use" if e.store_busy() => "Try again in a moment".to_owned(),
         "in_use" => "Propel is busy with it; try again once it is done".to_owned(),
         _ => return e,
     };
@@ -465,6 +474,17 @@ mod tests {
         assert_eq!(e.details["remedy"], "propel update engine");
         let blank = from_engine(crate::api::ErrorObject::default());
         assert_eq!(blank.code, "internal");
+        let busy = remedy(
+            from_engine(crate::api::ErrorObject {
+                code: "in_use".into(),
+                message: "store \"/var/lib/propel\" is in use by a running `propel-engine build`".into(),
+                retryable: false,
+                details: serde_json::json!({"kind": "store", "id": "/var/lib/propel"}),
+            }),
+            Os::Linux,
+        );
+        assert_eq!(busy.message, STORE_BUSY);
+        assert_eq!(busy.hint.as_deref(), Some("Try again in a moment"));
     }
 
     #[test]

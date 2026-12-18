@@ -825,3 +825,373 @@ fn a_stop_signal_ends_the_wait_for_room() {
     assert!(t0.elapsed() < Duration::from_secs(5));
     assert!(t.engine.seen_of("POST /v1/instances").is_empty());
 }
+
+/// A box snapshot of `gib` GiB on disk, created on day `day` of November.
+fn cached(t: &TestEnv, id: &str, name: &str, day: u32, gib: u64) {
+    t.engine.add_snapshot(id, name);
+    t.engine.edit_snapshot(
+        id,
+        &json!({"created_at": format!("2026-11-{day:02}T10:00:00Z"),
+                "artifacts": {"mem": {"tiers": {"disk": {"bytes": gib << 30}}}}}),
+    );
+}
+
+fn names(t: &TestEnv) -> Vec<String> {
+    t.engine
+        .snapshots()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget() {
+    let t = TestEnv::new();
+    cached(&t, "snp_busy", "box-busy-1", 1, 4);
+    cached(&t, "snp_old", "box-old-1", 2, 4);
+    cached(&t, "snp_new", "box-new-1", 3, 4);
+    cached(&t, "snp_dead", "box-dead-1", 4, 1);
+    t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    cached(&t, "snp_mine", "mine", 1, 50);
+    t.engine.edit_snapshot("snp_mine", &json!({"eligible": false}));
+    t.engine.add_instance("ins_busy", "busy", "snp_busy");
+    let mut ctx = t.ctx();
+    ctx.env.set("PROPEL_BOX_CACHE_MAX", "9GiB");
+    let (code, out, err) = t.run_with(&ctx, &args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    // busy 4 (in use) + old 4 + new 4 + this run's 1 = 13 GiB: the least recently used that may
+    // go goes.
+    let left = names(&t);
+    assert_eq!(left.len(), 4, "{left:?}");
+    assert!(left.contains(&"box-busy-1".into()) && left.contains(&"box-new-1".into()));
+    assert!(left.contains(&"mine".into()), "never another tool's");
+    assert!(!left.contains(&"box-old-1".into()) && !left.contains(&"box-dead-1".into()));
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["pruned"],
+        json!([{"id": "snp_dead", "name": "box-dead-1", "reason": "unusable", "disk_bytes": 1u64 << 30},
+               {"id": "snp_old", "name": "box-old-1", "reason": "budget", "disk_bytes": 4u64 << 30}])
+    );
+    assert!(
+        t.engine.seen_of("POST /v1/snapshots/prune").is_empty(),
+        "never the sweep"
+    );
+    assert!(
+        !t.engine.seen().iter().any(|r| r.target.contains("force=true")),
+        "never forced"
+    );
+    assert_eq!(
+        t.engine.seen_of("GET /v1/instances?all=true").len(),
+        1,
+        "one listing of instances, exited ones too"
+    );
+
+    // Quiet when nothing goes; one line when something does.
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("box snapshot(s)"), "{err}");
+    cached(&t, "snp_more", "box-more-1", 2, 6);
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Removed 1 box snapshot(s), 6.0 GiB of disk"),
+        "{err}"
+    );
+}
+
+#[test]
+fn retention_keeps_the_snapshot_it_used_and_can_be_turned_off() {
+    let t = TestEnv::new();
+    cached(&t, "snp_a", "box-a-1", 1, 2);
+    cached(&t, "snp_dead", "box-dead-1", 2, 1);
+    t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    let mut ctx = t.ctx();
+    ctx.env.set("PROPEL_BOX_CACHE_MAX", "0");
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(names(&t).len(), 2, "no budget, but an unusable one still goes");
+    // 1 MiB: everything is over it, but this run's own snapshot stays.
+    ctx.env.set("PROPEL_BOX_CACHE_MAX", "1");
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(names(&t).len(), 1);
+    assert!(names(&t)[0].starts_with("box-paper-1.21.4-"));
+    // start too (its recipe differs: a new snapshot). The run's, built just now, stays.
+    cached(&t, "snp_b", "box-b-1", 1, 2);
+    let before = names(&t)[0].clone();
+    let (code, _, err) = t.run_with(&ctx, &["start", "paper@1.21.4", "--eula", "--label", "s"]);
+    assert_eq!(code, 0, "{err}");
+    let left = names(&t);
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.contains(&before) && !left.contains(&"box-b-1".into()));
+}
+
+#[test]
+fn retention_never_takes_a_snapshot_built_or_used_just_now() {
+    let t = TestEnv::new();
+    let mut ctx = t.ctx();
+    ctx.env.set("PROPEL_BOX_CACHE_MAX", "1");
+    // Another run's snapshot, built a minute ago, and one an exited box used a minute ago.
+    let recent = crate::testkit::rfc3339(std::time::SystemTime::now() - Duration::from_secs(60));
+    cached(&t, "snp_fresh", "box-fresh-1", 1, 2);
+    t.engine
+        .edit_snapshot("snp_fresh", &json!({"created_at": recent}));
+    cached(&t, "snp_used", "box-used-1", 1, 2);
+    t.engine.add_instance("i-1", "gone", "snp_used");
+    t.engine
+        .edit_instance("i-1", &json!({"state": "failed", "created_at": recent}));
+    cached(&t, "snp_old", "box-old-1", 1, 2);
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    let left = names(&t);
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert!(!left.contains(&"box-old-1".into()));
+}
+
+#[test]
+fn retention_never_fails_a_run_nor_follows_a_stop() {
+    let t = TestEnv::new();
+    cached(&t, "snp_dead", "box-dead-1", 2, 1);
+    t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    cached(&t, "snp_dead2", "box-dead-2", 1, 1);
+    t.engine.edit_snapshot("snp_dead2", &json!({"eligible": false}));
+    t.engine.script(
+        "DELETE /v1/snapshots/snp_dead2",
+        Reply::status(500, "internal", "disk on fire"),
+    );
+    let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["pruned"][0]["id"], "snp_dead", "what went before it failed");
+    cached(&t, "snp_dead", "box-dead-1", 2, 1);
+    t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Removed 1 box snapshot(s), 1.0 GiB of disk")
+            && err.contains("Couldn't tidy the box snapshots: disk on fire"),
+        "what went, then why it stopped: {err}"
+    );
+
+    let t = TestEnv::new();
+    cached(&t, "snp_dead", "box-dead-1", 2, 1);
+    t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    let ctx = t.ctx();
+    let h = stop_later(ctx.signal, 2, 300);
+    let (code, _, _) = t.run_with(&ctx, &PAPER);
+    h.join().unwrap();
+    assert_eq!(code, 130);
+    assert!(
+        t.engine.seen_of("DELETE /v1/snapshots").is_empty(),
+        "a stop exits at once"
+    );
+
+    let (code, _, err) = t.run_with(
+        &{
+            let mut c = t.ctx();
+            c.env.set("PROPEL_BOX_CACHE_MAX", "lots");
+            c
+        },
+        &args(&["--exec", "list"]),
+    );
+    assert_eq!(code, 14);
+    assert!(err.contains("PROPEL_BOX_CACHE_MAX"), "{err}");
+}
+
+#[test]
+fn a_stop_during_retention_ends_it_silently() {
+    for start in [false, true] {
+        let t = TestEnv::new();
+        cached(&t, "snp_dead", "box-dead-1", 2, 1);
+        t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+        // The removal hangs; Ctrl-C comes meanwhile.
+        t.engine.script(
+            "DELETE /v1/snapshots/snp_dead",
+            Reply::stream(&["{}", "{}", "{}", "{}"]).paced(Duration::from_secs(1)),
+        );
+        let ctx = t.ctx();
+        let flag = ctx.signal;
+        let engine = t.engine.clone();
+        let stopper = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while engine.seen_of("DELETE /v1/snapshots/snp_dead").is_empty() {
+                assert!(t0.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flag.store(2, Ordering::SeqCst);
+        });
+        let argv: Vec<&str> = if start {
+            vec!["start", "paper@1.21.4", "--eula"]
+        } else {
+            args(&["--exec", "list"])
+        };
+        let t0 = Instant::now();
+        let (code, _, err) = t.run_with(&ctx, &argv);
+        stopper.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(2500), "at once");
+        assert!(!err.contains("Couldn't tidy"), "{err}");
+        if start {
+            // Stopped before it said where its box is: the box goes.
+            assert_eq!(code, 130, "{err}");
+            assert_eq!(t.engine.seen_of("DELETE /v1/instances/").len(), 1);
+            assert!(t.engine.instances().is_empty());
+        } else {
+            assert_eq!(code, 0, "the run itself passed: {err}");
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_removed_before_the_spawn_is_built_again_once() {
+    let t = TestEnv::new();
+    let jar = t.jar("p.jar", "name: P\nversion: 1\nmain: p.P\n");
+    let jar = jar.to_str().unwrap();
+    t.engine.lose_spawns(1);
+    let (code, out, err) = t.run(&args(&["--plugin", jar, "--exec", "list", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    let builds = t.engine.seen_of("POST /v1/snapshots");
+    assert_eq!(builds.len(), 2);
+    assert_eq!(
+        t.engine.seen_of("POST /v1/blobs").len(),
+        2,
+        "the sweep took the upload too: sent again"
+    );
+    let snaps = t.engine.snapshots();
+    assert_eq!(snaps.len(), 1, "the first one is gone");
+    let rebuilt = snaps[0]["id"].as_str().unwrap();
+    let spawns = t.engine.seen_of("POST /v1/instances$");
+    assert_eq!(spawns.len(), 2);
+    assert_ne!(spawns[0].body["snapshot"], rebuilt, "a new build, a new id");
+    assert_eq!(spawns[1].body["snapshot"], rebuilt);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["snapshot"]["id"], rebuilt);
+    assert_eq!(v["snapshot"]["cached"], false);
+    assert_eq!(v["instance"]["snapshot"], rebuilt);
+
+    // Twice: a restore failure that says why.
+    t.engine.lose_spawns(2);
+    let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 11, "{err}");
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 4);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["code"], "restore_failed");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("PROPEL_BOX_CACHE_MAX")
+    );
+    assert_eq!(
+        v["snapshot"]["id"], v["error"]["details"]["id"],
+        "the rebuilt one: {v}"
+    );
+    assert_ne!(v["snapshot"]["id"], rebuilt);
+}
+
+#[test]
+fn a_rebuild_refused_for_room_waits_too() {
+    let t = TestEnv::new();
+    t.engine.lose_spawns(1);
+    t.engine.script_once("POST /v1/snapshots", Reply::pass());
+    t.engine.script_once("POST /v1/snapshots", no_room(0));
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "5s"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("building it again"), "{err}");
+    let builds = t.engine.seen_of("POST /v1/snapshots");
+    assert_eq!(builds.len(), 3, "built, refused, built again");
+    assert!(builds.iter().all(|b| b.body.get("wait_capacity_ms").is_none()));
+    let spawns = t.engine.seen_of("POST /v1/instances$");
+    assert_eq!(spawns[1].body["snapshot"], t.engine.snapshots()[0]["id"]);
+}
+
+#[test]
+fn a_busy_store_is_waited_for_at_every_step() {
+    let t = TestEnv::new();
+    let jar = t.jar("plugins/Hello.jar", "name: Hello\nmain: a.B\nversion: 1\n");
+    let p = jar.display().to_string();
+    t.engine.script_once("POST /v1/blobs", Reply::store_busy());
+    t.engine.script_once("POST /v1/snapshots", Reply::store_busy());
+    t.engine.script_once("POST /v1/instances", Reply::store_busy());
+    let (code, _, err) = t.run(&args(&["--plugin", &p, "--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(t.engine.seen_of("POST /v1/blobs").len(), 2);
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 2);
+    assert_eq!(t.engine.seen_of("POST /v1/instances$").len(), 2);
+    // Busy for good: the runtime's refusal, in propel terms.
+    t.engine.script("POST /v1/instances", Reply::store_busy());
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        err.contains("snapshot store is busy") && !err.contains("propel-engine"),
+        "{err}"
+    );
+}
+
+#[test]
+fn retention_spares_what_may_come_back_and_a_busy_store() {
+    let t = TestEnv::new();
+    cached(&t, "snp_host", "box-host-1", 1, 1);
+    cached(&t, "snp_vmm", "box-vmm-1", 2, 1);
+    let reason =
+        |f: &str, k: &str| json!({"eligible": false, "ineligible_reasons": [{"field": f, "kind": k}]});
+    t.engine
+        .edit_snapshot("snp_host", &reason("host", "host_unknown"));
+    t.engine
+        .edit_snapshot("snp_vmm", &reason("fingerprint.vmm.name", "mismatch"));
+    cached(&t, "snp_old", "box-old-1", 3, 1);
+    cached(&t, "snp_older", "box-older-1", 2, 1);
+    t.engine
+        .edit_snapshot("snp_old", &reason("expires_at", "expired"));
+    t.engine
+        .edit_snapshot("snp_older", &reason("expires_at", "expired"));
+    // The store stays busy: the first removal gives up after a while, and the rest wait for the
+    // next run.
+    t.engine.script("DELETE /v1/snapshots/", Reply::store_busy());
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !err.contains("box snapshot(s)") && !err.contains("Couldn't tidy"),
+        "{err}"
+    );
+    let tried: Vec<_> = t
+        .engine
+        .seen_of("DELETE /v1/snapshots/")
+        .iter()
+        .map(|r| r.target.clone())
+        .collect();
+    assert!(tried.iter().all(|r| r == "/v1/snapshots/snp_old"), "{tried:?}");
+    assert!(tried.len() > 1, "it waited for the store");
+    t.engine.script(
+        "DELETE /v1/snapshots/",
+        Reply::json(200, &json!({"removed": [], "freed_bytes": 0})),
+    );
+    let (code, _, _) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0);
+    let targets: Vec<_> = t
+        .engine
+        .seen_of("DELETE /v1/snapshots/")
+        .iter()
+        .skip(tried.len())
+        .map(|r| r.target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        ["/v1/snapshots/snp_old", "/v1/snapshots/snp_older"],
+        "never host_unknown or the other backend's"
+    );
+}
+
+#[test]
+fn retention_skips_a_runtime_that_is_down() {
+    let t = TestEnv::new();
+    t.engine
+        .script("POST /v1/instances", Reply::raw(200, "{}").without_api());
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(t.engine.seen_of("GET /v1/snapshots").is_empty(), "no tidying");
+    // A runtime only missing a feature is up: retention runs.
+    t.set_features(&["blobs", "plugins.resolve"]);
+    let (code, _, _) = t.run(&args(&["--meta", "{}", "--exec", "list"]));
+    assert_eq!(code, 13);
+    assert_eq!(t.engine.seen_of("GET /v1/snapshots").len(), 1);
+}

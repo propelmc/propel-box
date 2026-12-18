@@ -4,7 +4,9 @@
 //! A **duration** is one or more `<integer><unit>` parts in descending order, units `d`, `h`,
 //! `m`, `s`, `ms` (the recipe's own syntax, `docs/recipe.md` "Durations"), or a bare integer of
 //! seconds. A **size** is MiB: a bare integer, or `<integer>` with `M`/`MiB`/`MB` or
-//! `G`/`GiB`/`GB` (any case; binary units either way, as the recipe's `java.heap`).
+//! `G`/`GiB`/`GB` (any case; binary units either way, as the recipe's `java.heap`): `--mem`
+//! ([`parse_mib`], above 0). `PROPEL_BOX_CACHE_MAX` ([`parse_bytes`]) also takes `T`/`TiB`/`TB`,
+//! and 0.
 
 use crate::error::{Error, Result};
 use std::time::Duration;
@@ -56,24 +58,48 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     Ok(Duration::from_millis(total))
 }
 
-/// `s` as MiB.
-pub fn parse_mib(s: &str) -> Result<u32> {
-    let bad = || Error::invalid(format!("{s:?} is not a memory size (e.g. 2048, 2048M, 4G)"));
+/// Size units (any case), in MiB.
+const UNITS: &[(&str, u64)] = &[
+    ("", 1),
+    ("m", 1),
+    ("mb", 1),
+    ("mib", 1),
+    ("g", GIB),
+    ("gb", GIB),
+    ("gib", GIB),
+    ("t", TIB),
+    ("tb", TIB),
+    ("tib", TIB),
+];
+const GIB: u64 = 1 << 10;
+const TIB: u64 = 1 << 20;
+
+/// `s` in MiB: an integer and a unit no larger than `largest` MiB; `None` when it isn't one.
+fn size_mib(s: &str, largest: u64) -> Option<u64> {
     let t = s.trim();
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
-        return Err(bad());
+        return None;
     }
-    let n: u64 = t[..digits].parse().map_err(|_| bad())?;
-    let factor = match t[digits..].to_ascii_lowercase().as_str() {
-        "" | "m" | "mb" | "mib" => 1,
-        "g" | "gb" | "gib" => 1024,
-        _ => return Err(bad()),
-    };
-    n.checked_mul(factor)
+    let n: u64 = t[..digits].parse().ok()?;
+    let unit = t[digits..].to_ascii_lowercase();
+    let (_, factor) = UNITS.iter().find(|(u, f)| *u == unit && *f <= largest)?;
+    n.checked_mul(*factor)
+}
+
+/// `s` as MiB.
+pub fn parse_mib(s: &str) -> Result<u32> {
+    size_mib(s, GIB)
         .and_then(|v| u32::try_from(v).ok())
         .filter(|v| *v > 0)
-        .ok_or_else(bad)
+        .ok_or_else(|| Error::invalid(format!("{s:?} is not a memory size (e.g. 2048, 2048M, 4G)")))
+}
+
+/// `s` as bytes; `0` is fine.
+pub fn parse_bytes(s: &str) -> Result<u64> {
+    size_mib(s, TIB)
+        .and_then(|v| v.checked_mul(1 << 20))
+        .ok_or_else(|| Error::invalid(format!("{s:?} is not a size (e.g. 10GiB, 512M, 0)")))
 }
 
 /// `d` for people: `350ms`, `2.1s`, `3m05s`, `2h10m`, `1d4h`.
@@ -149,8 +175,15 @@ mod tests {
         assert_eq!(parse_mib("4G").unwrap(), 4096);
         assert_eq!(parse_mib("4gib").unwrap(), 4096);
         assert_eq!(parse_mib("2GB").unwrap(), 2048);
-        for bad in ["", "G", "4T", "0", "9999999G", "1.5G"] {
+        for bad in ["", "G", "4P", "0", "9999999G", "1.5G", "4T"] {
             assert!(parse_mib(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_bytes("10GiB").unwrap(), 10 << 30);
+        assert_eq!(parse_bytes("512").unwrap(), 512 << 20);
+        assert_eq!(parse_bytes("2t").unwrap(), 2 << 40);
+        assert_eq!(parse_bytes("0").unwrap(), 0);
+        for bad in ["", "-1", "1.5G", "lots", "99999999999999T"] {
+            assert_eq!(parse_bytes(bad).unwrap_err().code, "invalid_argument", "{bad}");
         }
     }
 

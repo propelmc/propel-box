@@ -17,8 +17,25 @@ use clap::{ArgAction, ArgMatches, Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const ONENABLE_NOTE: &str =
-    "Plugins load and run onEnable() once, when the snapshot is built, not on every restore.";
+/// `run --help` and `start --help`'s notes.
+pub const RUN_NOTES: &str = "\
+Plugins load and run onEnable() once, when the snapshot is built, not on every restore.
+Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
+state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
+generator) is the same in every restore.
+Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
+A build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB server at a
+time); a smaller --mem fits more at once.
+Afterwards, box snapshots that can't be restored any more go, then the least recently used while
+they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB; 0: no limit). Never one in use
+or the one the run used; the budget never takes one created or used in the last 10 minutes. The
+budget counts box snapshots' own disk; server images and uploads are freed by 'propel box prune'.";
+
+/// `prune --help`'s note.
+pub const PRUNE_NOTE: &str = "\
+Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not
+after NAME…), the runtime sweeps server images and uploads nothing uses any more; not while its
+snapshot store stays busy, nor when the sweep would also take another tool's snapshot.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -48,10 +65,10 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Start a throwaway server, run commands or checks against it, then remove it
-    #[command(after_help = ONENABLE_NOTE)]
+    #[command(after_help = RUN_NOTES)]
     Run(RunArgs),
     /// Start a server and leave it running (stop it with 'propel box stop')
-    #[command(after_help = ONENABLE_NOTE)]
+    #[command(after_help = RUN_NOTES)]
     Start(StartArgs),
     /// Send a console command to a running box
     Exec(ExecArgs),
@@ -64,6 +81,7 @@ pub enum Command {
     /// List running boxes and cached box snapshots
     Ls,
     /// Remove cached box snapshots
+    #[command(after_help = PRUNE_NOTE)]
     Prune(PruneArgs),
 }
 
@@ -178,6 +196,9 @@ pub struct LogsArgs {
     /// Only the last N lines
     #[arg(long, value_name = "N")]
     pub tail: Option<usize>,
+    /// From the server's first boot (when the snapshot was built), not from the restore
+    #[arg(long)]
+    pub boot: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -192,10 +213,13 @@ pub struct StopArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct PruneArgs {
+    /// Remove just these box snapshots (names or ids, as 'propel box ls' shows them)
+    #[arg(value_name = "NAME", conflicts_with_all = ["keep", "max_age", "all"])]
+    pub names: Vec<String>,
     /// Keep the N newest usable box snapshots of each server
     #[arg(long, value_name = "N")]
     pub keep: Option<usize>,
-    /// Remove box snapshots older than this (default: only expired ones)
+    /// Also remove box snapshots older than this (default: only those that can't be restored any more)
     #[arg(long, value_name = "DURATION")]
     pub max_age: Option<String>,
     /// Remove every box snapshot not in use
@@ -460,6 +484,8 @@ mod tests {
         assert!(parse(&["propel-box", "stop"]).is_err());
         assert!(parse(&["propel-box", "stop", "--all"]).is_ok());
         assert!(parse(&["propel-box", "prune", "--all", "--keep", "1"]).is_err());
+        assert!(parse(&["propel-box", "prune", "box-a", "--all"]).is_err());
+        assert!(parse(&["propel-box", "prune", "box-a", "box-b"]).is_ok());
         let (cli, _) = parse(&["propel-box", "--doctor", "--json"]).unwrap();
         assert!(cli.doctor && cli.json && cli.command.is_none());
         let (cli, _) = parse(&["propel-box", "ls", "--json", "-vv"]).unwrap();
@@ -474,6 +500,22 @@ mod tests {
             .render_long_help()
             .to_string();
         assert!(help.contains("onEnable() once"));
+        assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
+        assert!(help.contains("smaller --mem") && help.contains("PROPEL_BOX_CACHE_MAX"));
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cache = crate::commands::cache::GRACE.as_secs() / 60;
+        assert!(flat.contains(&format!("in the last {cache} minutes")), "{flat}");
+        assert!(flat.contains(&format!("default {}GiB", crate::commands::cache::CACHE_MAX >> 30)));
+        let prune = Cli::command()
+            .find_subcommand_mut("prune")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let prune = prune.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            prune.contains("can't be restored any more") && prune.contains("sweeps"),
+            "{prune}"
+        );
     }
 
     #[test]

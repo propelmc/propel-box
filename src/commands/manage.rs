@@ -4,7 +4,9 @@
 //! - `exec <box> "<cmd>" [--expect RE] [--timeout DUR]`: one console line; the matched line on
 //!   stdout (exit 10 when nothing matched).
 //! - `reset <box>`: back to its snapshot (`POST …/reset`): a fresh server under the same name.
-//! - `logs <box> [--follow] [--tail N]`: the log since the box was restored, on stdout.
+//! - `logs <box> [--follow] [--tail N] [--boot]`: the log since the box was restored (`--boot`:
+//!   since the server's first boot, when the snapshot was built), on stdout; `--json` prints it
+//!   once as `{box, lines, next}` (`next`: the offset to read on from), so not with `--follow`.
 //! - `stop <box>` / `stop --all`: kill it (and remove a `--no-cache` box's snapshot).
 
 use super::{Out, find_box, instance_json, is_box};
@@ -55,16 +57,25 @@ pub fn reset(out: &Out<'_>, a: &TargetArgs) -> Result<u8> {
 
 /// `propel box logs`.
 pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
+    if out.json && a.follow {
+        return Err(Error::invalid("--json prints the log once: it can't --follow"));
+    }
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let inst = find_box(&client, &a.target)?;
+    let mut from = if a.boot { Some(0) } else { inst.log_offset };
     let color = out.ctx.stdout_color();
     let show = |text: &str| out.line(&if color { text.to_owned() } else { strip_ansi(text) });
-    let mut from = inst.log_offset;
-    if let Some(n) = a.tail {
+    if out.json || a.tail.is_some() {
         let (text, next) = client.log_text(&inst.id, from)?;
         let lines: Vec<&str> = text.lines().collect();
-        for l in &lines[lines.len().saturating_sub(n)..] {
+        let last = &lines[lines.len().saturating_sub(a.tail.unwrap_or(usize::MAX))..];
+        if out.json {
+            let last: Vec<String> = last.iter().map(|l| strip_ansi(l)).collect();
+            out.json_out(&json!({ "box": inst.handle(), "lines": last, "next": next.unwrap_or(0) }));
+            return Ok(exit::PASS);
+        }
+        for l in last {
             show(l);
         }
         from = next;
@@ -127,7 +138,8 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
-    use crate::testkit::TestEnv;
+    use crate::testkit::{Reply, TestEnv};
+    use serde_json::json;
 
     fn with_box(t: &TestEnv) {
         t.engine.add_snapshot("snp_1", "box-paper-1");
@@ -211,6 +223,45 @@ mod tests {
         assert_eq!(out, "one\ntwo\nthree\n");
         let (_, out, _) = t.run(&["logs", "b1", "--tail", "2"]);
         assert_eq!(out, "two\nthree\n");
+    }
+
+    #[test]
+    fn logs_from_the_first_boot_and_as_json() {
+        let t = TestEnv::new();
+        with_box(&t);
+        // A restored box: its log starts with the first boot's, which `logs` leaves out.
+        t.engine.add_snapshot("snp_9", "box-paper-9");
+        t.engine.script(
+            "GET /v1/instances/b9$",
+            Reply::json(
+                200,
+                &json!({"id": "i-9", "name": "b9", "snapshot": "snp_9",
+                "snapshot_name": "box-paper-9", "state": "ready", "log_offset": 5}),
+            ),
+        );
+        t.engine.script(
+            "GET /v1/instances/i-9/logs",
+            Reply::stream(&[
+                r#"{"offset":0,"next":5,"text":"boot"}"#,
+                r#"{"offset":5,"next":14,"text":"\u001b[32mrestored\u001b[0m"}"#,
+            ]),
+        );
+        let (code, out, _) = t.run(&["logs", "b9", "--boot", "--json"]);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v, json!({"box": "b9", "lines": ["boot", "restored"], "next": 14}));
+        assert_eq!(t.engine.seen_of("GET /v1/instances/i-9/logs?from=0").len(), 1);
+        let (_, out, _) = t.run(&["logs", "b9", "--json", "--tail", "1"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["lines"], json!(["restored"]));
+        assert_eq!(t.engine.seen_of("GET /v1/instances/i-9/logs?from=5").len(), 1);
+
+        let (code, out, _) = t.run(&["logs", "b1", "--boot"]);
+        assert_eq!(code, 0);
+        assert_eq!(out, "one\ntwo\nthree\n");
+        let (code, _, err) = t.run(&["logs", "b1", "--json", "--follow"]);
+        assert_eq!(code, 14);
+        assert!(err.contains("can't --follow"), "{err}");
     }
 
     #[test]

@@ -133,23 +133,136 @@ pub struct Snapshot {
     pub eligible: bool,
     pub ineligible_reasons: Vec<IneligibleReason>,
     pub cached: bool,
+    /// Its directory plus its hot file, which is RAM (hugetlbfs or tmpfs), not disk.
     pub bytes: Option<u64>,
+    /// `present`, `missing` (evicted) or `none`.
+    pub hot_state: Option<String>,
+    pub artifacts: Artifacts,
     /// A `broken` listing's reason.
     pub error: Option<String>,
 }
 
 impl Snapshot {
+    /// What people call it: its name, else its id.
+    pub fn handle(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+
     /// Whether a box can restore from it: `ready` (or a listing without a state) and eligible.
     pub fn usable(&self) -> bool {
         self.eligible && self.state.as_deref().is_none_or(|s| s == "ready")
     }
+
+    /// Whether it can never be restored on this host again ("dead"): ineligible, and either a
+    /// broken listing (no reasons), a reason that ends it whatever else is wrong
+    /// ([`IneligibleReason::fatal`]), or every reason one that never comes back
+    /// ([`IneligibleReason::permanent`]). One that may come back
+    /// stays: the host's fingerprint unknown for now (`host_unknown`), built for the other backend
+    /// or another object store, a durable volume that moved on, for a newer Propel
+    /// (`unsupported`), or for a reason this build doesn't know.
+    pub fn dead(&self) -> bool {
+        let r = &self.ineligible_reasons;
+        !self.eligible
+            && (r.is_empty()
+                || r.iter().any(IneligibleReason::fatal)
+                || r.iter().all(IneligibleReason::permanent))
+    }
+
+    /// The disk its removal frees: its disk tier (compressed memory) and vmstate; without a
+    /// written disk tier (memory-only, one still being compressed, or a manifest without
+    /// `artifacts`), `bytes` less a present hot file. Images aren't counted: snapshots of one
+    /// recipe share them, and only the runtime's sweep frees them.
+    pub fn disk_bytes(&self) -> u64 {
+        let a = &self.artifacts;
+        if let Some(d) = a
+            .mem
+            .tiers
+            .disk
+            .as_ref()
+            .filter(|d| d.state.as_deref() != Some("pending"))
+        {
+            return d.bytes.saturating_add(a.vmstate.bytes);
+        }
+        let hot = if self.hot_state.as_deref() == Some("present") {
+            a.mem.bytes
+        } else {
+            0
+        };
+        self.bytes.unwrap_or(0).saturating_sub(hot)
+    }
 }
 
+/// A snapshot's `artifacts` (the sizes Propel Box reads).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Artifacts {
+    pub vmstate: FileSize,
+    pub mem: MemArtifact,
+}
+
+/// `artifacts.mem`: the guest's memory (`bytes`) and where it is kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MemArtifact {
+    pub bytes: u64,
+    pub tiers: MemTiers,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct MemTiers {
+    /// Absent for a memory-only snapshot.
+    pub disk: Option<DiskTier>,
+}
+
+/// `artifacts.mem.tiers.disk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct DiskTier {
+    pub bytes: u64,
+    /// `pending` while it is written in the background, `ready` after.
+    pub state: Option<String>,
+}
+
+/// Anything with a size.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FileSize {
+    pub bytes: u64,
+}
+
+/// Why a snapshot isn't restorable here (`docs/api-v1.md` "IneligibleReason").
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct IneligibleReason {
     pub field: String,
     pub kind: String,
+}
+
+impl IneligibleReason {
+    /// A reason that ends a snapshot whatever else is wrong with it: expired, or its memory lost.
+    pub fn fatal(&self) -> bool {
+        matches!(self.kind.as_str(), "expired" | "memory_lost")
+    }
+
+    /// A reason that never goes away on this host (the engine's `eligibility.rs`): not `ready`
+    /// (`invalid`), expired, its memory or a drive image lost or resized, or built for another
+    /// kernel, CPU, VMM build or runtime assets. A `mismatch` that can come back isn't: the
+    /// other backend (`fingerprint.vmm.name`, gVisor or Firecracker), an object store this
+    /// daemon may be given (`artifacts.mem.tiers.remote.store`), a durable volume's generation
+    /// (`fingerprint.disk_generation`: the same mismatch for a volume that moved on for good and
+    /// one only leased for now, so it can't be told; box snapshots are never durable). Nor is `host_unknown`,
+    /// `unsupported` (a newer Propel restores it) or a kind this build doesn't know.
+    pub fn permanent(&self) -> bool {
+        match self.kind.as_str() {
+            "not_ready" | "expired" | "memory_lost" | "image_missing" | "image_size_mismatch" => true,
+            "mismatch" => !matches!(
+                self.field.as_str(),
+                "fingerprint.vmm.name" | "artifacts.mem.tiers.remote.store" | "fingerprint.disk_generation"
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// One line of a streamed build (`BuildEvent`).
@@ -340,6 +453,82 @@ mod tests {
         assert!(!s.cached);
         assert_eq!(s.max_age_s, Some(604_800));
         assert_eq!(s.bytes, Some(2_147_530_954));
+        assert_eq!(
+            s.disk_bytes(),
+            47_306,
+            "its directory, not the hot file, while the disk tier is pending"
+        );
+        assert!(!s.dead());
+    }
+
+    #[test]
+    fn disk_bytes_leave_out_ram() {
+        let snap = |v: serde_json::Value| serde_json::from_value::<Snapshot>(v).unwrap();
+        let s = snap(
+            serde_json::json!({"id": "a", "bytes": 3000, "artifacts": {"vmstate": {"bytes": 7},
+            "mem": {"bytes": 2000, "tiers": {"disk": {"bytes": 600}}}}}),
+        );
+        assert_eq!(s.disk_bytes(), 607);
+        let memory_only = serde_json::json!({"id": "b", "bytes": 2100, "hot_state": "present",
+            "artifacts": {"mem": {"bytes": 2000, "tiers": {"hot": {"kind": "tmpfs"}}}}});
+        assert_eq!(snap(memory_only.clone()).disk_bytes(), 100);
+        let mut evicted = memory_only;
+        evicted["hot_state"] = "missing".into();
+        assert_eq!(snap(evicted).disk_bytes(), 2100);
+        assert_eq!(snap(serde_json::json!({"id": "c"})).disk_bytes(), 0);
+    }
+
+    #[test]
+    fn dead_is_for_good() {
+        let snap = |eligible: bool, reasons: serde_json::Value| {
+            serde_json::from_value::<Snapshot>(serde_json::json!({"id": "a", "state": "ready",
+                "eligible": eligible, "ineligible_reasons": reasons}))
+            .unwrap()
+        };
+        let r = |field: &str, kind: &str| serde_json::json!({"field": field, "kind": kind});
+        let dead = |reasons: &[serde_json::Value]| snap(false, serde_json::json!(reasons)).dead();
+        assert!(!snap(true, serde_json::json!([])).dead());
+        assert!(dead(&[]), "a broken listing");
+        for gone in [
+            r("state", "not_ready"),
+            r("expires_at", "expired"),
+            r("artifacts.mem.tiers", "memory_lost"),
+            r("artifacts.images[0].path", "image_missing"),
+            r("artifacts.images[1].path", "image_size_mismatch"),
+            r("fingerprint.host_kernel.release", "mismatch"),
+            r("fingerprint.cpu_fingerprint", "mismatch"),
+            r("fingerprint.vmm.version", "mismatch"),
+        ] {
+            assert!(dead(std::slice::from_ref(&gone)), "{gone}");
+        }
+        for back in [
+            r("host", "host_unknown"),
+            r("fingerprint.vmm.name", "mismatch"),
+            r("artifacts.mem.tiers.remote.store", "mismatch"),
+            r("fingerprint.disk_generation", "mismatch"),
+            r("fingerprint.disk_mode", "unsupported"),
+            r("state", "unsupported"),
+            r("somewhere", "a_kind_from_a_newer_engine"),
+        ] {
+            assert!(!dead(std::slice::from_ref(&back)), "{back}");
+            assert!(
+                !dead(&[r("fingerprint.arch", "mismatch"), back.clone()]),
+                "one reason that may come back keeps it: {back}"
+            );
+        }
+        // Expired or its memory lost: gone whatever else is wrong.
+        assert!(dead(&[
+            r("expires_at", "expired"),
+            r("fingerprint.vmm.name", "mismatch")
+        ]));
+        assert!(dead(&[
+            r("host", "host_unknown"),
+            r("artifacts.mem.tiers", "memory_lost")
+        ]));
+        // A state the engine doesn't know is `unsupported`, not a shortcut to dead.
+        let mut newer = snap(false, serde_json::json!([r("state", "unsupported")]));
+        newer.state = Some("sealed".into());
+        assert!(!newer.dead());
     }
 
     #[test]
