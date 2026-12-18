@@ -19,8 +19,8 @@ propel box exec dev "list" --expect "players online"
 propel box stop dev
 ```
 
-The first run builds a snapshot of the server (plugins load and run `onEnable()` once, then);
-every later run with the same inputs restores it.
+The first run builds a snapshot of the server, and every later run with the same inputs restores
+it. Plugins load and run `onEnable()` once, while the snapshot is built, not on each restore.
 
 ## `propel box run [SERVER] [OPTIONS] [-- COMMAND …]`
 
@@ -58,8 +58,9 @@ unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143`
   and address.
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`, `reset BOX`, `logs BOX [-f] [--tail N]`,
   `stop BOX | --all`.
-- `propel box ls`: running boxes and cached snapshots; `propel box prune [--keep N] [--max-age DUR]
-  [--all]` removes cached snapshots (never one in use).
+- `propel box ls`: boxes (exited ones too) and cached snapshots; `propel box prune [--keep N]
+  [--max-age DUR] [--all]` removes cached box snapshots (never one in use; `--keep N` keeps the N
+  newest of each server).
 - `propel box --doctor [--json]`: the checks `propel doctor` shows for Propel Box.
 
 ## Development
