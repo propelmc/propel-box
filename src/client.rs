@@ -15,15 +15,17 @@
 //!   every 2 s; [`Client::build`] passes on only events with a `msg`.
 //! - **`Retry-After`** of a `503` lands in the error's `details.retry_after_s` when the body
 //!   doesn't carry it, so a caller that waits reads one place.
-//! - **A busy store is waited for:** the runtime's store lock is try-only, so while one run removes
-//!   a snapshot (its retention, a prune) another's build, upload, spawn or removal is refused at
-//!   once (`409 in_use`, `details.kind: "store"`, [`Error::store_busy`]). Those four are sent again,
-//!   a poll after the refusal and then twice as long each time (at most [`STORE_RETRY_MAX`]), for
-//!   up to [`StoreWait::request`] (retention's removals: [`StoreWait::retention`]; `Ctx` carries
-//!   both, so tests wait less). A refused one changed nothing the request is about, so that's
-//!   safe; a build's second try queues for room only as long as its first left; an upload asks
-//!   `Expect: 100-continue` ([`crate::http`]), so a refused one isn't sent whole. A stop signal
-//!   ends the wait.
+//! - **A busy store is waited for:** while one run removes a snapshot (its retention, a prune)
+//!   another's build, upload, blob check, spawn, reset or removal is refused (`409 in_use`,
+//!   `details.kind: "store"`, [`Error::store_busy`]): at once by an older runtime, after waiting
+//!   up to 30 s itself by a newer one (whose `HEAD` refusal has no body: a `409` there is the
+//!   store). Those six are sent again, a poll after the refusal and then twice as long each time
+//!   (at most [`STORE_RETRY_MAX`]), for up to [`StoreWait::request`] (retention's removals and
+//!   sweep: [`StoreWait::retention`]; `Ctx` carries both, so tests wait less). A refused one
+//!   changed nothing the request is about, so that's safe; a build's second try queues for room
+//!   only as long as its first left; an upload asks `Expect: 100-continue` ([`crate::http`]),
+//!   so a refused one isn't sent whole. Every request that may wait for the store allows more
+//!   than those 30 s of silence. A stop signal ends the wait.
 //! - **The runtime's clock:** [`Client::snapshots_dated`] also returns the listing's `Date`, the
 //!   clock the snapshots' `created_at` was written on, for their ages.
 //! - A stop signal closes the connection, which cancels a build or spawn on the engine's side.
@@ -68,6 +70,9 @@ pub const REPLAY_RANDOM: Need = Need {
 pub const FLAG_NEEDS: [Need; 2] = [META, REPLAY_RANDOM];
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
+/// A sweep that keeps what changed within a grace (`PruneRequest.grace_s`), so it may run beside
+/// other work.
+pub const PRUNE_GRACE: &str = "snapshots.prune_grace";
 
 /// The biggest JSON answer read whole.
 const JSON_LIMIT: u64 = 64 << 20;
@@ -312,6 +317,8 @@ impl<'c> Client<'c> {
         let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
         let mut e = match serde_json::from_slice::<api::ErrorBody>(&body) {
             Ok(b) => engine::from_engine(b.error),
+            // Only a `HEAD` refusal has no body, and its `409` is the store held past its wait.
+            Err(_) if status == 409 => engine::store_busy(),
             Err(_) => Error::new(
                 match status {
                     401 => code::UNAUTHORIZED,
@@ -374,13 +381,15 @@ impl<'c> Client<'c> {
         Ok(h)
     }
 
-    /// Whether the blob `sha256` (bare hex) is stored.
+    /// Whether the blob `sha256` (bare hex) is stored, waiting for a busy store. A runtime with
+    /// [`PRUNE_GRACE`] renews the blob's grace: a sweep keeps it for that long from now.
     pub fn has_blob(&self, sha256: &str) -> Result<bool> {
-        match self.send(&Request::new("HEAD", format!("/v1/blobs/sha256:{sha256}"))) {
+        let req = Request::new("HEAD", format!("/v1/blobs/sha256:{sha256}"));
+        self.store_waiting(self.ctx.store_wait.request, || match self.send(&req) {
             Ok(_) => Ok(true),
             Err(e) if e.code == code::NOT_FOUND => Ok(false),
             Err(e) => Err(e),
-        }
+        })
     }
 
     /// Sends `attempt` again while the store is busy ([`Error::store_busy`]), a poll after the
@@ -554,19 +563,19 @@ impl<'c> Client<'c> {
     }
 
     /// Sweeps store files nothing references; every snapshot that is usable stays. `dry_run`:
-    /// only what it would remove (the prune report).
-    pub fn sweep(&self, dry_run: bool) -> Result<serde_json::Value> {
-        self.json(
-            "POST",
-            "/v1/snapshots/prune",
-            Some(&api::PruneRequest {
-                keep_expired: true,
-                keep_stale: true,
-                expired: false,
-                stale: false,
-                dry_run,
-            }),
-        )
+    /// only what it would remove (the prune report). `grace`: keep what changed that recently
+    /// (only for a runtime with [`PRUNE_GRACE`]; an older one has none). Waits up to `wait` for
+    /// a busy store.
+    pub fn sweep(&self, dry_run: bool, grace: Option<Duration>, wait: Duration) -> Result<serde_json::Value> {
+        let body = api::PruneRequest {
+            keep_expired: true,
+            keep_stale: true,
+            expired: false,
+            stale: false,
+            dry_run,
+            grace_s: grace.map(|g| g.as_secs()),
+        };
+        self.store_waiting(wait, || self.json("POST", "/v1/snapshots/prune", Some(&body)))
     }
 
     /// Restores an instance, waiting for a busy store.
@@ -604,14 +613,17 @@ impl<'c> Client<'c> {
         Ok(())
     }
 
+    /// Restores instance `id` afresh, waiting for a busy store.
     pub fn reset(&self, id: &str) -> Result<Instance> {
         #[derive(Serialize)]
         struct Reset {}
-        self.json(
-            "POST",
-            &format!("/v1/instances/{}/reset", seg(id)),
-            Some(&Reset {}),
-        )
+        self.store_waiting(self.ctx.store_wait.request, || {
+            self.json(
+                "POST",
+                &format!("/v1/instances/{}/reset", seg(id)),
+                Some(&Reset {}),
+            )
+        })
     }
 
     pub fn exec(&self, id: &str, body: &ExecRequest) -> Result<ExecResponse> {
@@ -910,7 +922,7 @@ mod tests {
         c.kill("i-1").unwrap();
         c.kill("i-1").unwrap();
         assert_eq!(c.instance("i-1").unwrap_err().code, "not_found");
-        assert!(c.sweep(true).unwrap().is_object());
+        assert!(c.sweep(true, None, Duration::ZERO).unwrap().is_object());
         assert_eq!(c.delete_snapshot("nope", true).unwrap_err().code, "not_found");
     }
 
@@ -1044,9 +1056,73 @@ mod tests {
             })
             .unwrap();
         assert_eq!(i.snapshot, s.id);
-        for route in ["POST /v1/blobs", "POST /v1/snapshots", "POST /v1/instances"] {
+        t.engine
+            .script_once(&format!("POST /v1/instances/{}/reset", i.id), Reply::store_busy());
+        let again = c.reset(&i.id).unwrap();
+        assert_eq!(again.snapshot, s.id);
+        for route in [
+            "POST /v1/blobs",
+            "POST /v1/snapshots$",
+            "POST /v1/instances$",
+            "POST /v1/instances/",
+        ] {
             assert_eq!(t.engine.seen_of(route).len(), 2, "{route}");
         }
+    }
+
+    #[test]
+    fn a_bodiless_409_to_a_blob_check_is_a_busy_store() {
+        let t = TestEnv::new();
+        let ctx = t.ctx();
+        let c = Client::open(&ctx, &mut |_| {}).unwrap();
+        let sha = "ab".repeat(32);
+        // The engine's `HEAD` refusal while a prune holds the store past its wait: no body.
+        t.engine.script_once("HEAD /v1/blobs", Reply::store_busy());
+        assert!(!c.has_blob(&sha).unwrap(), "sent again, then absent");
+        assert_eq!(t.engine.seen_of("HEAD /v1/blobs").len(), 2);
+        t.engine.script("HEAD /v1/blobs", Reply::raw(409, ""));
+        let e = c.has_blob(&sha).unwrap_err();
+        assert!(
+            e.store_busy() && e.message.contains("snapshot store is busy"),
+            "{e:?}"
+        );
+        // Another bodiless refusal is still the runtime's HTTP status.
+        t.engine.script("HEAD /v1/blobs", Reply::raw(400, ""));
+        let e = c.has_blob(&sha).unwrap_err();
+        assert_eq!(e.code, code::INTERNAL);
+        assert!(e.message.contains("HTTP 400"), "{e:?}");
+    }
+
+    #[test]
+    fn a_sweep_sends_a_grace_only_when_given_and_waits_for_the_store() {
+        let t = TestEnv::new();
+        let ctx = t.ctx();
+        let c = Client::open(&ctx, &mut |_| {}).unwrap();
+        t.engine
+            .script_once("POST /v1/snapshots/prune", Reply::store_busy());
+        let r = c
+            .sweep(false, Some(Duration::from_secs(600)), ctx.store_wait.request)
+            .unwrap();
+        assert_eq!(r["dry_run"], false);
+        let sent = t.engine.seen_of("POST /v1/snapshots/prune");
+        assert_eq!(sent.len(), 2, "sent again once the store was free");
+        assert_eq!(
+            sent[1].body,
+            serde_json::json!({"keep_expired": true, "keep_stale": true, "expired": false,
+                               "stale": false, "dry_run": false, "grace_s": 600})
+        );
+        c.sweep(true, None, Duration::ZERO).unwrap();
+        assert!(
+            t.engine.seen_of("POST /v1/snapshots/prune")[2]
+                .body
+                .get("grace_s")
+                .is_none(),
+            "no grace: the field isn't sent"
+        );
+        // An older runtime refuses the field.
+        t.set_features(&["blobs"]);
+        let e = c.sweep(true, Some(Duration::ZERO), Duration::ZERO).unwrap_err();
+        assert!(e.message.contains("unknown field `grace_s`"), "{e:?}");
     }
 
     #[test]

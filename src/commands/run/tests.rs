@@ -914,10 +914,18 @@ fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget(
         json!([{"id": "snp_dead", "name": "box-dead-1", "reason": "unusable", "disk_bytes": 1u64 << 30},
                {"id": "snp_old", "name": "box-old-1", "reason": "budget", "disk_bytes": 4u64 << 30}])
     );
-    assert!(
-        t.engine.seen_of("POST /v1/snapshots/prune").is_empty(),
-        "never the sweep"
+    // Then the sweep, with the grace: the two removed snapshots' server images went too.
+    let sweeps = t.engine.seen_of("POST /v1/snapshots/prune");
+    let body = |dry: bool| {
+        json!({"keep_expired": true, "keep_stale": true, "expired": false,
+                                  "stale": false, "dry_run": dry, "grace_s": 600})
+    };
+    assert_eq!(
+        sweeps.iter().map(|r| r.body.clone()).collect::<Vec<_>>(),
+        [body(true), body(false)],
+        "a dry run first"
     );
+    assert_eq!(v["swept_bytes"], 2 * crate::testkit::IMAGE_BYTES);
     assert!(
         !t.engine.seen().iter().any(|r| r.target.contains("force=true")),
         "never forced"
@@ -928,15 +936,118 @@ fn retention_removes_the_unusable_and_the_least_recently_used_beyond_the_budget(
         "one listing of instances, exited ones too"
     );
 
-    // Quiet when nothing goes; one line when something does.
+    // Quiet when nothing goes, and no sweep; one line when something does.
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert!(!err.contains("box snapshot(s)"), "{err}");
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots/prune").len(), 2);
     cached(&t, "snp_more", "box-more-1", 2, 6);
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains("Removed 1 box snapshot(s), 6.0 GiB of disk"),
+        err.contains(
+            "Removed 1 box snapshot(s), 6.0 GiB of disk; the sweep freed 512.0 MiB of images and uploads"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn retentions_sweep_keeps_young_uploads_and_never_runs_without_a_grace() {
+    let t = TestEnv::new();
+    let ctx = t.ctx();
+    let c = client::Client::open(&ctx, &mut |_| {}).unwrap();
+    // Two uploads no snapshot uses: one 11 minutes old, one just now (another run's, for a build
+    // about to start).
+    let mut digests = Vec::new();
+    for (name, body) in [("old.jar", "old"), ("young.jar", "young")] {
+        let f = t.path(name);
+        std::fs::write(&f, body).unwrap();
+        let (sha, n) = crate::inputs::sha256_file(&f).unwrap();
+        c.put_blob(&sha, &f, n).unwrap();
+        digests.push(sha);
+    }
+    t.engine.age_blob(&digests[0], Duration::from_secs(11 * 60));
+    cached(&t, "snp_dead", "box-dead-1", 2, 1);
+    t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["swept_bytes"], crate::testkit::IMAGE_BYTES + 3, "{v}");
+    assert!(!t.engine.has_blob(&digests[0]), "the old upload went");
+    assert!(t.engine.has_blob(&digests[1]), "the young one stays");
+
+    // A runtime without the grace: retention never sweeps (it would take the young upload).
+    t.set_features(&features_without(client::PRUNE_GRACE));
+    cached(&t, "snp_dead", "box-dead-1", 2, 1);
+    t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["pruned"][0]["id"], "snp_dead");
+    assert_eq!(v["swept_bytes"], 0);
+    assert_eq!(
+        t.engine.seen_of("POST /v1/snapshots/prune").len(),
+        2,
+        "only the first run's"
+    );
+    assert!(t.engine.has_blob(&digests[1]));
+}
+
+#[test]
+fn retentions_sweep_spares_other_tools_and_a_busy_store() {
+    let t = TestEnv::new();
+    let dead = |t: &TestEnv| {
+        cached(t, "snp_dead", "box-dead-1", 2, 1);
+        t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
+    };
+    // The sweep would take another tool's broken snapshot: skipped, with a warning.
+    dead(&t);
+    t.engine.script_once(
+        "POST /v1/snapshots/prune",
+        Reply::json(
+            200,
+            &json!({"removed": ["snp_9"], "freed_bytes": 5, "dry_run": true,
+                    "details": [{"what": "snp_9", "reason": "invalid", "bytes": 5}]}),
+        ),
+    );
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Removed 1 box snapshot(s), 1.0 GiB of disk"),
+        "{err}"
+    );
+    assert!(!err.contains("the sweep freed"), "{err}");
+    assert!(err.contains("1 snapshot(s) Propel Box didn't make"), "{err}");
+    assert_eq!(
+        t.engine.seen_of("POST /v1/snapshots/prune").len(),
+        1,
+        "only the dry run"
+    );
+    // The store stays busy: quietly left to the next sweep.
+    dead(&t);
+    t.engine.script("POST /v1/snapshots/prune", Reply::store_busy());
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Removed 1 box snapshot(s)") && !err.contains("Couldn't tidy"),
+        "{err}"
+    );
+    assert!(
+        t.engine.seen_of("POST /v1/snapshots/prune").len() > 2,
+        "it waited for the store"
+    );
+    // Another failure: what went, then why the tidying stopped.
+    dead(&t);
+    t.engine.script(
+        "POST /v1/snapshots/prune",
+        Reply::status(500, "internal", "disk on fire"),
+    );
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Removed 1 box snapshot(s)")
+            && err.contains("Couldn't tidy the box snapshots: disk on fire"),
         "{err}"
     );
 }
@@ -973,15 +1084,14 @@ fn retention_never_takes_a_snapshot_built_or_used_just_now() {
     let t = TestEnv::new();
     let mut ctx = t.ctx();
     ctx.env.set("PROPEL_BOX_CACHE_MAX", "1");
-    // Another run's snapshot, built a minute ago, and one an exited box used a minute ago.
+    // Another run's snapshot, built a minute ago, and one restored from a minute ago.
     let recent = crate::testkit::rfc3339(std::time::SystemTime::now() - Duration::from_secs(60));
     cached(&t, "snp_fresh", "box-fresh-1", 1, 2);
     t.engine
         .edit_snapshot("snp_fresh", &json!({"created_at": recent}));
     cached(&t, "snp_used", "box-used-1", 1, 2);
-    t.engine.add_instance("i-1", "gone", "snp_used");
     t.engine
-        .edit_instance("i-1", &json!({"state": "failed", "created_at": recent}));
+        .edit_snapshot("snp_used", &json!({"last_restored_at": recent}));
     cached(&t, "snp_old", "box-old-1", 1, 2);
     let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
     assert_eq!(code, 0, "{err}");
@@ -1131,6 +1241,30 @@ fn a_snapshot_removed_before_the_spawn_is_built_again_once() {
 }
 
 #[test]
+fn an_upload_swept_before_the_build_is_sent_again_once() {
+    let t = TestEnv::new();
+    let jar = t.jar("p.jar", "name: P\nversion: 1\nmain: p.P\n");
+    let jar = jar.to_str().unwrap();
+    t.engine.lose_uploads(1);
+    let (code, _, err) = t.run(&args(&["--plugin", jar, "--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("An upload was swept before the build used it"),
+        "{err}"
+    );
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots$").len(), 2);
+    assert_eq!(t.engine.seen_of("POST /v1/blobs").len(), 2, "uploaded again");
+    assert_eq!(t.engine.snapshots().len(), 1);
+
+    // Twice: the runtime's refusal.
+    t.engine.lose_uploads(2);
+    let (code, _, err) = t.run(&args(&["--plugin", jar, "--exec", "list", "--no-cache"]));
+    assert_eq!(code, 14, "{err}");
+    assert!(err.contains("was not uploaded"), "{err}");
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots$").len(), 4);
+}
+
+#[test]
 fn a_rebuild_refused_for_room_waits_too() {
     let t = TestEnv::new();
     t.engine.lose_spawns(1);
@@ -1151,12 +1285,19 @@ fn a_busy_store_is_waited_for_at_every_step() {
     let t = TestEnv::new();
     let jar = t.jar("plugins/Hello.jar", "name: Hello\nmain: a.B\nversion: 1\n");
     let p = jar.display().to_string();
+    // A newer runtime's blob check says so without a body.
+    t.engine.script_once("HEAD /v1/blobs", Reply::store_busy());
     t.engine.script_once("POST /v1/blobs", Reply::store_busy());
     t.engine.script_once("POST /v1/snapshots", Reply::store_busy());
     t.engine.script_once("POST /v1/instances", Reply::store_busy());
     let (code, _, err) = t.run(&args(&["--plugin", &p, "--exec", "list"]));
     assert_eq!(code, 0, "{err}");
     assert_eq!(t.engine.seen_of("POST /v1/blobs").len(), 2);
+    assert_eq!(
+        t.engine.seen_of("HEAD /v1/blobs").len(),
+        3,
+        "sent again, then checked once more after the upload"
+    );
     assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 2);
     assert_eq!(t.engine.seen_of("POST /v1/instances$").len(), 2);
     // Busy for good: the runtime's refusal, in propel terms.

@@ -4,6 +4,12 @@
 //! (`HEAD /v1/blobs/sha256:{hex}` first, then `POST /v1/blobs` with `Propel-Sha256`). The request
 //! then names each by digest in its `inputs` ([`crate::api::UploadedInputs`]), under the recipe's
 //! array index, exactly as the engine's own client does: the runtime never reads a host path.
+//!
+//! **A prune's grace** (`snapshots.prune_grace`): a blob no snapshot uses yet is kept by a sweep
+//! only for a while after its last upload or check. Uploads may take long, so once any went, every
+//! input is checked again (and one swept meanwhile uploaded again), as the engine's client does:
+//! each one's grace then starts just before the build. A build that still finds one gone is
+//! uploaded for and sent again once (`commands::run`).
 
 use crate::api::{UploadedFile, UploadedInputs};
 use crate::client::Client;
@@ -85,8 +91,18 @@ pub fn uploaded(inputs: &[Input]) -> UploadedInputs {
     out
 }
 
-/// Uploads each input the runtime lacks (each digest once); returns how many bytes went.
+/// Uploads each input the runtime lacks (each digest once), then, if any went, checks them all
+/// again (module doc); returns how many bytes went.
 pub fn upload(client: &Client<'_>, inputs: &[Input], progress: &mut dyn FnMut(&Input)) -> Result<u64> {
+    let mut sent = upload_missing(client, inputs, progress)?;
+    if sent > 0 {
+        sent += upload_missing(client, inputs, progress)?;
+    }
+    Ok(sent)
+}
+
+/// One pass of [`upload`]: each digest checked once, uploaded when missing.
+fn upload_missing(client: &Client<'_>, inputs: &[Input], progress: &mut dyn FnMut(&Input)) -> Result<u64> {
     let mut seen = Vec::new();
     let mut sent = 0;
     for i in inputs {
@@ -108,7 +124,7 @@ pub fn upload(client: &Client<'_>, inputs: &[Input], progress: &mut dyn FnMut(&I
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::TestEnv;
+    use crate::testkit::{Reply, TestEnv};
 
     #[test]
     fn hashes_and_names_inputs() {
@@ -180,5 +196,26 @@ mod tests {
         assert_eq!(shown, 1);
         assert_eq!(upload(&c, &twice, &mut |_| shown += 1).unwrap(), 0);
         assert_eq!(t.engine.blob_posts(), 1);
+        assert_eq!(
+            t.engine.seen_of("HEAD /v1/blobs").len(),
+            3,
+            "checked, uploaded, checked again; then once, as nothing went"
+        );
+    }
+
+    #[test]
+    fn one_swept_between_the_upload_and_the_check_goes_again() {
+        let t = TestEnv::new();
+        let ctx = t.ctx();
+        let c = Client::open(&ctx, &mut |_| {}).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.jar");
+        std::fs::write(&a, b"abc").unwrap();
+        let i = input(Slot::Plugin(0), &a, "a.jar").unwrap();
+        // The first check finds it missing; after the upload a prune takes it before the second.
+        t.engine.script_once("HEAD /v1/blobs", Reply::pass());
+        t.engine.script_once("HEAD /v1/blobs", Reply::raw(404, ""));
+        assert_eq!(upload(&c, &[i], &mut |_| {}).unwrap(), 6);
+        assert_eq!(t.engine.blob_posts(), 2);
     }
 }
