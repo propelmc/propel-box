@@ -77,8 +77,8 @@ violation is a bug. A rule a machine can check belongs in `clippy.toml`, a test 
 ## Public-Repo Privacy Hygiene
 
 This repository and its full history are public. Tracked files and commits must never contain
-local home directories, real names or personal email addresses (commits are authored as
-`botshashka <65119511+botshashka@users.noreply.github.com>`), or references to private notes by
+local home directories, real names or private personal email addresses (configure your public or
+GitHub noreply identity via repo-local `git config`), or references to private notes by
 path or filename. `scripts/privacy-check.sh` runs in the pre-commit hook and CI's `privacy` job.
 
 ## Commit Convention
