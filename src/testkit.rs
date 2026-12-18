@@ -33,7 +33,12 @@ use std::time::Duration;
 pub const TOKEN: &str = "test-token-0123456789";
 
 /// The fake runtime's features unless a test says otherwise.
-pub const FEATURES: [&str; 3] = ["blobs", "instances.metadata", "plugins.resolve"];
+pub const FEATURES: [&str; 4] = [
+    "blobs",
+    "guest.renew_entropy",
+    "instances.metadata",
+    "plugins.resolve",
+];
 
 /// `connect --json`'s answer.
 pub fn connect_json(endpoint: &str, token_file: Option<&str>, running: bool) -> String {

@@ -286,6 +286,45 @@ fn metadata_needs_the_feature() {
 }
 
 #[test]
+fn replay_random_restores_without_entropy() {
+    let t = TestEnv::new();
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("random replayed"), "{err}");
+    let (code, _, err) = t.run(&args(&["--replay-random", "--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("cache hit") && err.contains("random replayed"),
+        "the same snapshot: {err}"
+    );
+    let (code, _, err) = t.run(&["start", "paper@1.21.4", "--eula", "--replay-random"]);
+    assert_eq!(code, 0, "{err}");
+    let spawns = t.engine.seen_of("POST /v1/instances$");
+    let entropy: Vec<Option<&Value>> = spawns.iter().map(|s| s.body.get("inject_entropy")).collect();
+    assert_eq!(entropy, [None, Some(&json!(false)), Some(&json!(false))]);
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 3);
+
+    // A runtime whose restores don't renew the random state: 13, before anything is built.
+    t.set_features(&["blobs", "instances.metadata", "plugins.resolve"]);
+    let (code, _, err) = t.run(&args(&["--replay-random", "--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        err.contains("can't take --replay-random") && err.contains("propel update"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("propel-engine") && !err.contains("propel setup"),
+        "{err}"
+    );
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 3, "nothing built");
+    assert_eq!(
+        t.engine.seen_of("POST /v1/instances$").len(),
+        3,
+        "nothing spawned"
+    );
+}
+
+#[test]
 fn spawn_failures_still_clean_up() {
     let t = TestEnv::new();
     t.engine.script(

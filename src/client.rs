@@ -44,6 +44,9 @@ use std::time::Duration;
 pub const BLOBS: &str = "blobs";
 /// What `--meta` needs.
 pub const METADATA: &str = "instances.metadata";
+/// What `--replay-random` needs: a runtime whose restores renew the random state (the kernel's and
+/// the JVM's), so that `inject_entropy: false` is what keeps the snapshot's.
+pub const RENEW_ENTROPY: &str = "guest.renew_entropy";
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
 
@@ -1017,6 +1020,7 @@ mod tests {
                 name: "b".into(),
                 wait_capacity_ms: 0,
                 metadata: None,
+                inject_entropy: None,
             })
             .unwrap();
         assert_eq!(i.snapshot, s.id);

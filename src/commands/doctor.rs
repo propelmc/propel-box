@@ -13,6 +13,12 @@ use crate::error::Result;
 use crate::ui::{FAIL, OK, WARN};
 use serde::Serialize;
 
+/// The runtime features only a flag needs, and the flag.
+const OPTIONAL: [(&str, &str); 2] = [
+    (crate::client::METADATA, "--meta"),
+    (crate::client::RENEW_ENTROPY, "--replay-random"),
+];
+
 /// How long the health request may wait: with `connect --no-start`'s 7 s, under `propel doctor`'s 10.
 const HEALTH_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -144,6 +150,12 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                     ));
                     let f = h.features;
                     let has = |x: &str| f.iter().any(|y| y == x);
+                    // What only a flag needs: missing, it is a warning naming the flags.
+                    let lacking: Vec<&str> = OPTIONAL
+                        .iter()
+                        .filter(|(feature, _)| !has(feature))
+                        .map(|(_, flag)| *flag)
+                        .collect();
                     let c = if !has(crate::client::BLOBS) {
                         let mut c = check(
                             "box.features",
@@ -153,12 +165,16 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
-                    } else if !has(crate::client::METADATA) {
+                    } else if !lacking.is_empty() {
                         let mut c = check(
                             "box.features",
                             "Runtime features",
                             "warn",
-                            "--meta needs a newer runtime",
+                            format!(
+                                "{} need{} a newer runtime",
+                                lacking.join(" and "),
+                                if lacking.len() == 1 { "s" } else { "" }
+                            ),
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
@@ -297,6 +313,16 @@ mod tests {
         let (code, out, _) = t.run(&["--doctor", "--json"]);
         assert_eq!(code, 0);
         assert_eq!(statuses(&out)[2].1, "warn");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["checks"][2]["summary"],
+            "--meta and --replay-random need a newer runtime"
+        );
+        t.engine.set_features(&["blobs", "instances.metadata"]);
+        let (code, out, _) = t.run(&["--doctor", "--json"]);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["checks"][2]["summary"], "--replay-random needs a newer runtime");
 
         t.engine
             .script("GET /v1/health", Reply::raw(200, "{}").without_api());

@@ -17,6 +17,12 @@
 //! line, and not again what a refused attempt already said). Running out says how long it
 //! waited. `0` never waits.
 //!
+//! **`--replay-random`** restores with `inject_entropy: false`: the runtime renews neither the
+//! kernel's nor the JVM's random state, so the JVM's generators go on from the snapshot's (a
+//! `reset` keeps that). It needs `guest.renew_entropy` (a runtime whose restores renew it, so the
+//! flag means what it says), checked before anything is built (13 otherwise); the snapshot is the
+//! same either way.
+//!
 //! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
 //! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
 //! `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` (unset on a Unix socket) set, whose exit
@@ -63,6 +69,8 @@ pub struct Plan {
     pub wait_capacity: Duration,
     pub keep_on_fail: bool,
     pub allow_plugin_errors: bool,
+    /// `--replay-random`: restore without renewing the random state (`inject_entropy: false`).
+    pub replay_random: bool,
     /// The box snapshots' disk budget (`PROPEL_BOX_CACHE_MAX`; `0`: none).
     pub cache_max: u64,
 }
@@ -132,6 +140,7 @@ impl Plan {
             wait_capacity: units::parse_duration(&s.wait_capacity)?,
             keep_on_fail: s.keep_on_fail,
             allow_plugin_errors: s.allow_plugin_errors,
+            replay_random: s.replay_random,
             cache_max,
         })
     }
@@ -193,6 +202,9 @@ impl<'c> Session<'c> {
         if self.plan.meta.is_some() {
             client.require(crate::client::METADATA, "--meta")?;
         }
+        if self.plan.replay_random {
+            client.require(crate::client::RENEW_ENTROPY, "--replay-random")?;
+        }
         self.built = Some(built);
         self.upload(ui)?;
         if let Some(n) = &self.built.as_ref().expect("built").bake_note {
@@ -222,8 +234,17 @@ impl<'c> Session<'c> {
         } else {
             format!("built in {}", units::human_duration(build_time))
         };
+        let replay = if self.plan.replay_random {
+            " · random replayed"
+        } else {
+            ""
+        };
         ui.success(
-            &format!("{} · {cache} · {} restore", built.label, ui::duration(restore)),
+            &format!(
+                "{} · {cache} · {} restore{replay}",
+                built.label,
+                ui::duration(restore)
+            ),
             None,
         );
         self.instance = Some(inst);
@@ -298,6 +319,7 @@ impl<'c> Session<'c> {
             name: name.clone(),
             wait_capacity_ms: units::millis(self.plan.wait_capacity),
             metadata: self.plan.meta.clone(),
+            inject_entropy: self.plan.replay_random.then_some(false),
         });
         sp.finish();
         // Not `Error::runtime_down`: this asks whether an answer came at all. A refused spawn
