@@ -27,6 +27,12 @@
 //! take the flag ([`crate::client::REPLAY_RANDOM`]), checked before anything is built (13
 //! otherwise); the snapshot is the same either way.
 //!
+//! **`--snapshot-clock`** restores with `clock_from: "snapshot"`: the wall clock goes on from the
+//! snapshot's time, in step with the monotonic one (a `reset` keeps that; `snapshot_clock` in
+//! `--json`). Checked before anything is built too ([`crate::client::SNAPSHOT_CLOCK`]; 13
+//! otherwise, gVisor included: its servers have the host's clock). A flag and no recipe field: a
+//! recipe says what is in the snapshot, not how it is restored.
+//!
 //! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
 //! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
 //! `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` (unset on a Unix socket) set, whose exit
@@ -75,6 +81,7 @@ pub struct Plan {
     pub keep_on_fail: bool,
     pub allow_plugin_errors: bool,
     pub replay_random: bool,
+    pub snapshot_clock: bool,
     /// The box snapshots' disk budget (`PROPEL_BOX_CACHE_MAX`; `0`: none).
     pub cache_max: u64,
 }
@@ -145,6 +152,7 @@ impl Plan {
             keep_on_fail: s.keep_on_fail,
             allow_plugin_errors: s.allow_plugin_errors,
             replay_random: s.replay_random,
+            snapshot_clock: s.snapshot_clock,
             cache_max,
         })
     }
@@ -168,7 +176,10 @@ struct Session<'c> {
 
 impl<'c> Session<'c> {
     fn new(out: &'c Out<'c>, plan: Plan) -> Session<'c> {
-        let summary = json!({ "replay_random": plan.replay_random });
+        let summary = json!({
+            "replay_random": plan.replay_random,
+            "snapshot_clock": plan.snapshot_clock,
+        });
         Session {
             out,
             plan,
@@ -201,14 +212,15 @@ impl<'c> Session<'c> {
         self.summary["server"] = json!({ "label": built.label, "type": built.software });
         self.client = Some(self.out.connect(ui)?);
         let client = self.client();
-        if !built.inputs.is_empty() {
-            client.require(crate::client::LOCAL_INPUTS)?;
-        }
-        if self.plan.meta.is_some() {
-            client.require(crate::client::META)?;
-        }
-        if self.plan.replay_random {
-            client.require(crate::client::REPLAY_RANDOM)?;
+        for (wanted, need) in [
+            (!built.inputs.is_empty(), crate::client::LOCAL_INPUTS),
+            (self.plan.meta.is_some(), crate::client::META),
+            (self.plan.replay_random, crate::client::REPLAY_RANDOM),
+            (self.plan.snapshot_clock, crate::client::SNAPSHOT_CLOCK),
+        ] {
+            if wanted {
+                client.require(need)?;
+            }
         }
         self.built = Some(built);
         self.upload(ui)?;
@@ -250,9 +262,14 @@ impl<'c> Session<'c> {
         } else {
             ""
         };
+        let clock = if self.plan.snapshot_clock {
+            " · the snapshot's clock"
+        } else {
+            ""
+        };
         ui.success(
             &format!(
-                "{} · {waited}{cache} · {} restore{replay}",
+                "{} · {waited}{cache} · {} restore{replay}{clock}",
                 built.label,
                 ui::duration(restore.work)
             ),
@@ -363,6 +380,7 @@ impl<'c> Session<'c> {
             wait_capacity_ms: units::millis(self.plan.wait_capacity),
             metadata: self.plan.meta.clone(),
             inject_entropy: self.plan.replay_random.then_some(false),
+            clock_from: self.plan.snapshot_clock.then_some("snapshot"),
             owner,
         };
         let mut asked = started;
@@ -563,9 +581,10 @@ fn build_snapshot(
 ) -> Result<(Snapshot, Duration)> {
     let native = !wait.is_zero() && client.has(crate::client::SNAPSHOT_WAIT)?;
     req.wait_capacity_ms = native.then(|| units::millis(wait));
-    let deadline = Instant::now().checked_add(wait);
     let mut waits = Waits::default();
     let mut told = false;
+    // From the first refusal on, as the wait itself is counted.
+    let mut deadline = None;
     loop {
         // Off a terminal, the spinner drops what a refused attempt already printed.
         let r = client.build(&req, &mut |phase, msg| {
@@ -578,7 +597,9 @@ fn build_snapshot(
             Ok(s) => return Ok((s, waits.total())),
         };
         waits.begin();
-        let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
+        let left = deadline
+            .get_or_insert_with(|| Instant::now().checked_add(wait))
+            .map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
         if left.is_zero() {
             return Err(out_of_room(e, waits.total(), "build"));
         }

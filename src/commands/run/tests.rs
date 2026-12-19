@@ -287,6 +287,49 @@ fn metadata_needs_the_feature() {
 }
 
 #[test]
+fn snapshot_clock_restores_at_the_snapshots_time() {
+    let t = TestEnv::new();
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("clock"), "{err}");
+    let (code, _, err) = t.run(&args(&["--snapshot-clock", "--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("cache hit") && err.contains("the snapshot's clock"),
+        "the same snapshot: {err}"
+    );
+    let (code, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--snapshot-clock", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["snapshot_clock"], true);
+    let spawns = t.engine.seen_of("POST /v1/instances$");
+    let from: Vec<Option<&Value>> = spawns.iter().map(|s| s.body.get("clock_from")).collect();
+    assert_eq!(from, [None, Some(&json!("snapshot")), Some(&json!("snapshot"))]);
+
+    // A runtime that can't: 13, before anything is built, and an update only where one helps.
+    t.set_features(&features_without(client::SNAPSHOT_CLOCK.feature));
+    let built = t.engine.seen_of("POST /v1/snapshots").len();
+    let (code, _, err) = t.run(&args(&["--snapshot-clock", "--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        err.contains("can't take --snapshot-clock") && err.contains("propel update"),
+        "{err}"
+    );
+    t.set_backend("gvisor");
+    let (code, _, err) = t.run(&args(&["--snapshot-clock", "--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        err.contains("--snapshot-clock needs Firecracker") && err.contains("Run it without --snapshot-clock"),
+        "{err}"
+    );
+    assert_eq!(
+        t.engine.seen_of("POST /v1/snapshots").len(),
+        built,
+        "nothing built"
+    );
+}
+
+#[test]
 fn replay_random_restores_without_entropy() {
     let t = TestEnv::new();
     let (code, _, err) = t.run(&args(&["--exec", "list"]));

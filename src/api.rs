@@ -85,6 +85,10 @@ pub struct CreateInstanceRequest {
     /// runtime renews it (on one with `guest.renew_entropy`, the kernel's and the JVM's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inject_entropy: Option<bool>,
+    /// `"snapshot"`: the server's clock goes on from the snapshot's time (`--snapshot-clock`).
+    /// Absent: from the host's. Only a runtime with `instances.clock_from` knows the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_from: Option<&'static str>,
     /// Whose it is ([`crate::commands::OWNER`]). Only a runtime with `instances.owner` knows the
     /// field.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -649,6 +653,7 @@ mod tests {
             wait_capacity_ms: 60_000,
             metadata: None,
             inject_entropy: None,
+            clock_from: None,
             owner: None,
         };
         assert_eq!(

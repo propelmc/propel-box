@@ -34,6 +34,15 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   `new Random()` made after the restore (it mixes in the clock), and the kernel's generator
   (`/dev/urandom`, `UUID.randomUUID()`, Java's default `SecureRandom`), which the VM normally
   reseeds by itself, stay fresh.
+- **The clock:** a restore sets the server's clock to now, so for a plugin that counts in wall time
+  (`System.currentTimeMillis()`, `Instant.now()`) everything since the snapshot passes at once: a
+  30 s countdown started in `onEnable()` is over. Ticks, schedulers and `System.nanoTime()` just go
+  on. `--snapshot-clock` lets the clock go on from the snapshot's time too (also after
+  `propel box reset`). The server is then behind by the snapshot's age, and what needs the right
+  time goes wrong: dates in logs and data, tokens, HTTPS to a site whose certificate is newer than
+  the snapshot, and so possibly online-mode logins. Use it for checks of time in the game, not for
+  ones that talk to other services. It needs Propel's Firecracker backend (gVisor servers have the
+  host's clock), and it is no recipe setting: it changes the restore, not the snapshot.
 - **`propel dev` or `propel box`:** iterating on a plugin, with live reload, is `propel dev`;
   repeatable runs, CI and repros are `propel box`.
 - **Room:** a build takes about twice the server's memory, or about once and more time when no
@@ -73,6 +82,7 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--wait-capacity DUR` | how long to wait for room to build the snapshot, and again to start the server (default `60s`; `0` fails at once) |
 | `--allow-plugin-errors` | go on when a plugin fails to load or enable |
 | `--replay-random` | keep the snapshot's random state, so every restore draws the same numbers (see **Randomness**) |
+| `--snapshot-clock` | let the server's clock go on from when the snapshot was built, not from now (see **The clock**) |
 | `--json` | one JSON object on stdout (on stderr when a `COMMAND` owns stdout) |
 
 With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. The server is
