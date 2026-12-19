@@ -16,8 +16,9 @@
 //! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
 //! one refuses it at once (`capacity_exhausted`), so it is sent again after the error's
 //! `retry_after_s` until the time is up, the spinner saying what it waits for (off a terminal one
-//! line, and not again what a refused attempt already said). Running out says how long it
-//! waited. `0` never waits.
+//! line, and not again what a refused attempt already said). Running out says how long it really
+//! waited, and the summary line keeps what was waited apart from the build's and the restore's
+//! time. `0` never waits.
 //!
 //! **`--replay-random`** restores with `inject_entropy: false`: the runtime renews neither the
 //! kernel's nor the JVM's random state, so the JVM's generators go on from the snapshot's (a
@@ -213,7 +214,7 @@ impl<'c> Session<'c> {
         if let Some(n) = &self.built.as_ref().expect("built").bake_note {
             ui.status(n);
         }
-        let mut build_time = self.build_uploaded(ui)?;
+        let mut build = self.build_uploaded(ui)?;
         let mut inst = self.spawn(ui);
         if inst.as_ref().is_err_and(snapshot_gone) {
             // Another run removed it between our build and our spawn: once more, uploads too (a
@@ -226,7 +227,7 @@ impl<'c> Session<'c> {
                 o.remove("snapshot");
             }
             self.upload(ui)?;
-            build_time = self.build_uploaded(ui)?;
+            build = self.build_uploaded(ui)?;
             inst = self.spawn(ui).map_err(removed_again);
         }
         let (inst, restore) = inst?;
@@ -235,7 +236,13 @@ impl<'c> Session<'c> {
         let cache = if self.snapshot.as_ref().is_some_and(|s| s.cached) {
             "cache hit".to_owned()
         } else {
-            format!("built in {}", units::human_duration(build_time))
+            format!("built in {}", units::human_duration(build.work))
+        };
+        let waited = build.waited + restore.waited;
+        let waited = if waited < NOTABLE {
+            String::new()
+        } else {
+            format!("waited {} for room · ", units::human_duration(waited))
         };
         let replay = if self.plan.replay_random {
             " · random replayed"
@@ -244,9 +251,9 @@ impl<'c> Session<'c> {
         };
         ui.success(
             &format!(
-                "{} · {cache} · {} restore{replay}",
+                "{} · {waited}{cache} · {} restore{replay}",
                 built.label,
-                ui::duration(restore)
+                ui::duration(restore.work)
             ),
             None,
         );
@@ -273,7 +280,7 @@ impl<'c> Session<'c> {
     /// [`Session::build`] once its inputs are uploaded. One a prune swept before the build used
     /// it (the build's `invalid_argument`: `blob sha256:… was not uploaded`) is uploaded again,
     /// and the build sent once more.
-    fn build_uploaded(&mut self, ui: &mut Ui) -> Result<Duration> {
+    fn build_uploaded(&mut self, ui: &mut Ui) -> Result<Took> {
         match self.build(ui) {
             Err(e) if upload_swept(&e) => {
                 ui.status(
@@ -287,7 +294,7 @@ impl<'c> Session<'c> {
     }
 
     /// Builds (or finds) the snapshot of `self.built`: how long it took.
-    fn build(&mut self, ui: &mut Ui) -> Result<Duration> {
+    fn build(&mut self, ui: &mut Ui) -> Result<Took> {
         let built = self.built.as_ref().expect("prepared");
         let started = Instant::now();
         let sp = ui.spin(&format!("Building {}", built.label));
@@ -306,10 +313,11 @@ impl<'c> Session<'c> {
             origin: built.origin.clone(),
             inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
             wait_capacity_ms: None,
+            fail_on_log: self.fail_on_log()?,
         };
-        let snap = build_snapshot(self.out.ctx, self.client(), req, self.plan.wait_capacity, &sp);
+        let r = build_snapshot(self.out.ctx, self.client(), req, self.plan.wait_capacity, &sp);
         sp.finish();
-        let snap = snap.map_err(|e| self.build_failure(e))?;
+        let (snap, waited) = r.map_err(|e| self.build_failure(e))?;
         self.summary["snapshot"] = json!({ "id": snap.id, "name": snap.name, "cached": snap.cached });
         let g = &snap.guest.server;
         if !g.kind.is_empty() {
@@ -318,17 +326,32 @@ impl<'c> Session<'c> {
             self.summary["server"]["build"] = json!(g.build);
         }
         self.snapshot = Some(snap);
-        Ok(started.elapsed())
+        Ok(Took {
+            waited,
+            work: started.elapsed().saturating_sub(waited),
+        })
     }
 
-    /// Restores a server from the snapshot, named before the request goes: it and its restore
-    /// time.
-    fn spawn(&mut self, ui: &mut Ui) -> Result<(Instance, Duration)> {
+    /// What the runtime stops the build at: a plugin failure, unless a run goes on with one, or
+    /// leaves the server up for a look at it (`--keep-on-fail`).
+    fn fail_on_log(&self) -> Result<Vec<String>> {
+        let stop = !self.plan.allow_plugin_errors && !self.plan.keep_on_fail;
+        Ok(if stop && self.client().has(crate::client::FAIL_ON_LOG)? {
+            logscan::fail_on_log()
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// Restores a server from the snapshot, named before the request goes: it and how long that
+    /// took.
+    fn spawn(&mut self, ui: &mut Ui) -> Result<(Instance, Took)> {
         let name = self
             .plan
             .label
             .clone()
             .unwrap_or_else(|| format!("{}{}", recipe::PREFIX, recipe::random_hex()));
+        let owner = self.client().has(crate::client::OWNER)?.then_some(super::OWNER);
         self.instance_name = Some(name.clone());
         let started = Instant::now();
         let sp = ui.spin("Starting the server");
@@ -339,7 +362,9 @@ impl<'c> Session<'c> {
             wait_capacity_ms: units::millis(self.plan.wait_capacity),
             metadata: self.plan.meta.clone(),
             inject_entropy: self.plan.replay_random.then_some(false),
+            owner,
         });
+        let took = started.elapsed();
         sp.finish();
         // Not `Error::runtime_down`: this asks whether an answer came at all. A refused spawn
         // (a 401 or another API included) leaves nothing behind, and the name may be someone
@@ -359,14 +384,17 @@ impl<'c> Session<'c> {
                     "'propel box stop {name}' first, or choose another --label"
                 ))
             } else {
-                out_of_room(e, wait, "start the server")
+                // Nothing but the wait for room came before a refusal for it.
+                let waited = if wait.is_zero() { wait } else { took };
+                out_of_room(e, waited, "start the server")
             }
         })?;
-        let restore = inst
-            .timings_ms
-            .api_to_ready
-            .map_or_else(|| started.elapsed(), |ms| Duration::from_secs_f64(ms / 1000.0));
-        Ok((inst, restore))
+        let ms = |ms: f64| Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+        let took = inst.timings_ms.api_to_ready.map_or(took, ms);
+        let queued = inst.timings_ms.admit.map_or(Duration::ZERO, ms);
+        let waited = if queued < NOTABLE { Duration::ZERO } else { queued };
+        let work = took.saturating_sub(waited);
+        Ok((inst, Took { waited, work }))
     }
 
     /// Retention ([`cache::retain`]), once this run is cleaned up, unless a stop signal ended it
@@ -403,11 +431,15 @@ impl<'c> Session<'c> {
     /// A build error: a plugin failure when its log tail says so.
     fn build_failure(&mut self, e: Error) -> Error {
         let e = e.in_build();
-        let found = logscan::failures(&e.detail.join("\n"));
-        if found.is_empty() || self.plan.allow_plugin_errors {
+        let log = server_lines(&e.detail);
+        let found = logscan::failures(&log.join("\n"));
+        let Some(first) = found.first().filter(|_| !self.plan.allow_plugin_errors) else {
             return e;
-        }
-        let tail = e.detail[e.detail.len().saturating_sub(TAIL)..].to_vec();
+        };
+        // From the failure on: its cause follows it.
+        let at = log.iter().position(|l| strip_ansi(l).trim_end() == first);
+        let tail = log.iter().skip(at.unwrap_or(0)).take(TAIL);
+        let tail = tail.map(|l| strip_ansi(l)).collect();
         plugin_failure(
             "A plugin failed while the snapshot was built",
             found,
@@ -506,46 +538,114 @@ fn removed_again(e: Error) -> Error {
     .with_details(*e.details)
 }
 
-/// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc).
+/// The server's own lines of a failed boot's `log_tail`, where `fc: ` and `serial: ` ones (the
+/// VM's) come before its `paper: ` ones.
+fn server_lines(tail: &[String]) -> Vec<&str> {
+    let server: Vec<&str> = tail.iter().filter_map(|l| l.strip_prefix("paper: ")).collect();
+    if server.is_empty() {
+        tail.iter().map(String::as_str).collect()
+    } else {
+        server
+    }
+}
+
+/// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc): it, and how
+/// long it waited.
 fn build_snapshot(
     ctx: &crate::ctx::Ctx,
     client: &Client<'_>,
     mut req: api::CreateSnapshotRequest,
     wait: Duration,
     sp: &ui::Spinner,
-) -> Result<Snapshot> {
+) -> Result<(Snapshot, Duration)> {
     let native = !wait.is_zero() && client.has(crate::client::SNAPSHOT_WAIT)?;
     req.wait_capacity_ms = native.then(|| units::millis(wait));
     let deadline = Instant::now().checked_add(wait);
-    let mut waited = false;
+    let mut waits = Waits::default();
+    let mut told = false;
     loop {
+        let sent = Instant::now();
         // Off a terminal, the spinner drops what a refused attempt already printed.
-        let r = client.build(&req, &mut |phase, msg| sp.substatus(&format!("{phase}: {msg}")));
+        let r = client.build(&req, &mut |phase, msg| {
+            if native {
+                waits.heard(msg);
+            }
+            sp.substatus(&format!("{phase}: {msg}"));
+        });
         let e = match r {
             Err(e) if !native && e.code == code::CAPACITY_EXHAUSTED => e,
-            r => return r.map_err(|e| out_of_room(e, wait, "build")),
+            Err(e) => return Err(out_of_room(e, waits.current(), "build")),
+            Ok(s) if native => return Ok((s, waits.total())),
+            Ok(s) => return Ok((s, waits.since.map_or(Duration::ZERO, |t| sent - t))),
         };
+        waits.begin();
         let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
         if left.is_zero() {
-            return Err(out_of_room(e, wait, "build"));
+            return Err(out_of_room(e, waits.current(), "build"));
         }
         // One line off a terminal; on one, the latest numbers.
-        if !waited || sp.animated() {
+        if !told || sp.animated() {
             sp.substatus(&waiting_for(&e));
-            waited = true;
+            told = true;
         }
         ctx.pause(retry_after(&e).max(ctx.poll).min(left))?;
     }
 }
 
-/// A `capacity_exhausted` after waiting `wait` to `what` (`build`, `start`) says so.
-fn out_of_room(e: Error, wait: Duration, what: &str) -> Error {
-    if e.code != code::CAPACITY_EXHAUSTED || wait.is_zero() {
+/// How long something took, what it waited for room apart.
+#[derive(Debug, Clone, Copy)]
+struct Took {
+    waited: Duration,
+    work: Duration,
+}
+
+/// The least wait worth a word.
+const NOTABLE: Duration = Duration::from_secs(1);
+
+/// When a build waited for room: from a `waiting for room` (the runtime's progress line, or its
+/// refusal of one that can't queue) to the next thing it says.
+#[derive(Debug, Default)]
+struct Waits {
+    since: Option<Instant>,
+    before: Duration,
+}
+
+impl Waits {
+    /// The runtime's progress line `msg`.
+    fn heard(&mut self, msg: &str) {
+        if msg.starts_with(WAITING) {
+            self.begin();
+        } else {
+            self.before = self.total();
+            self.since = None;
+        }
+    }
+
+    fn begin(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// The wait under way.
+    fn current(&self) -> Duration {
+        self.since.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    fn total(&self) -> Duration {
+        self.before + self.current()
+    }
+}
+
+/// How the runtime, and Propel Box for one that can't queue, say that a build waits.
+const WAITING: &str = "waiting for room";
+
+/// A `capacity_exhausted` that ended a wait of `waited` to `what` (`build`, `start`) says so.
+fn out_of_room(e: Error, waited: Duration, what: &str) -> Error {
+    if e.code != code::CAPACITY_EXHAUSTED || waited < NOTABLE {
         return e;
     }
     e.with_detail(format!(
         "Waited {} for room to {what}",
-        units::human_duration(wait)
+        units::human_duration(waited)
     ))
 }
 
@@ -556,9 +656,9 @@ fn waiting_for(e: &Error) -> String {
     let unit = d["unit"].as_str().map_or(String::new(), |u| format!(" {u}"));
     match (d["need"].as_u64(), d["available"].as_u64()) {
         (Some(need), Some(avail)) => {
-            format!("waiting for room: needs {need}{unit}, {avail}{unit} available")
+            format!("{WAITING}: needs {need}{unit}, {avail}{unit} available")
         }
-        _ => "waiting for room".to_owned(),
+        _ => WAITING.to_owned(),
     }
 }
 

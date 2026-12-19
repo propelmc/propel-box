@@ -43,11 +43,13 @@ use std::time::Duration;
 pub const TOKEN: &str = "test-token-0123456789";
 
 /// The fake runtime's features unless a test says otherwise.
-pub const FEATURES: [&str; 5] = [
+pub const FEATURES: [&str; 7] = [
     "blobs",
     "guest.renew_entropy",
     "instances.metadata",
+    crate::client::OWNER,
     "plugins.resolve",
+    crate::client::FAIL_ON_LOG,
     crate::client::PRUNE_GRACE,
 ];
 
@@ -94,6 +96,8 @@ pub struct Reply {
     pub to_eof: bool,
     /// A stream's lines go out this far apart (zero: at once).
     pub pace: Duration,
+    /// The answer takes this long to come.
+    pub after: Duration,
     /// More headers.
     pub headers: Vec<(String, String)>,
 }
@@ -107,6 +111,7 @@ impl Reply {
             api: Some("1".into()),
             to_eof: false,
             pace: Duration::ZERO,
+            after: Duration::ZERO,
             headers: Vec::new(),
         }
     }
@@ -156,6 +161,7 @@ impl Reply {
             api: Some("1".into()),
             to_eof: true,
             pace: Duration::ZERO,
+            after: Duration::ZERO,
             headers: Vec::new(),
         }
     }
@@ -169,6 +175,12 @@ impl Reply {
     /// The same stream, a line every `d` (a client that leaves ends it).
     pub fn paced(mut self, d: Duration) -> Reply {
         self.pace = d;
+        self
+    }
+
+    /// The same answer, `d` later.
+    pub fn after(mut self, d: Duration) -> Reply {
+        self.after = d;
         self
     }
 
@@ -384,6 +396,16 @@ impl FakeEngine {
             .to_owned();
         s.instances
             .push(instance(id, Some(name), snapshot, &snap_name, 0));
+    }
+
+    /// Moves instance `id` onto a new snapshot `snapshot` named `name`, as a checkpoint does.
+    pub fn checkpoint(&self, id: &str, snapshot: &str, name: &str) {
+        self.add_snapshot(snapshot, name);
+        let mut s = self.st();
+        for i in s.instances.iter_mut().filter(|i| i["id"] == id) {
+            i["snapshot"] = json!(snapshot);
+            i["snapshot_name"] = json!(name);
+        }
     }
 
     pub fn snapshots(&self) -> Vec<Value> {
@@ -618,6 +640,7 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
         head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
     }
     head.push_str("\r\n");
+    std::thread::sleep(reply.after);
     let _ = w.write_all(head.as_bytes());
     if method != "HEAD" {
         if reply.pace.is_zero() {
@@ -893,6 +916,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
     if s.has(crate::client::SNAPSHOT_WAIT) {
         fields.push("wait_capacity_ms");
     }
+    if s.has(crate::client::FAIL_ON_LOG) {
+        fields.push("fail_on_log");
+    }
     if let Some(r) = strict(req, &fields) {
         return r;
     }
@@ -995,25 +1021,26 @@ fn build(s: &mut State, req: &Value) -> Reply {
 }
 
 fn spawn(s: &mut State, req: &Value) -> Reply {
-    if let Some(r) = strict(
-        req,
-        &[
-            "snapshot",
-            "name",
-            "count",
-            "clock_offset_ms",
-            "wait",
-            "timeout_ms",
-            "wait_capacity_ms",
-            "rebuild_stale",
-            "replace",
-            "inject_entropy",
-            "auto_name",
-            "volume",
-            "wake",
-            "metadata",
-        ],
-    ) {
+    let mut fields = vec![
+        "snapshot",
+        "name",
+        "count",
+        "clock_offset_ms",
+        "wait",
+        "timeout_ms",
+        "wait_capacity_ms",
+        "rebuild_stale",
+        "replace",
+        "inject_entropy",
+        "auto_name",
+        "volume",
+        "wake",
+        "metadata",
+    ];
+    if s.has(crate::client::OWNER) {
+        fields.push("owner");
+    }
+    if let Some(r) = strict(req, &fields) {
         return r;
     }
     let snap = req["snapshot"].as_str().unwrap_or("");
@@ -1049,13 +1076,16 @@ fn spawn(s: &mut State, req: &Value) -> Reply {
     let id = format!("i-{}", s.next);
     let log = format!("{}[12:00:05 INFO]: restored\n", s.boot_log);
     let offset = s.boot_log.len() as u64;
-    let v = instance(
+    let mut v = instance(
         &id,
         name,
         found["id"].as_str().unwrap_or(""),
         found["name"].as_str().unwrap_or(""),
         offset,
     );
+    if let Some(o) = req.get("owner") {
+        v["owner"] = o.clone();
+    }
     s.logs.insert(id, log);
     s.instances.push(v.clone());
     restored(s, found["id"].as_str().unwrap_or(""));

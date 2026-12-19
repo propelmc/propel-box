@@ -71,9 +71,17 @@ impl<'c> Out<'c> {
     }
 }
 
-/// Whether an instance is one Propel Box started.
+/// The `owner` of the servers Propel Box starts.
+pub const OWNER: &str = "box";
+
+/// Whether an instance is one Propel Box started: its owner says so, whatever snapshot it is on (a
+/// checkpoint puts it on one of another name). One without an owner (an older runtime's, or from
+/// before that was sent) is told by its snapshot's name.
 pub fn is_box(i: &Instance) -> bool {
-    i.snapshot_name.as_deref().is_some_and(crate::recipe::is_box_name)
+    match &i.owner {
+        Some(o) => o == OWNER,
+        None => i.snapshot_name.as_deref().is_some_and(crate::recipe::is_box_name),
+    }
 }
 
 /// The box named `target` (a name or id).
@@ -122,6 +130,11 @@ mod tests {
         assert_eq!(find_box(&c, "b1").unwrap().id, "i-1");
         let e = find_box(&c, "other").unwrap_err();
         assert!(e.message.contains("isn't a Propel Box server"));
+        let theirs = Instance {
+            owner: Some("ci".into()),
+            ..c.instance("b1").unwrap()
+        };
+        assert!(!is_box(&theirs), "on a box snapshot, but someone else's");
         let e = find_box(&c, "nope").unwrap_err();
         assert_eq!(e.code, "not_found");
         assert!(e.hint.unwrap().contains("propel box ls"));

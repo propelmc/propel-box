@@ -73,6 +73,10 @@ pub const REPLAY_RANDOM: Need = Need {
 pub const FLAG_NEEDS: [Need; 2] = [META, REPLAY_RANDOM];
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
+/// `owner` on `POST /v1/instances` ([`crate::api::CreateInstanceRequest::owner`]).
+pub const OWNER: &str = "instances.owner";
+/// `fail_on_log` on `POST /v1/snapshots` ([`crate::api::CreateSnapshotRequest::fail_on_log`]).
+pub const FAIL_ON_LOG: &str = "snapshots.fail_on_log";
 /// A sweep that keeps what changed within a grace (`PruneRequest.grace_s`), so it may run beside
 /// other work.
 pub const PRUNE_GRACE: &str = "snapshots.prune_grace";
@@ -838,6 +842,7 @@ mod tests {
             origin: None,
             inputs: None,
             wait_capacity_ms: None,
+            fail_on_log: Vec::new(),
         };
         let mut events = Vec::new();
         let s = c
@@ -1056,6 +1061,7 @@ mod tests {
             origin: None,
             inputs: None,
             wait_capacity_ms: None,
+            fail_on_log: Vec::new(),
         };
         let s = c.build(&req, &mut |_, _| {}).unwrap();
         t.engine.script_once("POST /v1/instances", Reply::store_busy());
@@ -1066,6 +1072,7 @@ mod tests {
                 wait_capacity_ms: 0,
                 metadata: None,
                 inject_entropy: None,
+                owner: None,
             })
             .unwrap();
         assert_eq!(i.snapshot, s.id);
@@ -1156,6 +1163,7 @@ mod tests {
             origin: None,
             inputs: None,
             wait_capacity_ms: Some(60_000),
+            fail_on_log: Vec::new(),
         };
         c.build(&req, &mut |_, _| {}).unwrap();
         let waits: Vec<u64> = t

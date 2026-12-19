@@ -36,8 +36,11 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   reseeds by itself, stay fresh.
 - **`propel dev` or `propel box`:** iterating on a plugin, with live reload, is `propel dev`;
   repeatable runs, CI and repros are `propel box`.
-- **Room:** a build needs about twice the server's memory (a 6 GiB runtime builds one 2 GiB
-  server at a time); a smaller `--mem` fits more at once.
+- **Room:** a build needs about twice the server's memory, and so does a running server (its
+  snapshot in memory, plus all the server itself may come to write; servers on one snapshot share
+  the first half). So a 6 GiB runtime builds, or runs, one 2 GiB server at a time, and two 1 GiB
+  ones side by side. What doesn't fit waits (`--wait-capacity`); a smaller `--mem` fits more at
+  once, and so does a bigger runtime (on a Mac, `propel config --memory 12`, in GiB).
 - **Old snapshots go by themselves:** after each `run` and `start`, box snapshots that can never
   be restored here again are removed, then the least recently used (last restored from, else
   built) while they take more than 10 GiB of disk (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number
