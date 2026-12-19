@@ -331,8 +331,8 @@ pub struct Port {
 #[serde(default)]
 pub struct Timings {
     pub api_to_ready: Option<f64>,
-    /// Of that, until it was admitted: mostly what it queued for room.
-    pub admit: Option<f64>,
+    /// Of that, how long it only waited for room (an older runtime doesn't say).
+    pub queued: Option<f64>,
     pub load_to_slp: Option<f64>,
 }
 

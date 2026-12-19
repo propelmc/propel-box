@@ -28,10 +28,11 @@ reset'), so every restore draws the same numbers. The server's ticks draw too: f
 line up, freeze the game in the snapshot (a recipe's warmup \"tick freeze\"). A new Random() made
 after the restore, and the kernel's generator, stay fresh (README: Randomness).
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
-A build needs about twice the server's memory, and so does a running server (servers on one
-snapshot share half of it): a 6 GiB runtime builds, or runs, one 2 GiB server at a time, and two
-1 GiB ones side by side. What doesn't fit waits (--wait-capacity); a smaller --mem fits more at
-once, and so does a bigger runtime (on a Mac, 'propel config --memory 12', in GiB).
+A build takes about twice the server's memory (about once, and more time, when no more is free),
+and so does a running server (servers on one snapshot share half of it): a 6 GiB runtime runs one
+2 GiB server at a time, and two 1 GiB ones side by side. What doesn't fit waits (--wait-capacity);
+a smaller --mem fits more at once, and so does a bigger runtime (on a Mac, 'propel config
+--memory 12', in GiB).
 Afterwards, box snapshots that can't be restored any more go, then the least recently used (last
 restored from, else built) while they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB;
 0: no limit). Never one in use or the one the run used; the budget never takes one created or

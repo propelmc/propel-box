@@ -6,7 +6,8 @@
 //! ([`crate::inputs`]) → build or find the snapshot (`POST /v1/snapshots`, streamed; its
 //! phases' messages under the spinner, keepalives never) → restore (`POST /v1/instances`, named
 //! before it is sent, so a cancelled spawn can still be removed) → scan the log for plugin
-//! failures ([`crate::logscan`]) → work → clean up → retention. A spawn answered `not_found` for
+//! failures ([`crate::logscan`]; a runtime with `snapshots.fail_on_log` already stops the build at
+//! one, except under `--allow-plugin-errors` and `--keep-on-fail`) → work → clean up → retention. A spawn answered `not_found` for
 //! the snapshot it just built or found (another run removed it in between) uploads and builds
 //! again, once; twice is a restore failure (11). A build that finds an input it was sent gone
 //! (another run's prune swept it: `blob sha256:… was not uploaded`) uploads and builds again,
@@ -227,7 +228,7 @@ impl<'c> Session<'c> {
                 o.remove("snapshot");
             }
             self.upload(ui)?;
-            build = self.build_uploaded(ui)?;
+            build = build.and(self.build_uploaded(ui)?);
             inst = self.spawn(ui).map_err(removed_again);
         }
         let (inst, restore) = inst?;
@@ -356,14 +357,17 @@ impl<'c> Session<'c> {
         let started = Instant::now();
         let sp = ui.spin("Starting the server");
         let snapshot = self.snapshot.as_ref().expect("built");
-        let inst = self.client().spawn(&CreateInstanceRequest {
+        let req = CreateInstanceRequest {
             snapshot: snapshot.id.clone(),
             name: name.clone(),
             wait_capacity_ms: units::millis(self.plan.wait_capacity),
             metadata: self.plan.meta.clone(),
             inject_entropy: self.plan.replay_random.then_some(false),
             owner,
-        });
+        };
+        let mut asked = started;
+        let inst = self.client().spawn(&req, &mut asked);
+        let answered = asked.elapsed();
         let took = started.elapsed();
         sp.finish();
         // Not `Error::runtime_down`: this asks whether an answer came at all. A refused spawn
@@ -384,15 +388,14 @@ impl<'c> Session<'c> {
                     "'propel box stop {name}' first, or choose another --label"
                 ))
             } else {
-                // Nothing but the wait for room came before a refusal for it.
-                let waited = if wait.is_zero() { wait } else { took };
+                // All the runtime does before it refuses a start for room is wait for it.
+                let waited = if wait.is_zero() { wait } else { answered };
                 out_of_room(e, waited, "start the server")
             }
         })?;
         let ms = |ms: f64| Duration::from_secs_f64(ms.max(0.0) / 1000.0);
         let took = inst.timings_ms.api_to_ready.map_or(took, ms);
-        let queued = inst.timings_ms.admit.map_or(Duration::ZERO, ms);
-        let waited = if queued < NOTABLE { Duration::ZERO } else { queued };
+        let waited = inst.timings_ms.queued.map_or(Duration::ZERO, ms);
         let work = took.saturating_sub(waited);
         Ok((inst, Took { waited, work }))
     }
@@ -564,24 +567,20 @@ fn build_snapshot(
     let mut waits = Waits::default();
     let mut told = false;
     loop {
-        let sent = Instant::now();
         // Off a terminal, the spinner drops what a refused attempt already printed.
         let r = client.build(&req, &mut |phase, msg| {
-            if native {
-                waits.heard(msg);
-            }
+            waits.heard(msg);
             sp.substatus(&format!("{phase}: {msg}"));
         });
         let e = match r {
             Err(e) if !native && e.code == code::CAPACITY_EXHAUSTED => e,
-            Err(e) => return Err(out_of_room(e, waits.current(), "build")),
-            Ok(s) if native => return Ok((s, waits.total())),
-            Ok(s) => return Ok((s, waits.since.map_or(Duration::ZERO, |t| sent - t))),
+            Err(e) => return Err(out_of_room(e, waits.total(), "build")),
+            Ok(s) => return Ok((s, waits.total())),
         };
         waits.begin();
         let left = deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
         if left.is_zero() {
-            return Err(out_of_room(e, waits.current(), "build"));
+            return Err(out_of_room(e, waits.total(), "build"));
         }
         // One line off a terminal; on one, the latest numbers.
         if !told || sp.animated() {
@@ -599,11 +598,22 @@ struct Took {
     work: Duration,
 }
 
+impl Took {
+    /// Both, one after the other.
+    fn and(self, next: Took) -> Took {
+        Took {
+            waited: self.waited + next.waited,
+            work: self.work + next.work,
+        }
+    }
+}
+
 /// The least wait worth a word.
 const NOTABLE: Duration = Duration::from_secs(1);
 
-/// When a build waited for room: from a `waiting for room` (the runtime's progress line, or its
-/// refusal of one that can't queue) to the next thing it says.
+/// How long a build waited for room, all its waits together (each of its VMs may wait): each from
+/// a `waiting for room` (the runtime's progress line, or its refusal of a build it can't queue) to
+/// the next thing the runtime says.
 #[derive(Debug, Default)]
 struct Waits {
     since: Option<Instant>,
@@ -625,13 +635,9 @@ impl Waits {
         self.since.get_or_insert_with(Instant::now);
     }
 
-    /// The wait under way.
-    fn current(&self) -> Duration {
-        self.since.map_or(Duration::ZERO, |t| t.elapsed())
-    }
-
+    /// The wait under way included.
     fn total(&self) -> Duration {
-        self.before + self.current()
+        self.before + self.since.map_or(Duration::ZERO, |t| t.elapsed())
     }
 }
 

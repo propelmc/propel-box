@@ -595,14 +595,20 @@ impl<'c> Client<'c> {
         self.store_waiting(wait, || self.json("POST", "/v1/snapshots/prune", Some(&body)))
     }
 
-    /// Restores an instance, waiting for a busy store.
-    pub fn spawn(&self, body: &api::CreateInstanceRequest) -> Result<Instance> {
+    /// Restores an instance, waiting for a busy store; `asked`: when the request was last sent,
+    /// since each one waits for room afresh.
+    pub fn spawn(
+        &self,
+        body: &api::CreateInstanceRequest,
+        asked: &mut std::time::Instant,
+    ) -> Result<Instance> {
         let bytes = serde_json::to_vec(body).map_err(|e| Error::internal(format!("encode request: {e}")))?;
         let req = Request::new("POST", "/v1/instances")
             .header("Content-Type", "application/json")
             .body(Body::Bytes(&bytes))
             .idle(Duration::from_millis(body.wait_capacity_ms) + SPAWN_IDLE);
         self.store_waiting(self.ctx.store_wait.request, || {
+            *asked = std::time::Instant::now();
             let r = self.send(&req)?;
             let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
             serde_json::from_slice(&body)
@@ -1065,16 +1071,18 @@ mod tests {
         };
         let s = c.build(&req, &mut |_, _| {}).unwrap();
         t.engine.script_once("POST /v1/instances", Reply::store_busy());
-        let i = c
-            .spawn(&api::CreateInstanceRequest {
-                snapshot: s.id.clone(),
-                name: "b".into(),
-                wait_capacity_ms: 0,
-                metadata: None,
-                inject_entropy: None,
-                owner: None,
-            })
-            .unwrap();
+        let req = api::CreateInstanceRequest {
+            snapshot: s.id.clone(),
+            name: "b".into(),
+            wait_capacity_ms: 0,
+            metadata: None,
+            inject_entropy: None,
+            owner: None,
+        };
+        let first = std::time::Instant::now();
+        let mut asked = first;
+        let i = c.spawn(&req, &mut asked).unwrap();
+        assert!(asked - first >= c.ctx.poll, "asked again after a poll");
         assert_eq!(i.snapshot, s.id);
         t.engine
             .script_once(&format!("POST /v1/instances/{}/reset", i.id), Reply::store_busy());

@@ -786,13 +786,62 @@ fn the_summary_keeps_the_wait_apart() {
         Reply::stream(&[room, boot, built]).paced(Duration::from_millis(1100)),
     );
     let spawned = json!({"id": "i-9", "name": "x", "state": "ready", "snapshot": "snp_0000000000000001",
-        "timings_ms": {"api_to_ready": 93_800.0, "admit": 92_000.0}});
-    t.engine.script("POST /v1/instances", Reply::json(201, &spawned));
+        "timings_ms": {"api_to_ready": 93_800.0, "admit": 92_500.0, "queued": 92_000.0}});
+    t.engine
+        .script_once("POST /v1/instances", Reply::json(201, &spawned));
     t.engine.script("GET /v1/instances/i-9/logs", Reply::stream(&[]));
     let (code, _, err) = t.run(&["start", "paper@1.21.4", "--eula"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("waited 1m33s for room · built in 1."), "{err}");
     assert!(err.contains("· 1.8s restore"), "{err}");
+
+    // An older runtime doesn't tell waiting from making room: no wait is claimed.
+    let spawned = json!({"id": "i-9", "name": "x", "state": "ready", "snapshot": "snp_0000000000000001",
+        "timings_ms": {"api_to_ready": 3_800.0, "admit": 3_500.0}});
+    t.engine
+        .script_once("POST /v1/instances", Reply::json(201, &spawned));
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&[r#"{"event":"result","snapshot":{"id":"snp_0000000000000001","eligible":true}}"#]),
+    );
+    let (code, _, err) = t.run(&["start", "paper@1.21.4", "--eula"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("waited") && err.contains("· 3.8s restore"), "{err}");
+}
+
+/// Each of a build's VMs may wait, also when the build is sent again: what ran between two waits,
+/// in a refused attempt too, is work.
+#[test]
+fn a_builds_waits_add_up_and_its_work_is_none_of_them() {
+    let progress = |msg: &str| json!({"event": "progress", "phase": "boot", "msg": msg}).to_string();
+    let room = progress("waiting for room: needs 2576 MiB, 1280 MiB available");
+    let (bake, quiet) = (progress("baking"), r#"{"event":"progress","phase":"boot"}"#);
+    let refused =
+        r#"{"event":"error","error":{"code":"capacity_exhausted","message":"no room","retryable":true}}"#;
+    let pace = Duration::from_millis(700);
+
+    let t = TestEnv::new();
+    let mut f = crate::testkit::FEATURES.to_vec();
+    f.push(crate::client::SNAPSHOT_WAIT);
+    t.set_features(&f);
+    // Waits 0.7 s, bakes 0.7 s, waits 1.4 s.
+    let lines = [&room, bake.as_str(), &room, quiet, refused];
+    t.engine
+        .script("POST /v1/snapshots", Reply::stream(&lines).paced(pace));
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(err.contains("Waited 2."), "{err}");
+
+    // An older runtime refuses the second VM after a 1.4 s bake.
+    let t = TestEnv::new();
+    t.engine.add_snapshot("snp_0000000000000001", "box-x");
+    let built = r#"{"event":"result","snapshot":{"id":"snp_0000000000000001","eligible":true}}"#;
+    let once = |r| t.engine.script_once("POST /v1/snapshots", r);
+    once(Reply::stream(&[bake.as_str(), quiet, refused]).paced(pace));
+    once(Reply::stream(&[bake.as_str(), built]));
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("waited 1."), "{err}");
 }
 
 #[test]
@@ -861,17 +910,29 @@ fn a_box_is_told_by_its_owner() {
 #[test]
 fn a_start_out_of_room_says_how_long_it_waited() {
     let t = TestEnv::new();
-    t.engine.script(
-        "POST /v1/instances",
-        Reply::error(503, "capacity_exhausted", "no room", json!({"unit": "MiB"}))
-            .after(Duration::from_millis(1200)),
-    );
+    let refused = |after| {
+        let r = Reply::error(503, "capacity_exhausted", "no room", json!({"unit": "MiB"}));
+        t.engine
+            .script_once("POST /v1/instances", r.after(Duration::from_millis(after)));
+    };
+    refused(1200);
     let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "90s"]));
     assert_eq!(code, 13, "{err}");
     assert!(
         err.contains("Waited 1.") && err.contains(" for room to start the server"),
         "{err}"
     );
+    // A busy store before that is another wait.
+    for _ in 0..3 {
+        t.engine.script_once("POST /v1/instances", Reply::store_busy());
+    }
+    refused(0);
+    let mut ctx = t.ctx();
+    ctx.poll = Duration::from_millis(400);
+    let (code, _, err) = t.run_with(&ctx, &args(&["--exec", "list", "--wait-capacity", "90s"]));
+    assert_eq!(code, 13, "{err}");
+    assert!(!err.contains("Waited"), "{err}");
+    refused(1200);
     let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "0"]));
     assert_eq!(code, 13, "{err}");
     assert!(!err.contains("Waited"), "{err}");

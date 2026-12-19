@@ -62,7 +62,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   local jar declaring no `libraries:` or `loader:`.
 - **Cleanup always runs** (`commands/run.rs`): an error, a failed check, SIGINT or SIGTERM kill
   the box (named before its spawn is sent) unless `--keep-on-fail`; a `--no-cache` or broken
-  snapshot goes too. Propel Box only touches `box-` snapshots and the instances made from them.
+  snapshot goes too. Propel Box only touches `box-` snapshots and its own instances: those whose
+  `owner` is `box` or, where the runtime doesn't record owners, made from a `box-` snapshot
+  (`commands::is_box`).
 - **Retention sweeps only with a grace** (`commands/cache.rs::retain`): after a run it deletes
   box snapshots one by one, never forced, never the one that run used, one in use or (for the
   budget) one created or used in the last 10 minutes; then, only if it removed one and the
