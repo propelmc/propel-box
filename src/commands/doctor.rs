@@ -144,11 +144,11 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                     ));
                     let f = h.features;
                     let has = |x: &str| f.iter().any(|y| y == x);
-                    let lacking: Vec<&str> = crate::client::FLAG_NEEDS
+                    // What an update can bring, and what this backend never has.
+                    let (lacking, never): (Vec<_>, Vec<_>) = crate::client::FLAG_NEEDS
                         .iter()
                         .filter(|n| !has(n.feature))
-                        .map(|n| n.what)
-                        .collect();
+                        .partition(|n| n.possible_on(h.backend.as_deref()));
                     let inputs = crate::client::LOCAL_INPUTS;
                     let c = if !has(inputs.feature) {
                         let mut c = check(
@@ -164,7 +164,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                             "box.features",
                             "Runtime features",
                             "warn",
-                            format!("This runtime can't take {}", lacking.join(" or ")),
+                            format!("This runtime can't take {}", any_of(&lacking)),
                         );
                         c.fix = Some(engine::UPDATE.to_owned());
                         c
@@ -173,7 +173,14 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                             "box.features",
                             "Runtime features",
                             "pass",
-                            "Everything Propel Box uses",
+                            if never.is_empty() {
+                                "Everything Propel Box uses".to_owned()
+                            } else {
+                                format!(
+                                    "Everything Propel Box uses, but {} (needs Firecracker)",
+                                    any_of(&never)
+                                )
+                            },
                         )
                     };
                     v.push(c);
@@ -236,6 +243,18 @@ pub fn run(out: &Out<'_>) -> Result<u8> {
         }
     }
     Ok(u8::from(failed))
+}
+
+/// `--a, --b or --c`.
+fn any_of(needs: &[&crate::client::Need]) -> String {
+    match needs {
+        [] => String::new(),
+        [one] => one.what.to_owned(),
+        [most @ .., last] => {
+            let most: Vec<&str> = most.iter().map(|n| n.what).collect();
+            format!("{} or {}", most.join(", "), last.what)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -306,7 +325,7 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             v["checks"][2]["summary"],
-            "This runtime can't take --meta or --replay-random"
+            "This runtime can't take --meta, --replay-random or --snapshot-clock"
         );
         t.engine.set_features(&["blobs", "instances.metadata"]);
         let (code, out, _) = t.run(&["--doctor", "--json"]);
@@ -314,7 +333,25 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             v["checks"][2]["summary"],
+            "This runtime can't take --replay-random or --snapshot-clock"
+        );
+        // What gVisor can't have is nothing an update mends.
+        t.set_backend("gvisor");
+        let (_, out, _) = t.run(&["--doctor", "--json"]);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["checks"][2]["summary"],
             "This runtime can't take --replay-random"
+        );
+        t.set_features(&crate::testkit::features_without(
+            crate::client::SNAPSHOT_CLOCK.feature,
+        ));
+        let (_, out, _) = t.run(&["--doctor", "--json"]);
+        assert_eq!(statuses(&out)[2].1, "pass");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["checks"][2]["summary"],
+            "Everything Propel Box uses, but --snapshot-clock (needs Firecracker)"
         );
 
         t.engine

@@ -43,9 +43,10 @@ use std::time::Duration;
 pub const TOKEN: &str = "test-token-0123456789";
 
 /// The fake runtime's features unless a test says otherwise.
-pub const FEATURES: [&str; 7] = [
+pub const FEATURES: [&str; 8] = [
     "blobs",
     "guest.renew_entropy",
+    crate::client::SNAPSHOT_CLOCK.feature,
     "instances.metadata",
     crate::client::OWNER,
     "plugins.resolve",
@@ -63,14 +64,15 @@ pub fn features_without(feature: &str) -> Vec<&'static str> {
 
 /// `connect --json`'s answer.
 pub fn connect_json(endpoint: &str, token_file: Option<&str>, running: bool) -> String {
-    connect_json_with(endpoint, token_file, running, &FEATURES)
+    connect_json_with(endpoint, token_file, running, "firecracker", &FEATURES)
 }
 
-/// `connect --json`'s answer, with `features`.
+/// `connect --json`'s answer, with `backend` and `features`.
 pub fn connect_json_with(
     endpoint: &str,
     token_file: Option<&str>,
     running: bool,
+    backend: &str,
     features: &[&str],
 ) -> String {
     json!({
@@ -79,7 +81,7 @@ pub fn connect_json_with(
         "endpoint": endpoint,
         "token_file": token_file,
         "engine": {"version": "0.2.0", "build_id": "test"},
-        "backend": "firecracker",
+        "backend": backend,
         "features": features,
     })
     .to_string()
@@ -206,6 +208,7 @@ pub struct Seen {
 #[derive(Default)]
 struct State {
     features: Vec<String>,
+    backend: &'static str,
     scripts: Vec<(String, Reply, bool)>,
     /// Each blob and when it last changed (an upload, a `HEAD`), on the runtime's clock.
     blobs: BTreeMap<String, (Vec<u8>, std::time::SystemTime)>,
@@ -253,6 +256,7 @@ impl FakeEngine {
         let port = l.local_addr().expect("addr").port();
         let state = Arc::new(Mutex::new(State {
             features: FEATURES.map(String::from).to_vec(),
+            backend: "firecracker",
             boot_log: "[12:00:00 INFO]: Starting minecraft server\n[12:00:02 INFO]: Done (2.0s)! For help, type \"help\"\n".into(),
             ..State::default()
         }));
@@ -318,6 +322,17 @@ impl FakeEngine {
 
     pub fn set_features(&self, f: &[&str]) {
         self.st().features = f.iter().map(|s| (*s).to_owned()).collect();
+    }
+
+    /// Its backend and features.
+    fn says(&self) -> (&'static str, Vec<String>) {
+        let s = self.st();
+        (s.backend, s.features.clone())
+    }
+
+    /// `firecracker` unless a test says otherwise.
+    pub fn set_backend(&self, b: &'static str) {
+        self.st().backend = b;
     }
 
     /// The log a snapshot's first boot left (every spawned instance's log starts with it).
@@ -721,7 +736,7 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
     match (method, segs.as_slice()) {
         ("GET", ["v1", "health"]) => Reply::json(
             200,
-            &json!({"version": "0.2.0", "api": 1, "backend": "firecracker", "features": s.features}),
+            &json!({"version": "0.2.0", "api": 1, "backend": s.backend, "features": s.features}),
         ),
         ("HEAD", ["v1", "blobs", d]) => {
             let d = d.trim_start_matches("sha256:");
@@ -1040,6 +1055,9 @@ fn spawn(s: &mut State, req: &Value) -> Reply {
     if s.has(crate::client::OWNER) {
         fields.push("owner");
     }
+    if s.has(crate::client::SNAPSHOT_CLOCK.feature) {
+        fields.push("clock_from");
+    }
     if let Some(r) = strict(req, &fields) {
         return r;
     }
@@ -1308,14 +1326,22 @@ impl TestEnv {
     /// `connect --json` answers as the runtime would: this fake runtime, running.
     pub fn engine_cli_default(&self) {
         let tf = self.token_file.display().to_string();
-        self.engine_cli(0, &connect_json(&self.engine.url(), Some(&tf), true), "");
+        let (backend, features) = self.engine.says();
+        let f: Vec<&str> = features.iter().map(String::as_str).collect();
+        let json = connect_json_with(&self.engine.url(), Some(&tf), true, backend, &f);
+        self.engine_cli(0, &json, "");
     }
 
     /// The runtime's features, as `connect --json` and `GET /v1/health` say them.
     pub fn set_features(&self, f: &[&str]) {
         self.engine.set_features(f);
-        let tf = self.token_file.display().to_string();
-        self.engine_cli(0, &connect_json_with(&self.engine.url(), Some(&tf), true, f), "");
+        self.engine_cli_default();
+    }
+
+    /// The runtime's backend, said in both places too.
+    pub fn set_backend(&self, b: &'static str) {
+        self.engine.set_backend(b);
+        self.engine_cli_default();
     }
 
     pub fn engine_cli(&self, code: i32, stdout: &str, stderr: &str) {

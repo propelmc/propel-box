@@ -8,9 +8,9 @@
 //! - **Errors are the engine's** (`{"error": {...}}`), put in `propel` terms with a hint for their
 //!   code ([`crate::engine::from_engine`], [`crate::engine::remedy`]).
 //! - **Features gate what isn't everywhere** ([`Client::require`], [`Client::has`]): each [`Need`]
-//!   (local inputs, `--meta`, `--replay-random`; [`FLAG_NEEDS`] those only a flag needs, for
-//!   `--doctor`), and `snapshots.wait_capacity` for a build that waits for room itself. They come
-//!   from `connect --json`, else `GET /v1/health`.
+//!   (local inputs, `--meta`, `--replay-random`, `--snapshot-clock`; [`FLAG_NEEDS`] those only a
+//!   flag needs, for `--doctor`), and `snapshots.wait_capacity` for a build that waits for room
+//!   itself. They come from `connect --json`, else `GET /v1/health`.
 //! - **A build's keepalives are not progress:** the engine repeats the latest phase without `msg`
 //!   every 2 s; [`Client::build`] passes on only events with a `msg`.
 //! - **`Retry-After`** of a `503` lands in the error's `details.retry_after_s` when the body
@@ -51,26 +51,44 @@ use std::time::Duration;
 pub struct Need {
     pub feature: &'static str,
     pub what: &'static str,
+    /// No gVisor runtime has it, however new.
+    pub firecracker_only: bool,
+}
+
+impl Need {
+    /// Whether updating a runtime on `backend` can bring it.
+    pub fn possible_on(&self, backend: Option<&str>) -> bool {
+        !(self.firecracker_only && backend == Some("gvisor"))
+    }
 }
 
 /// Local plugins, files and worlds (`/v1/blobs`).
 pub const LOCAL_INPUTS: Need = Need {
     feature: "blobs",
     what: "local plugins, files or worlds",
+    firecracker_only: false,
 };
 /// `--meta`.
 pub const META: Need = Need {
     feature: "instances.metadata",
     what: "--meta",
+    firecracker_only: false,
 };
 /// `--replay-random`: `inject_entropy: false` keeps the snapshot's random state only where a
 /// restore would renew it.
 pub const REPLAY_RANDOM: Need = Need {
     feature: "guest.renew_entropy",
     what: "--replay-random",
+    firecracker_only: false,
 };
-/// What only a flag needs (`--doctor` warns about each one missing).
-pub const FLAG_NEEDS: [Need; 2] = [META, REPLAY_RANDOM];
+/// `--snapshot-clock`: `clock_from: "snapshot"`.
+pub const SNAPSHOT_CLOCK: Need = Need {
+    feature: "instances.clock_from",
+    what: "--snapshot-clock",
+    firecracker_only: true,
+};
+/// What only a flag needs (`--doctor` warns about each one missing that an update can bring).
+pub const FLAG_NEEDS: [Need; 3] = [META, REPLAY_RANDOM, SNAPSHOT_CLOCK];
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
 /// `owner` on `POST /v1/instances` ([`crate::api::CreateInstanceRequest::owner`]).
@@ -161,10 +179,18 @@ impl Pace {
     }
 }
 
+/// What the runtime says it is.
+#[derive(Debug, Clone)]
+struct Runtime {
+    backend: Option<String>,
+    features: Vec<String>,
+}
+
 pub struct Client<'c> {
     ctx: &'c Ctx,
     located: RefCell<Located>,
-    features: RefCell<Option<Vec<String>>>,
+    /// What it last said of itself.
+    runtime: RefCell<Option<Runtime>>,
     relocated: RefCell<bool>,
     pace: std::cell::Cell<Pace>,
 }
@@ -180,11 +206,14 @@ impl<'c> Client<'c> {
     }
 
     pub fn with(ctx: &'c Ctx, located: Located) -> Client<'c> {
-        let features = located.connect.as_ref().map(|c| c.features.clone());
+        let runtime = located.connect.as_ref().map(|c| Runtime {
+            backend: c.backend.clone(),
+            features: c.features.clone(),
+        });
         Client {
             ctx,
             located: RefCell::new(located),
-            features: RefCell::new(features),
+            runtime: RefCell::new(runtime),
             relocated: RefCell::new(false),
             pace: std::cell::Cell::new(Pace::Normal),
         }
@@ -218,10 +247,19 @@ impl<'c> Client<'c> {
 
     /// What the runtime can do.
     pub fn features(&self) -> Result<Vec<String>> {
-        if let Some(f) = self.features.borrow().as_ref() {
-            return Ok(f.clone());
+        Ok(self.runtime()?.features)
+    }
+
+    fn runtime(&self) -> Result<Runtime> {
+        if let Some(r) = self.runtime.borrow().as_ref() {
+            return Ok(r.clone());
         }
-        Ok(self.health(Duration::from_secs(60))?.features)
+        // It may be starting.
+        let h = self.health(Duration::from_secs(60))?;
+        Ok(Runtime {
+            backend: h.backend,
+            features: h.features,
+        })
     }
 
     /// Whether the runtime has `feature`.
@@ -231,9 +269,17 @@ impl<'c> Client<'c> {
 
     /// Fails unless the runtime has what `need` names.
     pub fn require(&self, need: Need) -> Result<()> {
-        let Need { feature, what } = need;
+        let Need { feature, what, .. } = need;
         if self.has(feature)? {
             return Ok(());
+        }
+        if !need.possible_on(self.runtime()?.backend.as_deref()) {
+            return Err(Error::new(
+                code::ENV_UNSUPPORTED,
+                format!("{what} needs Firecracker, and this Propel runtime runs on gVisor"),
+            )
+            .with_hint(format!("Run it without {what}"))
+            .with_details(serde_json::json!({ "feature": feature })));
         }
         Err(Error::new(
             code::VERSION_MISMATCH,
@@ -286,7 +332,10 @@ impl<'c> Client<'c> {
         *self.relocated.borrow_mut() = true;
         let l = engine::locate(self.ctx, &mut |_| {})?;
         if let Some(c) = &l.connect {
-            *self.features.borrow_mut() = Some(c.features.clone());
+            *self.runtime.borrow_mut() = Some(Runtime {
+                backend: c.backend.clone(),
+                features: c.features.clone(),
+            });
         }
         *self.located.borrow_mut() = l;
         Ok(true)
@@ -397,7 +446,10 @@ impl<'c> Client<'c> {
             Error::internal(format!("The Propel runtime's health isn't understood: {e}"))
                 .with_hint(engine::UPDATE)
         })?;
-        *self.features.borrow_mut() = Some(h.features.clone());
+        *self.runtime.borrow_mut() = Some(Runtime {
+            backend: h.backend.clone(),
+            features: h.features.clone(),
+        });
         Ok(h)
     }
 
@@ -1077,6 +1129,7 @@ mod tests {
             wait_capacity_ms: 0,
             metadata: None,
             inject_entropy: None,
+            clock_from: None,
             owner: None,
         };
         let first = std::time::Instant::now();

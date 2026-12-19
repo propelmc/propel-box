@@ -27,6 +27,10 @@ generator) is the same in every restore.
 reset'), so every restore draws the same numbers. The server's ticks draw too: for commands to
 line up, freeze the game in the snapshot (a recipe's warmup \"tick freeze\"). A new Random() made
 after the restore, and the kernel's generator, stay fresh (README: Randomness).
+A restore sets the server's clock to now, so a countdown that a plugin keeps in wall time sees
+the snapshot's age pass at once. --snapshot-clock lets the clock go on from the snapshot's time
+instead (also after 'propel box reset'). The server's dates are then wrong, and HTTPS and logins
+may fail (README: The clock).
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
 A build takes about twice the server's memory (about once, and more time, when no more is free),
 and so does a running server (servers on one snapshot share half of it): a 6 GiB runtime runs one
@@ -149,6 +153,9 @@ pub struct ServerArgs {
     /// Keep the snapshot's random state, so every restore draws the same numbers (see below)
     #[arg(long)]
     pub replay_random: bool,
+    /// Let the server's clock go on from when the snapshot was built, not from now (see below)
+    #[arg(long)]
+    pub snapshot_clock: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -525,6 +532,8 @@ mod tests {
             "for commands to line up, freeze the game in the snapshot",
             "tick freeze",
             "A new Random() made after the restore",
+            "restore sets the server's clock to now",
+            "lets the clock go on from the snapshot's time",
         ] {
             assert!(flat.contains(both) && readme.contains(both), "{both}");
         }
