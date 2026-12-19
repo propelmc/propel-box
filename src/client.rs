@@ -73,6 +73,10 @@ pub const REPLAY_RANDOM: Need = Need {
 pub const FLAG_NEEDS: [Need; 2] = [META, REPLAY_RANDOM];
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
+/// `owner` on `POST /v1/instances` ([`crate::api::CreateInstanceRequest::owner`]).
+pub const OWNER: &str = "instances.owner";
+/// `fail_on_log` on `POST /v1/snapshots` ([`crate::api::CreateSnapshotRequest::fail_on_log`]).
+pub const FAIL_ON_LOG: &str = "snapshots.fail_on_log";
 /// A sweep that keeps what changed within a grace (`PruneRequest.grace_s`), so it may run beside
 /// other work.
 pub const PRUNE_GRACE: &str = "snapshots.prune_grace";
@@ -591,14 +595,20 @@ impl<'c> Client<'c> {
         self.store_waiting(wait, || self.json("POST", "/v1/snapshots/prune", Some(&body)))
     }
 
-    /// Restores an instance, waiting for a busy store.
-    pub fn spawn(&self, body: &api::CreateInstanceRequest) -> Result<Instance> {
+    /// Restores an instance, waiting for a busy store; `asked`: when the request was last sent,
+    /// since each one waits for room afresh.
+    pub fn spawn(
+        &self,
+        body: &api::CreateInstanceRequest,
+        asked: &mut std::time::Instant,
+    ) -> Result<Instance> {
         let bytes = serde_json::to_vec(body).map_err(|e| Error::internal(format!("encode request: {e}")))?;
         let req = Request::new("POST", "/v1/instances")
             .header("Content-Type", "application/json")
             .body(Body::Bytes(&bytes))
             .idle(Duration::from_millis(body.wait_capacity_ms) + SPAWN_IDLE);
         self.store_waiting(self.ctx.store_wait.request, || {
+            *asked = std::time::Instant::now();
             let r = self.send(&req)?;
             let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
             serde_json::from_slice(&body)
@@ -838,6 +848,7 @@ mod tests {
             origin: None,
             inputs: None,
             wait_capacity_ms: None,
+            fail_on_log: Vec::new(),
         };
         let mut events = Vec::new();
         let s = c
@@ -1056,18 +1067,22 @@ mod tests {
             origin: None,
             inputs: None,
             wait_capacity_ms: None,
+            fail_on_log: Vec::new(),
         };
         let s = c.build(&req, &mut |_, _| {}).unwrap();
         t.engine.script_once("POST /v1/instances", Reply::store_busy());
-        let i = c
-            .spawn(&api::CreateInstanceRequest {
-                snapshot: s.id.clone(),
-                name: "b".into(),
-                wait_capacity_ms: 0,
-                metadata: None,
-                inject_entropy: None,
-            })
-            .unwrap();
+        let req = api::CreateInstanceRequest {
+            snapshot: s.id.clone(),
+            name: "b".into(),
+            wait_capacity_ms: 0,
+            metadata: None,
+            inject_entropy: None,
+            owner: None,
+        };
+        let first = std::time::Instant::now();
+        let mut asked = first;
+        let i = c.spawn(&req, &mut asked).unwrap();
+        assert!(asked - first >= c.ctx.poll, "asked again after a poll");
         assert_eq!(i.snapshot, s.id);
         t.engine
             .script_once(&format!("POST /v1/instances/{}/reset", i.id), Reply::store_busy());
@@ -1156,6 +1171,7 @@ mod tests {
             origin: None,
             inputs: None,
             wait_capacity_ms: Some(60_000),
+            fail_on_log: Vec::new(),
         };
         c.build(&req, &mut |_, _| {}).unwrap();
         let waits: Vec<u64> = t

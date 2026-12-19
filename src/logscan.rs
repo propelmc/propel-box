@@ -10,6 +10,9 @@
 //! `[12:00:01] [main/INFO]:`) counts only at `WARN`, `ERROR`, `SEVERE` or `FATAL`, so a plugin's own
 //! chatter or a player's chat at `INFO` never fails a run; a line without one (an exception's
 //! `Caused by:`, a stack trace) counts as it is.
+//!
+//! **While a snapshot is built**, the runtime can watch for the same lines itself ([`fail_on_log`]) and
+//! stop there, rather than finish a snapshot nobody will use.
 
 use crate::api::strip_ansi;
 
@@ -60,6 +63,19 @@ fn level(line: &str) -> Option<&str> {
 /// Whether `line` (ANSI-stripped) says a plugin failed.
 fn is_failure(line: &str) -> bool {
     PATTERNS.iter().any(|p| line.contains(p)) && level(line).is_none_or(|l| FAILURE_LEVELS.contains(&l))
+}
+
+/// Regexes for the lines [`failures`] finds, for the runtime to stop a build at: those without a
+/// level only where no bracket starts them (a regex can't say "a bracket, but no level").
+pub fn fail_on_log() -> Vec<String> {
+    let patterns: Vec<String> = PATTERNS.iter().map(|p| regex::escape(p)).collect();
+    let patterns = patterns.join("|");
+    let levels = FAILURE_LEVELS.join("|");
+    vec![
+        format!(r"^(?:[^\[].*)?(?:{patterns})"),
+        // `[12:00:01 ERROR]: …`, `[12:00:01] [main/ERROR]: …`: the level before the first `]:`.
+        format!(r"^\[(?:[^\]]*\] \[)?[^\]]*[^A-Za-z\]](?:{levels})\]:.*(?:{patterns})"),
+    ]
 }
 
 /// The lines of `text` that say a plugin failed (ANSI-stripped, each once, at most a few).
@@ -114,6 +130,11 @@ mod tests {
         assert_eq!(failures(&many).len(), MAX);
     }
 
+    /// Whether the runtime would stop a build at `line`.
+    fn stops(line: &str) -> bool {
+        regex::RegexSet::new(fail_on_log()).unwrap().is_match(line)
+    }
+
     #[test]
     fn finds_each_servers_failures() {
         for hit in [
@@ -138,6 +159,7 @@ mod tests {
             "Cannot load plugin Broken",
         ] {
             assert_eq!(failures(hit), [hit], "{hit}");
+            assert!(stops(hit), "{hit}");
         }
         for miss in [
             // A plugin's own chatter, a player's chat: INFO never counts.
@@ -152,7 +174,14 @@ mod tests {
             "[12:00:01] [main/INFO]: Loading 42 mods:",
         ] {
             assert!(failures(miss).is_empty(), "{miss}");
+            assert!(!stops(miss), "{miss}");
         }
+        // The level is what is before the first `]:`.
+        let quoted = "[12:00:01 INFO]: [x ERROR]: Could not load 'y'";
+        assert!(failures(quoted).is_empty() && !stops(quoted));
+        // No level behind a bracket: found once the server is up, no reason to stop the build.
+        let unlevelled = "[Shop] Could not load 'prices.yml'";
+        assert!(!failures(unlevelled).is_empty() && !stops(unlevelled));
         assert_eq!(level("[12:00:01 SEVERE]: x"), Some("SEVERE"));
         assert_eq!(level("[12:00:01] [main/WARN]: x"), Some("WARN"));
         assert_eq!(level("[Shop] Could not load"), None);

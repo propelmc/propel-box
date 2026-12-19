@@ -36,6 +36,10 @@ pub struct CreateSnapshotRequest {
     /// `capacity_exhausted`). Only a runtime with `snapshots.wait_capacity` knows the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_capacity_ms: Option<u64>,
+    /// Regexes: the build fails at the first log line of the server one matches. Only a runtime
+    /// with `snapshots.fail_on_log` knows the field.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fail_on_log: Vec<String>,
 }
 
 /// A recipe's local inputs, uploaded as blobs (`UploadedInputs`): array indexes (as JSON object
@@ -81,6 +85,10 @@ pub struct CreateInstanceRequest {
     /// runtime renews it (on one with `guest.renew_entropy`, the kernel's and the JVM's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inject_entropy: Option<bool>,
+    /// Whose it is ([`crate::commands::OWNER`]). Only a runtime with `instances.owner` knows the
+    /// field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<&'static str>,
 }
 
 /// `POST /v1/instances/{id}/exec` (`ExecRequest`), a console line.
@@ -323,6 +331,8 @@ pub struct Port {
 #[serde(default)]
 pub struct Timings {
     pub api_to_ready: Option<f64>,
+    /// Of that, how long it only waited for room (an older runtime doesn't say).
+    pub queued: Option<f64>,
     pub load_to_slp: Option<f64>,
 }
 
@@ -334,6 +344,8 @@ pub struct Instance {
     pub name: Option<String>,
     pub snapshot: String,
     pub snapshot_name: Option<String>,
+    /// Who started it, as they said ([`CreateInstanceRequest::owner`]).
+    pub owner: Option<String>,
     pub state: String,
     pub ports: Vec<Port>,
     pub timings_ms: Timings,
@@ -400,7 +412,9 @@ pub struct Health {
     pub features: Vec<String>,
 }
 
-/// `text` without ANSI escape sequences (log lines keep them; `exec` strips them).
+/// `text` without ANSI escape sequences (log lines keep them; `exec` strips them), as the runtime
+/// strips them before it matches a line: CSI (`ESC [ … final`), OSC (`ESC ] … BEL` or `ESC \`),
+/// charset designations (`ESC ( B`) and other two-byte escapes.
 pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -409,19 +423,29 @@ pub fn strip_ansi(text: &str) -> String {
             out.push(c);
             continue;
         }
-        match chars.peek() {
+        match chars.next() {
             Some('[') => {
-                chars.next();
                 for c in chars.by_ref() {
                     if ('@'..='~').contains(&c) {
                         break;
                     }
                 }
             }
-            Some(_) => {
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
                 chars.next();
             }
-            None => {}
+            _ => {}
         }
     }
     out
@@ -605,6 +629,7 @@ mod tests {
             origin: None,
             inputs: Some(inputs),
             wait_capacity_ms: None,
+            fail_on_log: Vec::new(),
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(
@@ -624,6 +649,7 @@ mod tests {
             wait_capacity_ms: 60_000,
             metadata: None,
             inject_entropy: None,
+            owner: None,
         };
         assert_eq!(
             serde_json::to_value(&i).unwrap(),
