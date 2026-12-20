@@ -44,6 +44,10 @@
 //! - `snapshot.warmup_join = false` when nothing will log in (`--exec` only): the build skips its
 //!   warmup login.
 //!
+//! **`if_missing` is dropped** from a recipe's `[[files]]`. It is for `propel dev`, which keeps a
+//! server's data; a box starts from an empty directory, where it makes no difference. So a runtime
+//! up to 0.2.0, which refuses the key, takes the recipe, and the snapshot is the same either way.
+//!
 //! **Snapshot names** ([`Built::name`]) are `box-<what>-<digest>` ([`PREFIX`]): what it runs (the
 //! recipe's `name`, else the server and version) and 8 hex digits of the recipe and its inputs'
 //! digests, so a name is a cache entry and `propel box ls` / `prune` find Propel Box's own
@@ -550,6 +554,17 @@ fn hoist(t: &mut Table, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Drops `if_missing` from the recipe's `[[files]]` (see the module docs). Anything but a bool
+/// stays, for the engine to refuse.
+fn forget_if_missing(t: &mut Table) {
+    let files = t.get_mut("files").and_then(Value::as_array_mut);
+    for f in files.into_iter().flatten().filter_map(Value::as_table_mut) {
+        if f.get("if_missing").is_some_and(Value::is_bool) {
+            f.remove("if_missing");
+        }
+    }
+}
+
 /// The path of a `path` plugin entry (a shorthand string or a `source = "path"` table).
 fn plugin_path(v: &Value) -> Option<&str> {
     match v {
@@ -574,6 +589,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
                 replace_server(&mut t, spec)?;
             }
             base_inputs(&t, &dir, &mut inputs)?;
+            forget_if_missing(&mut t);
             let name = t.get("name").and_then(Value::as_str).map(str::to_owned);
             let lock = std::fs::read_to_string(dir.join("propel.lock")).ok();
             (t, name, lock, Some(file.display().to_string()), Some(dir))
@@ -1422,6 +1438,35 @@ mod tests {
         let p = dir.join("propel.toml");
         std::fs::write(&p, text).unwrap();
         p
+    }
+
+    #[test]
+    fn if_missing_is_dropped_from_files() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("r");
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(r.join("a.yml"), "a: 1").unwrap();
+        let l = Layers {
+            recipe: Some(r.clone()),
+            ..Layers::default()
+        };
+        let built = |more: &str| {
+            recipe(
+                &r,
+                &format!(
+                    "[server]\ntype = \"paper@1\"\neula = true\n[[files]]\nsrc = \"a.yml\"\ndest = \"a.yml\"\n{more}"
+                ),
+            );
+            build(&l, d.path()).unwrap()
+        };
+        let plain = built("");
+        for value in ["true", "false"] {
+            let dropped = built(&format!("if_missing = {value}\n"));
+            assert_eq!(parse(&dropped), parse(&plain), "{value}");
+        }
+        // Not a bool: kept, so that the engine refuses it.
+        let wrong = parse(&built("if_missing = \"yes\"\n"));
+        assert_eq!(wrong["files"][0]["if_missing"].as_str(), Some("yes"));
     }
 
     #[test]

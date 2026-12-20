@@ -44,7 +44,9 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   ones that talk to other services. It needs Propel's Firecracker backend (gVisor servers have the
   host's clock), and it is no recipe setting: it changes the restore, not the snapshot.
 - **`propel dev` or `propel box`:** iterating on a plugin, with live reload, is `propel dev`;
-  repeatable runs, CI and repros are `propel box`.
+  repeatable runs, CI and repros are `propel box`. For a box on the world of a session, end the
+  session and pass `--world .propel/dev-world/world` (the last part is the world's name; with
+  `--mode native` it is in `.propel/native/dev-world/`).
 - **Room:** a build takes about twice the server's memory, or about once and more time when no
   more is free. A running server takes about twice its memory too (its snapshot in memory, plus
   all the server itself may come to write; servers on one snapshot share the first half). So a
