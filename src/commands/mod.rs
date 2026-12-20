@@ -84,6 +84,17 @@ pub fn is_box(i: &Instance) -> bool {
     }
 }
 
+/// Whether an instance has the name that a `propel dev` session gives its server: `dev-` and 12 hex
+/// digits, then `-next` for one that takes another's place (`ServerHost` in propelmc/propel-dev).
+/// It has no owner.
+fn is_dev_server(i: &Instance) -> bool {
+    let id = i.name.as_deref().and_then(|n| n.strip_prefix("dev-"));
+    i.owner.is_none()
+        && id
+            .map(|id| id.strip_suffix("-next").unwrap_or(id))
+            .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// The box named `target` (a name or id).
 pub fn find_box(client: &Client<'_>, target: &str) -> Result<Instance> {
     let i = client.instance(target).map_err(|e| {
@@ -94,8 +105,13 @@ pub fn find_box(client: &Client<'_>, target: &str) -> Result<Instance> {
         }
     })?;
     if !is_box(&i) {
-        return Err(Error::invalid(format!("{target:?} isn't a Propel Box server"))
-            .with_hint("Propel Box only touches the servers it started ('propel box ls')"));
+        let hint = if is_dev_server(&i) {
+            "It is the server of a 'propel dev' session, which looks after it; \
+             'propel dev exec' in its project runs a console command on it"
+        } else {
+            "Propel Box only touches the servers it started ('propel box ls')"
+        };
+        return Err(Error::invalid(format!("{target:?} isn't a Propel Box server")).with_hint(hint));
     }
     Ok(i)
 }
@@ -130,6 +146,22 @@ mod tests {
         assert_eq!(find_box(&c, "b1").unwrap().id, "i-1");
         let e = find_box(&c, "other").unwrap_err();
         assert!(e.message.contains("isn't a Propel Box server"));
+        assert!(e.hint.unwrap().contains("propel box ls"));
+        t.engine.add_instance("i-3", "dev-0123456789ab", "snp_2");
+        let e = find_box(&c, "dev-0123456789ab").unwrap_err();
+        assert!(e.hint.unwrap().contains("'propel dev exec'"));
+        let named = |name: &str, owner: Option<&str>| {
+            is_dev_server(&Instance {
+                name: Some(name.into()),
+                owner: owner.map(Into::into),
+                ..c.instance("other").unwrap()
+            })
+        };
+        assert!(named("dev-0123456789ab-next", None));
+        assert!(!named("dev-0123456789ab", Some("ci")));
+        for name in ["dev-db", "dev-0123456789abc", "dev-0123456789ag", "0123456789ab"] {
+            assert!(!named(name, None), "{name}");
+        }
         let theirs = Instance {
             owner: Some("ci".into()),
             ..c.instance("b1").unwrap()
