@@ -11,7 +11,8 @@
 //!   the one trailing blank line before the shell prompt.
 //! - [`Spinner`]: braille frames every 80 ms in cyan with the message dim, on a terminal only;
 //!   elsewhere status updates degrade to plain lines, without cursor control, and a line the
-//!   spinner already printed is dropped (a log captured from CI reads as a list of changes).
+//!   spinner already printed is dropped (a log captured from CI reads as a list of changes);
+//!   [`Ui::spin_only`] prints nothing there, when the line after it says the same.
 //! - `--quiet` drops the header, spinners and info lines and keeps warnings and errors;
 //!   `--json` prints nothing here (the command prints its one JSON object).
 //! - [`Ui::cancelled`] is propel-dev's `  ⚠  Cancelled`.
@@ -262,6 +263,15 @@ impl Ui {
         if self.human() && !self.view_closed {
             self.view_closed = true;
             self.raw("");
+        }
+    }
+
+    /// [`Ui::spin`] for work whose result says what `message` does: nothing off a terminal.
+    pub fn spin_only(&mut self, message: &str) -> Spinner {
+        if self.tty {
+            self.spin(message)
+        } else {
+            Spinner::silent()
         }
     }
 

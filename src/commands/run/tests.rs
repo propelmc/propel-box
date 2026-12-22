@@ -55,7 +55,12 @@ fn runs_checks_and_cleans_up() {
     assert_eq!(build["force"], false);
     assert_eq!(build["max_age_s"], 86400);
     assert!(build["name"].as_str().unwrap().starts_with("box-paper-1.21.4-"));
-    assert!(build["recipe"].as_str().unwrap().contains("warmup_join = false"));
+    assert!(!build["recipe"].as_str().unwrap().contains("warmup_join"));
+    assert_eq!(
+        err.matches("> save-all").count(),
+        1,
+        "off a terminal too, a command is printed once: {err}"
+    );
     assert!(build.get("inputs").is_none());
     let spawn = &t.engine.seen_of("POST /v1/instances")[0].body;
     assert_eq!(spawn["wait_capacity_ms"], 60000);
@@ -149,8 +154,16 @@ fn a_plugin_failure_is_exit_12_and_removes_the_snapshot() {
     let (code, _, err) = t.run(&args(&["--exec", "list"]));
     assert_eq!(code, 12, "{err}");
     assert!(err.contains("A plugin failed to load or enable"));
-    assert!(err.contains("Could not load 'plugins/Broken.jar'"));
-    assert!(err.contains("── log tail ──") && err.contains("Done (2.0s)!"));
+    assert_eq!(
+        err.matches("Could not load 'plugins/Broken.jar'").count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("Done (2.0s)!") && !err.contains("Loading plugins"),
+        "{err}"
+    );
+    assert!(!err.contains("── from the log ──"), "{err}");
     assert!(err.contains("--allow-plugin-errors"));
     assert!(t.engine.instances().is_empty());
     assert!(
@@ -673,7 +686,17 @@ fn an_offline_snapshot_suggests_bake_on_a_plugin_failure() {
     );
     let (code, _, err) = t.run(&args(&["--exec", "list", "--plugin", jar.to_str().unwrap()]));
     assert_eq!(code, 12, "{err}");
+    assert!(
+        !err.contains("pass --bake"),
+        "nothing says it is the network: {err}"
+    );
+    t.engine.set_boot_log(
+        "[12:00:01 ERROR]: Error occurred while enabling A v1 (Is it up to date?)\njava.net.UnknownHostException: repo.example.org\n[12:00:01 ERROR]: Failed to request yggdrasil public key\n[12:00:02 INFO]: Done (2.0s)!\n",
+    );
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--plugin", jar.to_str().unwrap()]));
+    assert_eq!(code, 12, "{err}");
     assert!(err.contains("pass --bake"), "{err}");
+    assert!(!err.contains("yggdrasil"), "{err}");
     let (code, _, err) = t.run(&args(&[
         "--exec",
         "list",
@@ -683,6 +706,74 @@ fn an_offline_snapshot_suggests_bake_on_a_plugin_failure() {
     ]));
     assert_eq!(code, 12);
     assert!(!err.contains("pass --bake"), "the bake ran: {err}");
+}
+
+#[test]
+fn a_plain_server_is_built_once_for_run_and_start() {
+    let t = TestEnv::new();
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(!err.contains("warmup login"), "{err}");
+    let (code, _, err) = t.run(&["start", "paper@1.21.4", "--eula"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("cache hit"), "{err}");
+    // One with a plugin is built for what runs on it, and says so, once.
+    let jar = t.jar("p/A.jar", "name: A\nmain: a.A\nversion: 1\n");
+    let run = args(&["--exec", "list", "--plugin", jar.to_str().unwrap()]);
+    let (_, _, err) = t.run(&run);
+    assert!(err.contains("Built without a warmup login"), "{err}");
+    let (_, _, err) = t.run(&run);
+    assert!(
+        err.contains("cache hit") && !err.contains("warmup login"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_rebuild_and_a_slow_restore_say_why() {
+    let t = TestEnv::new();
+    t.engine.add_snapshot("snp_0000000000000001", "box-x");
+    let build = || {
+        Reply::stream(&[
+            r#"{"event":"progress","phase":"resolve","msg":"building again: the snapshot \"box-x\" expired"}"#,
+            r#"{"event":"result","snapshot":{"id":"snp_0000000000000001","eligible":true}}"#,
+        ])
+    };
+    let spawned = |warm: f64| {
+        Reply::json(
+            201,
+            &json!({"id": "i-1", "name": "b", "snapshot": "snp_0000000000000001", "state": "ready",
+                "timings_ms": {"api_to_ready": 2300.0, "warm": warm}}),
+        )
+    };
+    t.engine.script("POST /v1/snapshots", build());
+    t.engine.script("GET /v1/instances/i-1/logs", Reply::stream(&[]));
+    t.engine.script_once("POST /v1/instances$", spawned(1900.0));
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(err.to_lowercase().matches("building again: ").count(), 1, "{err}");
+    assert!(
+        err.contains("2.3s restore (its memory was read back from disk)"),
+        "{err}"
+    );
+    // On a terminal, where the spinner's line goes, it stays as a line.
+    let mut ctx = t.ctx();
+    ctx.stderr_tty = true;
+    t.engine.script_once("POST /v1/instances$", spawned(3.0));
+    let (_, _, err) = t.run_with(&ctx, &args(&["--exec", "list"]));
+    assert!(
+        err.contains("Building again: the snapshot \"box-x\" expired"),
+        "{err}"
+    );
+    assert!(!err.contains("read back"), "{err}");
+}
+
+#[test]
+fn a_wait_for_pages_is_told_in_mib() {
+    let e = crate::error::Error::new("capacity_exhausted", "x")
+        .with_details(json!({"unit": "pages", "need": 1465, "available": 866}));
+    assert_eq!(
+        super::waiting_for(&e),
+        "waiting for room: needs 2930 MiB, 1732 MiB available"
+    );
 }
 
 #[test]
@@ -1281,10 +1372,19 @@ fn retention_keeps_the_snapshot_it_used_and_can_be_turned_off() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(names(&t).len(), 1);
     assert!(names(&t)[0].starts_with("box-paper-1.21.4-"));
-    // start too (its recipe differs: a new snapshot). The run's, built just now, stays.
+    // start too (another recipe: a new snapshot). The run's, built just now, stays.
     cached(&t, "snp_b", "box-b-1", 1, 2);
     let before = names(&t)[0].clone();
-    let (code, _, err) = t.run_with(&ctx, &["start", "paper@1.21.4", "--eula", "--label", "s"]);
+    let start = [
+        "start",
+        "paper@1.21.4",
+        "--eula",
+        "--label",
+        "s",
+        "--prop",
+        "motd=x",
+    ];
+    let (code, _, err) = t.run_with(&ctx, &start);
     assert_eq!(code, 0, "{err}");
     let left = names(&t);
     assert_eq!(left.len(), 2, "{left:?}");

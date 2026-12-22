@@ -41,8 +41,10 @@
 //!   URL plugin, a jar that can't be read, or a file put under `plugins/` or `mods/` keeps the
 //!   bake. [`Built::auto_no_bake`] says it was left out this way (a plugin failure then suggests
 //!   `--bake`).
-//! - `snapshot.warmup_join = false` when nothing will log in (`--exec` only): the build skips its
-//!   warmup login.
+//! - `snapshot.warmup_join = false` when nothing will log in (`--exec` only) and the server has
+//!   plugins, mods, files, a world or a jar of its own: such a snapshot is built often, and skips
+//!   its warmup login ([`Built::auto_no_join`]). A plain server keeps it, so that `run` and `start`
+//!   share one snapshot.
 //!
 //! **`if_missing` is dropped** from a recipe's `[[files]]`. It is for `propel dev`, which keeps a
 //! server's data; a box starts from an empty directory, where it makes no difference. So a runtime
@@ -230,6 +232,8 @@ pub struct Built {
     /// The bake was left out automatically (`snapshot.bake = false` from the plugins' descriptors,
     /// not asked for): each plugin's first start was offline, so `--bake` may fix a plugin failure.
     pub auto_no_bake: bool,
+    /// Its warmup login was left out because nothing will log in (no `warmup_join` in the recipe).
+    pub auto_no_join: bool,
     /// Kept until the world is uploaded.
     _world: Option<world::Packed>,
 }
@@ -755,6 +759,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
 
     let mut bake_note = None;
     let mut auto_no_bake = false;
+    let mut auto_no_join = false;
     {
         let has_bake = t.get("snapshot").and_then(|s| s.get("bake")).is_some();
         let has_join = t.get("snapshot").and_then(|s| s.get("warmup_join")).is_some();
@@ -775,7 +780,8 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
                 Err(why) => bake_note = Some(format!("baking: {why}")),
             }
         }
-        if !l.players && !has_join && !proxy {
+        if !l.players && !has_join && !proxy && !plain(&t, &inputs) {
+            auto_no_join = true;
             table(&mut t, "snapshot")?.insert("warmup_join".into(), Value::Boolean(false));
         }
     }
@@ -804,6 +810,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         software,
         bake_note,
         auto_no_bake,
+        auto_no_join,
         _world: packed,
     })
 }
@@ -846,6 +853,18 @@ fn label(server_type: &str, t: &Table) -> String {
         }
         None => server_type.to_owned(),
     }
+}
+
+/// Whether the recipe is a stock server, whatever its settings.
+fn plain(t: &Table, inputs: &[Input]) -> bool {
+    inputs.is_empty()
+        && !["plugins", "mods", "files", "world"]
+            .iter()
+            .any(|k| t.contains_key(*k))
+        && !t
+            .get("server")
+            .and_then(Value::as_table)
+            .is_some_and(|s| s.contains_key("jar") || s.contains_key("url"))
 }
 
 /// Whether the recipe can skip the bake: a Paper-family server whose plugins are all local jars
@@ -1215,8 +1234,7 @@ mod tests {
         let t = parse(&b);
         assert_eq!(t["server"]["type"].as_str(), Some("paper@1.21.4"));
         assert_eq!(t["server"]["eula"].as_bool(), Some(true));
-        assert_eq!(t["snapshot"]["warmup_join"].as_bool(), Some(false));
-        assert!(t["snapshot"].get("bake").is_none());
+        assert!(t.get("snapshot").is_none() && !b.auto_no_join);
         assert_eq!(b.label, "paper 1.21.4");
         assert!(b.name.starts_with("box-paper-1.21.4-"), "{}", b.name);
         assert_eq!(b.name.len(), "box-paper-1.21.4-".len() + 8);
@@ -1226,8 +1244,21 @@ mod tests {
         let mut l = layers("paper@1.21.4");
         l.players = true;
         let joined = build(&l, d.path()).unwrap();
-        assert_ne!(joined.name, b.name);
-        assert!(parse(&joined).get("snapshot").is_none());
+        assert_eq!(
+            joined.name, b.name,
+            "'run --exec' and 'start' share a plain server"
+        );
+        // One with something of its own is built for what runs on it.
+        std::fs::write(d.path().join("f"), "x").unwrap();
+        l.files = vec![("f".into(), d.path().join("f"))];
+        let joined = build(&l, d.path()).unwrap();
+        l.players = false;
+        let alone = build(&l, d.path()).unwrap();
+        assert_ne!(joined.name, alone.name);
+        assert!(parse(&joined).get("snapshot").is_none() && !joined.auto_no_join);
+        assert_eq!(parse(&alone)["snapshot"]["warmup_join"].as_bool(), Some(false));
+        assert!(alone.auto_no_join);
+        l.files.clear();
         l.no_cache = true;
         assert!(
             build(&l, d.path())

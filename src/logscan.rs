@@ -14,6 +14,12 @@
 //! **While a snapshot is built**, the runtime can watch for the same lines itself ([`fail_on_log`]) and
 //! stop there, rather than finish a snapshot nobody will use.
 
+//!
+//! **Expected lines** ([`EXPECTED`]): a server Propel builds has no network and runs as the root of
+//! its own VM, so its first boot always logs a few errors and warnings that mean nothing, with
+//! their stack traces. The log under a failure leaves them out ([`without_expected`]), and
+//! `propel box logs --boot`, which prints everything, says so ([`has_expected`]).
+
 use crate::api::strip_ansi;
 
 /// What Paper, Bukkit, Velocity and Fabric Loader log when a plugin or mod doesn't load or
@@ -39,6 +45,44 @@ pub const PATTERNS: &[&str] = &[
     "Incompatible mods found",
     "Mod resolution failed",
     "Could not execute entrypoint stage",
+];
+
+/// What every server logs in Propel, or any new one, that is no problem.
+pub const EXPECTED: &[&str] = &[
+    // No network while the snapshot is built.
+    "Failed to request yggdrasil public key",
+    "[PaperVersionFetcher]",
+    "Error obtaining version information!",
+    // Root, in a VM of its own.
+    "YOU ARE RUNNING THIS SERVER AS AN ADMINISTRATIVE OR ROOT USER",
+    "YOU ARE OPENING YOURSELF UP TO POTENTIAL RISKS",
+    "/root-minecraft-server",
+    // Offline mode, for the warmup login and bots (the lines after its first are its own).
+    "SERVER IS RUNNING IN OFFLINE/INSECURE MODE!",
+    "The server will make no attempt to authenticate usernames",
+    "it also opens up the ability for hackers to connect",
+    "To change this, set \"online-mode\" to \"true\"",
+    // No terminal; the game's own on any new server (its JVM's `Unsafe`, a flat world's defaults).
+    "Advanced terminal features are not available",
+    "WARNING: A terminally deprecated method in sun.misc.Unsafe",
+    "WARNING: sun.misc.Unsafe::",
+    "WARNING: Please consider reporting this to the maintainers of class",
+    "No key layers in MapLike",
+];
+
+/// What a plugin that downloads something at its first start logs without a network.
+const OFFLINE: &[&str] = &[
+    "UnknownHostException",
+    "UnresolvedAddressException",
+    "ConnectException",
+    "NoRouteToHostException",
+    "Network is unreachable",
+    "Temporary failure in name resolution",
+    "Connection refused",
+    "timed out",
+    // What it could not download is then missing.
+    "NoClassDefFoundError",
+    "ClassNotFoundException",
 ];
 
 /// The levels a failure is logged at.
@@ -94,14 +138,53 @@ pub fn failures(text: &str) -> Vec<String> {
     out
 }
 
-/// The last `n` non-empty lines of `text`, ANSI-stripped.
-pub fn tail(text: &str, n: usize) -> Vec<String> {
-    let lines: Vec<String> = text
-        .lines()
+/// Whether `line` belongs to the exception logged before it.
+fn is_trace(line: &str) -> bool {
+    let l = line.trim_start();
+    ["at ", "... ", "Caused by: ", "Suppressed: "]
+        .iter()
+        .any(|p| l.starts_with(p))
+        || l.split([':', ' ']).next().is_some_and(|class| {
+            class.contains('.') && (class.ends_with("Exception") || class.ends_with("Error"))
+        })
+}
+
+/// Whether `line` (ANSI-stripped) is an [`EXPECTED`] one.
+fn is_expected(line: &str) -> bool {
+    EXPECTED.iter().any(|p| line.contains(p)) || {
+        // The frame of stars around the warning about root.
+        let text = line.split_once("]: ").map_or("", |(_, t)| t);
+        text.len() > 8 && text.bytes().all(|b| b == b'*')
+    }
+}
+
+/// Whether `text` has [`EXPECTED`] lines.
+pub fn has_expected(text: &str) -> bool {
+    text.lines().any(|l| is_expected(&strip_ansi(l)))
+}
+
+/// The non-empty lines of `text`, ANSI-stripped, without the [`EXPECTED`] ones and their stack
+/// traces (a line that says a plugin failed always stays).
+pub fn without_expected(text: &str) -> Vec<String> {
+    let mut skipping = false;
+    text.lines()
         .map(|l| strip_ansi(l).trim_end().to_owned())
         .filter(|l| !l.is_empty())
-        .collect();
-    lines[lines.len().saturating_sub(n)..].to_vec()
+        .filter(|l| {
+            skipping = !is_failure(l) && (is_expected(l) || (skipping && is_trace(l)));
+            !skipping
+        })
+        .collect()
+}
+
+/// Whether the log of a failed plugin (`lines`, without the expected ones) looks like it wanted the
+/// network, or something it would have downloaded; not when its jar has no main class.
+pub fn wanted_network(lines: &[String]) -> bool {
+    !lines.iter().any(|l| l.contains("Cannot find main class"))
+        && lines
+            .iter()
+            .filter(|l| level(l).is_none_or(|v| FAILURE_LEVELS.contains(&v)))
+            .any(|l| OFFLINE.iter().any(|p| l.contains(p)))
 }
 
 #[cfg(test)]
@@ -190,9 +273,55 @@ mod tests {
     }
 
     #[test]
-    fn tails() {
-        assert_eq!(tail("a\n\nb\n\x1b[1mc\x1b[0m\n", 2), ["b", "c"]);
-        assert_eq!(tail("a\n", 5), ["a"]);
-        assert!(tail("", 3).is_empty());
+    fn expected_lines_go_with_their_traces() {
+        let log = "[12:00:01 INFO]: Starting\n\n\
+            \x1b[31m[12:00:01 ERROR]: Failed to request yggdrasil public key\x1b[0m\n\
+            com.mojang.authlib.exceptions.MinecraftClientException: Failed to read\n\
+            \tat java.base/java.lang.Thread.run(Thread.java:1583)\n\
+            Caused by: java.net.UnknownHostException: api.minecraftservices.com\n\
+            \t... 9 more\n\
+            [12:00:02 WARN]: ****************************\n\
+            [12:00:02 WARN]: YOU ARE RUNNING THIS SERVER AS AN ADMINISTRATIVE OR ROOT USER. THIS IS NOT ADVISED.\n\
+            [12:00:02 ERROR]: Error occurred while enabling X v1 (Is it up to date?)\n\
+            java.lang.IllegalStateException: no\n\
+            \tat x.Main.onEnable(Main.java:3)\n";
+        assert!(has_expected(log));
+        let left = without_expected(log);
+        assert_eq!(
+            left,
+            [
+                "[12:00:01 INFO]: Starting",
+                "[12:00:02 ERROR]: Error occurred while enabling X v1 (Is it up to date?)",
+                "java.lang.IllegalStateException: no",
+                "\tat x.Main.onEnable(Main.java:3)",
+            ]
+        );
+        assert!(!has_expected(&left.join("\n")));
+        assert!(
+            !wanted_network(&left),
+            "the server's own offline error is no hint"
+        );
+        // A failure right behind an expected line stays, trace or not.
+        let failed = "[1 ERROR]: Failed to request yggdrasil public key\n\
+            org.bukkit.plugin.InvalidPluginException: x\n\tat y\n";
+        assert_eq!(
+            without_expected(failed),
+            ["org.bukkit.plugin.InvalidPluginException: x", "\tat y"]
+        );
+    }
+
+    #[test]
+    fn a_plugin_that_wanted_the_network() {
+        let wanted = |l: &[&str]| wanted_network(&l.iter().map(|&l| l.into()).collect::<Vec<_>>());
+        assert!(wanted(&[
+            "Caused by: java.net.UnknownHostException: repo.example.org"
+        ]));
+        assert!(wanted(&["java.lang.NoClassDefFoundError: org/h2/Driver"]));
+        assert!(!wanted(&["[12:00:01 INFO]: [X] the last session timed out"]));
+        assert!(!wanted(&[
+            "org.bukkit.plugin.InvalidPluginException: Cannot find main class `x.Main'",
+            "Caused by: java.lang.ClassNotFoundException: x.Main",
+        ]));
+        assert!(!wanted(&["java.lang.NullPointerException"]));
     }
 }

@@ -7,13 +7,16 @@
 //! - `logs <box> [--follow] [--tail N] [--boot]`: the log since the box was restored (`--boot`:
 //!   since the server's first boot, when the snapshot was built), on stdout; `--json` prints it
 //!   once as `{box, lines, next}` (`next`: the offset to read on from), so not with `--follow`.
+//!   Notes on stderr: that nothing was logged since the restore, where the first boot's log is,
+//!   and which of the first boot's errors mean nothing ([`crate::logscan::EXPECTED`]).
 //! - `stop <box>` / `stop --all`: kill it (and remove a `--no-cache` box's snapshot).
 
 use super::{Out, find_box, instance_json, is_box};
 use crate::api::strip_ansi;
 use crate::cli::{ExecArgs, LogsArgs, Step, StopArgs, TargetArgs};
 use crate::error::{Error, Result, code, exit};
-use crate::units;
+use crate::ui::Ui;
+use crate::{logscan, units};
 use serde_json::json;
 
 /// `propel box exec`.
@@ -66,6 +69,24 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
     let mut from = if a.boot { Some(0) } else { inst.log_offset };
     let color = out.ctx.stdout_color();
     let show = |text: &str| out.line(&if color { text.to_owned() } else { strip_ansi(text) });
+    let mut printed = false;
+    let mut expected = false;
+    let notes = |ui: &mut Ui, printed: bool, expected: bool| {
+        if !printed && !a.boot {
+            ui.status("Nothing logged since the box started from its snapshot");
+            ui.status(&format!(
+                "'propel box logs {} --boot' shows the server's first boot",
+                inst.handle()
+            ));
+            ui.end_view();
+        } else if expected && a.boot {
+            ui.status(
+                "Errors about the yggdrasil public key and Paper's version, and the warnings about \
+                 root and offline mode, are expected: the snapshot is built offline, in a VM of its own",
+            );
+            ui.end_view();
+        }
+    };
     if out.json || a.tail.is_some() {
         let (text, next) = client.log_text(&inst.id, from)?;
         let lines: Vec<&str> = text.lines().collect();
@@ -80,16 +101,24 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
         }
         from = next;
         if !a.follow {
+            notes(
+                &mut ui,
+                !lines.is_empty(),
+                logscan::has_expected(&last.join("\n")),
+            );
             return Ok(exit::PASS);
         }
     }
     loop {
         client.logs(&inst.id, from, a.follow, &mut |ev| {
             show(ev.text.trim_end_matches(['\n', '\r']));
+            printed = true;
+            expected |= logscan::has_expected(&ev.text);
             from = Some(ev.next);
             Ok(true)
         })?;
         if !a.follow {
+            notes(&mut ui, printed, expected);
             return Ok(exit::PASS);
         }
         out.ctx.check_stopped()?;
@@ -222,8 +251,35 @@ mod tests {
         let (code, out, _) = t.run(&["logs", "b1"]);
         assert_eq!(code, 0);
         assert_eq!(out, "one\ntwo\nthree\n");
-        let (_, out, _) = t.run(&["logs", "b1", "--tail", "2"]);
+        let (_, out, err) = t.run(&["logs", "b1", "--tail", "2"]);
         assert_eq!(out, "two\nthree\n");
+        assert!(!err.contains("Nothing logged"), "{err}");
+    }
+
+    #[test]
+    fn logs_point_to_the_first_boot_and_say_what_is_expected() {
+        let t = TestEnv::new();
+        with_box(&t);
+        for args in [&["logs", "b2"][..], &["logs", "b2", "--tail", "5"]] {
+            let (code, out, err) = t.run(args);
+            assert_eq!((code, out.as_str()), (0, ""));
+            assert!(err.contains("Nothing logged since"), "{err}");
+            assert!(err.contains("'propel box logs b2 --boot'"), "{err}");
+        }
+        let (_, _, err) = t.run(&["logs", "b2", "--quiet"]);
+        assert_eq!(err, "");
+        t.engine
+            .append_log("i-2", "[1 ERROR]: Failed to request yggdrasil public key\n");
+        for args in [
+            &["logs", "b2", "--boot"][..],
+            &["logs", "b2", "--boot", "--tail", "5"],
+        ] {
+            let (_, out, err) = t.run(args);
+            assert!(out.contains("yggdrasil"), "the log itself is whole: {out}");
+            assert!(err.contains("are expected"), "{err}");
+        }
+        let (_, _, err) = t.run(&["logs", "b1", "--boot"]);
+        assert!(!err.contains("are expected"), "{err}");
     }
 
     #[test]
