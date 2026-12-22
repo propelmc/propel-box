@@ -157,7 +157,7 @@ fn age(then: i128, now: i128) -> Duration {
 /// `3h`, `2d`: how long ago `t` was.
 fn ago(t: Option<&str>, now: i128) -> String {
     match t.and_then(nanos) {
-        Some(then) => units::human_duration(age(then, now)),
+        Some(then) => units::human_age(age(then, now)),
         None => "?".into(),
     }
 }

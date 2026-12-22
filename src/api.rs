@@ -337,6 +337,9 @@ pub struct Timings {
     pub api_to_ready: Option<f64>,
     /// Of that, how long it only waited for room (an older runtime doesn't say).
     pub queued: Option<f64>,
+    /// Of that, how long it read the snapshot's memory back from disk first: what kept it in RAM
+    /// was given up, for another server's memory or by a restart of the runtime.
+    pub warm: Option<f64>,
     pub load_to_slp: Option<f64>,
 }
 

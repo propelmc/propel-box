@@ -21,6 +21,15 @@
 //! waited, and the summary line keeps what was waited apart from the build's and the restore's
 //! time. `0` never waits.
 //!
+//! **What takes longer says why:** a snapshot built although one of its name is there (the runtime's
+//! `building again: …` progress line; a status line), a restore that first read the memory back from disk
+//! (`timings_ms.warm`; in the summary line), and a snapshot built for `--exec` alone, which `start`
+//! doesn't share ([`Built::auto_no_join`]).
+//!
+//! **A plugin failure** shows the log from the first failing line on, without what every server
+//! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
+//! when the log looks like the plugin wanted the network ([`logscan::wanted_network`]).
+//!
 //! **`--replay-random`** restores with `inject_entropy: false`: the runtime renews neither the
 //! kernel's nor the JVM's random state, so the JVM's generators go on from the snapshot's (a
 //! `reset` keeps that; `replay_random` in `--json`). Only a runtime whose restores renew it can
@@ -267,14 +276,24 @@ impl<'c> Session<'c> {
         } else {
             ""
         };
+        let read_back = if restore.read_back < READ_BACK {
+            ""
+        } else {
+            " (its memory was read back from disk)"
+        };
         ui.success(
             &format!(
-                "{} · {waited}{cache} · {} restore{replay}{clock}",
+                "{} · {waited}{cache} · {} restore{read_back}{replay}{clock}",
                 built.label,
                 ui::duration(restore.work)
             ),
             None,
         );
+        if built.auto_no_join && self.snapshot.as_ref().is_some_and(|s| !s.cached) {
+            ui.status(
+                "Built without a warmup login, as only --exec uses it; 'propel box start' builds its own",
+            );
+        }
         self.instance = Some(inst);
         self.check_plugins(ui).map_err(gone)
     }
@@ -333,8 +352,15 @@ impl<'c> Session<'c> {
             wait_capacity_ms: None,
             fail_on_log: self.fail_on_log()?,
         };
-        let r = build_snapshot(self.out.ctx, self.client(), req, self.plan.wait_capacity, &sp);
+        let mut again = None;
+        let wait = self.plan.wait_capacity;
+        let r = build_snapshot(self.out.ctx, self.client(), req, wait, &sp, &mut again);
+        let animated = sp.animated();
         sp.finish();
+        // Off a terminal it is a line already.
+        if let Some(why) = again.filter(|_| animated) {
+            ui.status(&why);
+        }
         let (snap, waited) = r.map_err(|e| self.build_failure(e))?;
         self.summary["snapshot"] = json!({ "id": snap.id, "name": snap.name, "cached": snap.cached });
         let g = &snap.guest.server;
@@ -346,6 +372,7 @@ impl<'c> Session<'c> {
         self.snapshot = Some(snap);
         Ok(Took {
             waited,
+            read_back: Duration::ZERO,
             work: started.elapsed().saturating_sub(waited),
         })
     }
@@ -414,8 +441,13 @@ impl<'c> Session<'c> {
         let ms = |ms: f64| Duration::from_secs_f64(ms.max(0.0) / 1000.0);
         let took = inst.timings_ms.api_to_ready.map_or(took, ms);
         let waited = inst.timings_ms.queued.map_or(Duration::ZERO, ms);
-        let work = took.saturating_sub(waited);
-        Ok((inst, Took { waited, work }))
+        let read_back = inst.timings_ms.warm.map_or(Duration::ZERO, ms);
+        let took = Took {
+            waited,
+            read_back,
+            work: took.saturating_sub(waited),
+        };
+        Ok((inst, took))
     }
 
     /// Retention ([`cache::retain`]), once this run is cleaned up, unless a stop signal ended it
@@ -452,19 +484,15 @@ impl<'c> Session<'c> {
     /// A build error: a plugin failure when its log tail says so.
     fn build_failure(&mut self, e: Error) -> Error {
         let e = e.in_build();
-        let log = server_lines(&e.detail);
-        let found = logscan::failures(&log.join("\n"));
-        let Some(first) = found.first().filter(|_| !self.plan.allow_plugin_errors) else {
+        let log = server_lines(&e.detail).join("\n");
+        let found = logscan::failures(&log);
+        if found.is_empty() || self.plan.allow_plugin_errors {
             return e;
-        };
-        // From the failure on: its cause follows it.
-        let at = log.iter().position(|l| strip_ansi(l).trim_end() == first);
-        let tail = log.iter().skip(at.unwrap_or(0)).take(TAIL);
-        let tail = tail.map(|l| strip_ansi(l)).collect();
+        }
         plugin_failure(
             "A plugin failed while the snapshot was built",
             found,
-            tail,
+            &log,
             self.auto_no_bake(),
         )
     }
@@ -491,7 +519,7 @@ impl<'c> Session<'c> {
         Err(plugin_failure(
             "A plugin failed to load or enable",
             found,
-            logscan::tail(&text, TAIL),
+            &text,
             self.auto_no_bake(),
         ))
     }
@@ -571,13 +599,14 @@ fn server_lines(tail: &[String]) -> Vec<&str> {
 }
 
 /// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc): it, and how
-/// long it waited.
+/// long it waited. `again`: why it builds one that is there already.
 fn build_snapshot(
     ctx: &crate::ctx::Ctx,
     client: &Client<'_>,
     mut req: api::CreateSnapshotRequest,
     wait: Duration,
     sp: &ui::Spinner,
+    again: &mut Option<String>,
 ) -> Result<(Snapshot, Duration)> {
     let native = !wait.is_zero() && client.has(crate::client::SNAPSHOT_WAIT)?;
     req.wait_capacity_ms = native.then(|| units::millis(wait));
@@ -589,6 +618,9 @@ fn build_snapshot(
         // Off a terminal, the spinner drops what a refused attempt already printed.
         let r = client.build(&req, &mut |phase, msg| {
             waits.heard(msg);
+            if let Some(why) = msg.strip_prefix(AGAIN) {
+                *again = Some(format!("Building again: {why}"));
+            }
             sp.substatus(&format!("{phase}: {msg}"));
         });
         let e = match r {
@@ -616,6 +648,8 @@ fn build_snapshot(
 #[derive(Debug, Clone, Copy)]
 struct Took {
     waited: Duration,
+    /// Of `work`: a restore's memory read back from disk.
+    read_back: Duration,
     work: Duration,
 }
 
@@ -624,10 +658,17 @@ impl Took {
     fn and(self, next: Took) -> Took {
         Took {
             waited: self.waited + next.waited,
+            read_back: self.read_back + next.read_back,
             work: self.work + next.work,
         }
     }
 }
+
+/// The least time reading memory back that is worth a word.
+const READ_BACK: Duration = Duration::from_millis(250);
+
+/// How the runtime starts the progress line that says why it builds a snapshot that is there.
+const AGAIN: &str = "building again: ";
 
 /// The least wait worth a word.
 const NOTABLE: Duration = Duration::from_secs(1);
@@ -680,8 +721,14 @@ fn out_of_room(e: Error, waited: Duration, what: &str) -> Error {
 /// available`.
 fn waiting_for(e: &Error) -> String {
     let d = &e.details;
-    let unit = d["unit"].as_str().map_or(String::new(), |u| format!(" {u}"));
-    match (d["need"].as_u64(), d["available"].as_u64()) {
+    // A page is 2 MiB, which says more.
+    let (unit, each) = match d["unit"].as_str() {
+        Some("pages") => (" MiB".to_owned(), 2),
+        Some(u) => (format!(" {u}"), 1),
+        None => (String::new(), 1),
+    };
+    let of = |k: &str| d[k].as_u64().map(|n| n.saturating_mul(each));
+    match (of("need"), of("available")) {
         (Some(need), Some(avail)) => {
             format!("{WAITING}: needs {need}{unit}, {avail}{unit} available")
         }
@@ -717,11 +764,15 @@ fn gone(e: Error) -> Error {
     g
 }
 
-/// A plugin failure: the failing lines, then the log's tail; `details.lines` the failing lines.
-/// `auto_no_bake`: the snapshot was built without the bake boot (offline) on our own say, so a
-/// plugin that downloads what it needs at its first start may only need `--bake`.
-fn plugin_failure(message: &str, found: Vec<String>, tail: Vec<String>, auto_no_bake: bool) -> Error {
-    let hint = if auto_no_bake {
+/// A plugin failure: the log from the first of the failing lines `found` on (its cause follows it),
+/// after those further down; `details.lines` the failing lines. `auto_no_bake`: the snapshot was
+/// built without the bake boot (offline) on our own say, so a plugin that downloads what it needs
+/// at its first start may only need `--bake`.
+fn plugin_failure(message: &str, found: Vec<String>, log: &str, auto_no_bake: bool) -> Error {
+    let mut log = logscan::without_expected(log);
+    let at = log.iter().position(|l| Some(l) == found.first());
+    log.drain(..at.unwrap_or(0));
+    let hint = if auto_no_bake && logscan::wanted_network(&log) {
         "Fix the plugin, pass --bake if it downloads what it needs at its first start (this \
          snapshot was built offline), or pass --allow-plugin-errors to go on without it"
     } else {
@@ -730,9 +781,12 @@ fn plugin_failure(message: &str, found: Vec<String>, tail: Vec<String>, auto_no_
     let mut e = Error::new(code::PLUGIN_FAILED, message)
         .with_hint(hint)
         .with_details(json!({ "lines": found }));
-    e.detail = found;
-    e.detail.push("── log tail ──".into());
-    e.detail.extend(tail);
+    log.truncate(TAIL);
+    e.detail = found.into_iter().filter(|l| !log.contains(l)).collect();
+    if !e.detail.is_empty() {
+        e.detail.push("── from the log ──".into());
+    }
+    e.detail.extend(log);
     e
 }
 
@@ -821,7 +875,7 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
         expect: step.expect.clone(),
         timeout_ms: units::millis(step.timeout),
     };
-    let sp = ui.spin(&format!("> {}", step.line));
+    let sp = ui.spin_only(&format!("> {}", step.line));
     let r = client.exec(id, &req);
     sp.finish();
     let r = r.map_err(|e| {

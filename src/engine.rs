@@ -19,7 +19,8 @@
 //! terms (`propel-engine setup` → `propel update`, `propel-engine vm config` → `propel config`,
 //! other mentions → "the Propel runtime"), and the hint under an error comes from its code alone:
 //! `propel doctor` when the runtime doesn't answer, `propel update` when it doesn't match,
-//! `propel config --memory` (macOS) when it has no room. A busy store's message (it names the
+//! `propel config --memory` (macOS) when it has no room (`capacity exhausted: …` reads `Not enough
+//! room: …`). A busy store's message (it names the
 //! store's path and the engine command holding it) is replaced whole. Never `propel-engine`,
 //! `propel setup` or `propel vm`.
 
@@ -285,6 +286,11 @@ pub fn from_engine(o: crate::api::ErrorObject) -> Error {
         },
         translate(&o.message),
     );
+    if e.code == code::CAPACITY_EXHAUSTED
+        && let Some(why) = e.message.strip_prefix("capacity exhausted: ")
+    {
+        e.message = format!("Not enough room: {why}");
+    }
     e.retryable = o.retryable;
     if !o.details.is_null() {
         e.details = Box::new(translate_value(o.details));
@@ -514,6 +520,15 @@ mod tests {
             h("capacity_exhausted", Os::Linux)
                 .unwrap()
                 .contains("free memory")
+        );
+        let full = from_engine(crate::api::ErrorObject {
+            code: "capacity_exhausted".into(),
+            message: "capacity exhausted: memory needs 4 MiB, 2 MiB available".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            full.message,
+            "Not enough room: memory needs 4 MiB, 2 MiB available"
         );
         let slots = Error::new("capacity_exhausted", "x").with_details(serde_json::json!({"unit": "slots"}));
         assert_eq!(remedy(slots, Os::MacOs).hint.as_deref(), Some(STOP_OTHERS));

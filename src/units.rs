@@ -119,6 +119,14 @@ pub fn human_duration(d: Duration) -> String {
     }
 }
 
+/// An age or uptime for people, in whole seconds: `0s`, `42s`, then as [`human_duration`].
+pub fn human_age(d: Duration) -> String {
+    match d.as_secs() {
+        s @ 0..60 => format!("{s}s"),
+        _ => human_duration(d),
+    }
+}
+
 /// `n` bytes for people: `512 B`, `12.0 MiB`, `1.5 GiB`.
 pub fn human_bytes(n: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -142,6 +150,12 @@ pub fn millis(d: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ages_are_whole_seconds() {
+        let age = |s| human_age(Duration::from_secs(s));
+        assert_eq!([age(0), age(42), age(185)], ["0s", "42s", "3m05s"]);
+    }
 
     #[test]
     fn durations() {
