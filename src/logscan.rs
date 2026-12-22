@@ -57,6 +57,11 @@ pub const EXPECTED: &[&str] = &[
     "YOU ARE RUNNING THIS SERVER AS AN ADMINISTRATIVE OR ROOT USER",
     "YOU ARE OPENING YOURSELF UP TO POTENTIAL RISKS",
     "/root-minecraft-server",
+    // Offline mode, for the warmup login and bots (the lines after its first are its own).
+    "SERVER IS RUNNING IN OFFLINE/INSECURE MODE!",
+    "The server will make no attempt to authenticate usernames",
+    "it also opens up the ability for hackers to connect",
+    "To change this, set \"online-mode\" to \"true\"",
     // No terminal; the game's own on any new server (its JVM's `Unsafe`, a flat world's defaults).
     "Advanced terminal features are not available",
     "WARNING: A terminally deprecated method in sun.misc.Unsafe",

@@ -81,8 +81,8 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
             ui.end_view();
         } else if expected && a.boot {
             ui.status(
-                "Errors about the yggdrasil public key and Paper's version, and the warning about \
-                 root, are expected: the snapshot is built offline, in a VM of its own",
+                "Errors about the yggdrasil public key and Paper's version, and the warnings about \
+                 root and offline mode, are expected: the snapshot is built offline, in a VM of its own",
             );
             ui.end_view();
         }
