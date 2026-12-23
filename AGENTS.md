@@ -38,9 +38,10 @@ stdout/stderr, platform, the engine CLI runner, the signal flag).
   `connect --json`, its errors in `propel` terms), `client.rs` + `http.rs` (`/v1` over a Unix
   socket or TCP), `api.rs` (request and response shapes), `recipe.rs` (spec + `--recipe` +
   flags → `propel.toml`), `inputs.rs` (hash and upload host files), `tree.rs` (a folder as a
-  deterministic tar, and out of an untrusted one), `world.rs` (`--world`), `plugins.rs` (jar descriptors, for the automatic `bake = false`), `logscan.rs`
-  (plugin failures in a log), `commands/` (`run`/`start`, `exec`/`reset`/`logs`/`stop`,
-  `cp`, `ls`/`prune`, `--doctor`), `ui.rs`, `signals.rs`, `units.rs`, `error.rs`.
+  deterministic tar, and out of an untrusted one), `world.rs` (`--world`), `plugins.rs` (jar
+  descriptors, for the automatic `bake = false`), `logscan.rs` (plugin failures in a log),
+  `commands/` (`run`/`start`, `exec`/`reset`/`logs`/`stop`, `cp`, `ls`/`prune`, `--doctor`),
+  `ui.rs`, `signals.rs`, `units.rs`, `error.rs`.
 
 ## Invariants
 

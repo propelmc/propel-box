@@ -20,8 +20,10 @@
 //! folder of its own. Not in `/run` (`vm.run_mib`, 768 MiB), although it is larger: that is where
 //! everything the server writes goes, its directory being an overlay there, and the server's own
 //! writes would fail once it is full. For the same reason a copy into the box that wouldn't fit is
-//! refused before it starts. The folder always goes again ([`Stage`]), also after an error or a stop
-//! signal; one still being written to can't come back, as its directory is gone.
+//! refused before it starts (not on gVisor, where the server directory is an overlay in memory that
+//! `run_mib` doesn't cap and `df` says is endless). The folder always goes again ([`Stage`]), also
+//! after an error or a stop signal; one still being written to can't come back, as its directory
+//! is gone.
 //!
 //! **Into the box** go regular files and directories only: a symlink inside SRC is refused, as in a
 //! world ([`crate::tree`]). A single file is written beside its place and renamed into it, so a

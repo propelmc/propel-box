@@ -146,7 +146,8 @@ propel box start paper@1.21.4 --eula --label next --world ./world --file plugins
   warning on the way out.
 - **Room:** a copy waits, packed, in the server's `/tmp`, and what goes in takes the server's own
   room for writes: 256 and 768 MiB, unless the recipe's `[vm]` says otherwise (`tmp_mib`, `run_mib`).
-  What doesn't fit is refused.
+  What doesn't fit is refused. On gVisor (a machine without KVM), what goes in has no limit of its own
+  and takes the machine's memory.
 - **`--json`** prints `{box, from, to, files, bytes, warnings}`, `to` being where it is now.
 - It needs `debug_exec`, which is on unless the recipe's `[snapshot]` turns it off.
 
