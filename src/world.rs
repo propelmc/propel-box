@@ -6,17 +6,16 @@
 //! **Archives are unpacked into scratch first,** never next to the user's files: only files and
 //! directories, no entry that climbs out (`..`, absolute paths), at most [`MAX_UNPACKED`] bytes in
 //! all (an archive bomb is refused, not left to fill the disk), then packed as above. macOS's
-//! litter (`__MACOSX/`, `.DS_Store`, `._*` AppleDouble files) is skipped. An archive whose
-//! `level.dat` is not at its root but under its single top-level directory (`MyWorld/level.dat`,
-//! as worlds are usually zipped; hidden entries beside it don't count) is packed from that
-//! directory.
+//! litter ([`litter`]) is skipped. An archive whose `level.dat` is not at its root but under its
+//! single top-level directory (`MyWorld/level.dat`, as worlds are usually zipped; hidden entries
+//! beside it don't count) is packed from that directory.
 //!
 //! **`--world` must be a world:** the directory packed (given, or found in an archive) has a
 //! `level.dat` at its root, else it is refused before anything is uploaded. A recipe's own
 //! `world.path` is packed as the engine's client packs it, without that check.
 
 use crate::error::{Error, Result};
-use crate::tree::{self, MAX_UNPACKED, safe};
+use crate::tree::{self, MAX_UNPACKED, Unsafe, litter, safe};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -119,7 +118,9 @@ fn prepare_capped(path: &Path, scratch: &Path, need_level: bool, cap: u64) -> Re
         h: Sha256::new(),
         n: 0,
     };
-    tree::pack(&root, &mut w, &|m| invalid(format!("--world: {m}")))?;
+    tree::pack(&root, &mut w, tree::slashed, &|m| {
+        invalid(format!("--world: {m}"))
+    })?;
     w.flush().map_err(|e| Error::io(tar.display(), &e))?;
     packed.sha256 = hex::encode(w.h.finalize());
     packed.bytes = w.n;
@@ -146,19 +147,10 @@ fn world_root(dir: &Path) -> PathBuf {
     }
 }
 
-/// Whether an archive entry is macOS's litter, not the world's: `__MACOSX/…`, `.DS_Store`,
-/// `._*` AppleDouble files.
-fn litter(rel: &Path) -> bool {
-    rel.components().any(|c| c.as_os_str() == "__MACOSX")
-        || rel
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == ".DS_Store" || n.starts_with("._"))
-}
-
 fn unpack(archive: &Path, k: Kind, dst: &Path, cap: u64) -> Result<()> {
     std::fs::create_dir_all(dst).map_err(|e| Error::io(dst.display(), &e))?;
     let bad = |m: String| invalid(format!("--world {}: {m}", archive.display()));
+    let no_path = |name: &str, why: Unsafe| bad(format!("{name:?} {why}"));
     let mut room = cap;
     let too_big = || {
         bad(format!(
@@ -181,8 +173,7 @@ fn unpack(archive: &Path, k: Kind, dst: &Path, cap: u64) -> Result<()> {
                         "{name:?} is a symlink; a world holds only files and directories"
                     )));
                 }
-                let rel = safe(name.replace('\\', "/"))
-                    .ok_or_else(|| bad(format!("{name:?} lies outside the archive")))?;
+                let rel = safe(name.replace('\\', "/")).map_err(|why| no_path(&name, why))?;
                 if litter(&rel) {
                     continue;
                 }
@@ -191,7 +182,7 @@ fn unpack(archive: &Path, k: Kind, dst: &Path, cap: u64) -> Result<()> {
                     std::fs::create_dir_all(&out).map_err(|e| Error::io(out.display(), &e))?;
                     continue;
                 }
-                let exec = e.unix_mode().is_some_and(|m| m & 0o100 != 0);
+                let exec = e.unix_mode().is_some_and(tree::executable);
                 if !write_file(&out, &mut e, exec, &mut room)? {
                     return Err(too_big());
                 }
@@ -220,11 +211,11 @@ fn unpack(archive: &Path, k: Kind, dst: &Path, cap: u64) -> Result<()> {
                         "{name:?} is a {t:?}; a world holds only files and directories"
                     )));
                 }
-                let Some(rel) = safe(&name) else {
-                    if name.trim_matches(['.', '/']).is_empty() {
-                        continue; // "./"
-                    }
-                    return Err(bad(format!("{name:?} lies outside the archive")));
+                let rel = match safe(&name) {
+                    Ok(rel) => rel,
+                    // "./"
+                    Err(_) if name.trim_matches(['.', '/']).is_empty() => continue,
+                    Err(why) => return Err(no_path(&name, why)),
                 };
                 if litter(&rel) {
                     continue;
@@ -234,7 +225,7 @@ fn unpack(archive: &Path, k: Kind, dst: &Path, cap: u64) -> Result<()> {
                     std::fs::create_dir_all(&out).map_err(|e| Error::io(out.display(), &e))?;
                     continue;
                 }
-                let exec = e.header().mode().is_ok_and(|m| m & 0o100 != 0);
+                let exec = e.header().mode().is_ok_and(tree::executable);
                 if !write_file(&out, &mut e, exec, &mut room)? {
                     return Err(too_big());
                 }
@@ -507,8 +498,6 @@ mod tests {
         }
         b.into_inner().unwrap();
         assert_eq!(prepare(&t, d.path(), true).unwrap().sha256, dir.sha256);
-        assert!(litter(Path::new("a/__MACOSX/b")));
-        assert!(!litter(Path::new("a/.DS_Store_not")));
     }
 
     #[test]

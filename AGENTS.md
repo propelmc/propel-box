@@ -59,8 +59,10 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **Host inputs stay confined** (`recipe.rs`): a recipe's own paths resolve inside its directory;
   command-line host paths never enter the recipe (virtual `box-cli/…` paths, blobs by digest).
 - **Nothing from a box is trusted** (`tree.rs::unpack`, `commands/cp.rs`): what it sends arrives
-  whole before anything is written here; no absolute or `..` name, no symlink made or written
-  through. A path never becomes part of a script the box runs, only an argument.
+  whole, and is unpacked into a folder of its own, before anything at DEST changes; no absolute or
+  `..` name, no symlink made, none written through below DEST (DEST itself may be the user's own);
+  limits on the bytes, the entries and what describes one. Its names reach the terminal escaped. A
+  path never becomes part of a script the box runs, only an argument.
 - **The EULA is never implied** (`recipe.rs`): `--eula` or the recipe's own `eula = true`.
 - **A plugin's doubt keeps the bake** (`plugins.rs`): `bake = false` only when every plugin is a
   local jar declaring no `libraries:` or `loader:`.

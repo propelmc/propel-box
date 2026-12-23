@@ -20,30 +20,39 @@
 //! folder of its own. Not in `/run` (`vm.run_mib`, 768 MiB), although it is larger: that is where
 //! everything the server writes goes, its directory being an overlay there, and the server's own
 //! writes would fail once it is full. For the same reason a copy into the box that wouldn't fit is
-//! refused before it starts (not on gVisor, where the server directory is an overlay in memory that
-//! `run_mib` doesn't cap and `df` says is endless). The folder always goes again ([`Stage`]), also
-//! after an error or a stop signal; one still being written to can't come back, as its directory
-//! is gone.
+//! refused before it starts. (On gVisor only `/tmp` has a limit: the server directory is an overlay
+//! in the machine's memory there, which `run_mib` doesn't cap and `df` says is endless.)
+//!
+//! **The folder always goes again** ([`Stage`]), also after an error or a stop signal. The runtime
+//! doesn't end a script whose client left, so each one that may take long first says there which
+//! process group it is, and [`CLEAN`] ends that. It moves the folder away before: a
+//! script that hasn't said so by then finds none, and ends by itself.
 //!
 //! **Into the box** go regular files and directories only: a symlink inside SRC is refused, as in a
 //! world ([`crate::tree`]). A single file is written beside its place and renamed into it, so a
-//! plugin never reads half of one; a folder's files are replaced one after another. They are the
-//! server's own (root), executable or not as here, and as new as the copy.
+//! plugin never reads half of one; a folder's files are replaced one after another, so a stop
+//! while that goes on leaves those that were, the last one perhaps cut short. A symlink to a folder
+//! in the box stays, and the files go where it leads. They are the server's own (root), executable
+//! or not as here, and as new as the copy.
 //!
-//! **Out of the box** nothing is trusted ([`crate::tree::unpack`]), and nothing is written here
-//! before all of it has arrived. What isn't a file or a folder is left out, with a warning. That
-//! files changed while `tar` read them (its exit 1) is a warning too.
+//! **Out of the box** nothing is trusted, and nothing is written here before all of it has arrived
+//! and was read ([`crate::tree::unpack`]). DEST may be a symlink of the user's own; nothing goes
+//! through one below it. What isn't a file or a folder is left out, with a warning. That files
+//! changed while `tar` read them (its exit 1) is a warning too; `gzip` doesn't notice that of a
+//! single file.
 //!
 //! **Output:** what was copied and how long it took; `--json`: `{box, from, to, files, bytes,
-//! warnings}`, `to` being where it ended up. A SRC that isn't there is `not_found` (14), like other
-//! wrong arguments.
+//! warnings}`, `to` being where it ended up. Wrong arguments exit with 14, as does a SRC that isn't
+//! there (`not_found`), what doesn't fit, and a script that failed in the box; one that took too
+//! long with 13, like a box without `debug_exec`; an answer that isn't the script's with 1.
 
 use super::{Out, find_box};
-use crate::api::{SHELL_CAPTURE, ShellExecRequest, ShellExecResponse, strip_ansi};
+use crate::api::{SHELL_ARG, SHELL_CAPTURE, SHELL_LINE, ShellExecRequest, ShellExecResponse, strip_ansi};
 use crate::cli::CpArgs;
 use crate::client::Client;
 use crate::ctx::{Ctx, Os};
 use crate::error::{Error, Result, code, exit};
+use crate::recipe::server_path;
 use crate::tree::{self, Steady, Sum};
 use crate::ui::Spinner;
 use crate::units;
@@ -63,8 +72,8 @@ const READ: u64 = 189_000;
 
 // As base64, broken into lines of 76, what is read stays within what the runtime keeps of an output.
 const _: () = assert!((READ as usize).div_ceil(3) * 4 * 77 / 76 < SHELL_CAPTURE);
-const _: () = assert!(PIECE.is_multiple_of(3) && PIECE / 3 * 4 < 128 << 10);
-const _: () = assert!(PIECE / 3 * 4 * PIECES < (1 << 20) - (64 << 10));
+const _: () = assert!(PIECE.is_multiple_of(3) && PIECE / 3 * 4 < SHELL_ARG);
+const _: () = assert!(PIECE / 3 * 4 * PIECES < SHELL_LINE - (64 << 10));
 
 /// How long a step in the box may take.
 const STEP: Duration = Duration::from_secs(60);
@@ -80,38 +89,64 @@ const KINDS: &str = r#"for p; do
   fi
 done"#;
 
-/// Makes the folder $1; then the free space there and in the server directory, as `df` says it: a
-/// line each, empty if it doesn't.
+/// Makes the stage's folder $1; then the free space there and in the server directory, as `df` says
+/// it: a line each, empty if it doesn't.
 const OPEN: &str = r#"mkdir -m 700 -- "$1" || exit
 for d in "$1" .; do printf '%s\n' "$(df -Pk "$d" | tail -n 1)"; done"#;
 
-/// Appends the base64 pieces after $1 to it.
-const APPEND: &str = r#"f=$1; shift
-for c; do printf %s "$c"; done | base64 -d >> "$f""#;
+/// A script that works on the archive for a while. $d is the stage's folder, its first argument
+/// ($1 is the one after that); until it ends, `$d/group` names its process group, which the runtime
+/// made for it alone, for [`CLEAN`].
+macro_rules! on_archive {
+    ($script:literal) => {
+        concat!(
+            "d=$1; shift; echo $$ > \"$d/group\" || exit\ntrap 'rm -f -- \"$d/group\"' EXIT\n",
+            $script
+        )
+    };
+}
 
-/// Unpacks the file in $1 into the folder $2 as $3, and renames it to $4, with mode $5.
-const PUT_FILE: &str = r#"trap 'rm -f -- "$3"' EXIT
-mkdir -p -- "$2" && gzip -dc < "$1" > "$3" && chmod -- "$5" "$3" && mv -f -- "$3" "$4""#;
+/// Appends the base64 pieces after $1 to the archive in the stage's folder $1.
+const APPEND: &str = r#"d=$1; shift
+for c; do printf %s "$c"; done | base64 -d >> "$d/archive""#;
 
-/// Unpacks the tar $1 into the folder $2 (`-m`: as new as now, `-o`: as this user's).
-const PUT_DIR: &str = r#"mkdir -p -- "$2" && cd -- "$2" && tar -x -z -m -o -f "$1""#;
+/// Unpacks the archive, one file, into the folder $1 as $2, and renames that to $3, with mode $4.
+const PUT_FILE: &str = on_archive!(
+    r#"mkdir -p -- "$1" && gzip -dc < "$d/archive" > "$2" && chmod -- "$4" "$2" && mv -f -- "$2" "$3" ||
+{ s=$?; rm -f -- "$2"; exit "$s"; }"#
+);
 
-/// Packs the file $1 into $2; its size there, and whether $1 is executable.
-const TAKE_FILE: &str = r#"gzip -c < "$1" > "$2" && wc -c < "$2" && if [ -x "$1" ]; then echo x; fi"#;
+/// Unpacks the archive, a tar, into the folder $1 (`-m`: as new as now, `-o`: as this user's).
+/// GNU's tar would put a folder in the place of a symlink to one.
+const PUT_DIR: &str = on_archive!(
+    r#"k=
+if tar --help 2>&1 | grep -q -e --keep-directory-symlink; then k=--keep-directory-symlink; fi
+mkdir -p -- "$1" && cd -- "$1" && tar -x -z $k -m -o -f "$d/archive""#
+);
 
-/// Packs what is in the folder $1 into $2; its size there. Exits 1 when files changed meanwhile.
-const TAKE_DIR: &str = r#"cd -- "$1" || exit 2
-tar -c -z -f "$2" .
+/// Packs the file $1; the archive's size, and `x` if its owner may execute it.
+const TAKE_FILE: &str = on_archive!(
+    r#"gzip -c < "$1" > "$d/archive" && wc -c < "$d/archive" || exit
+case $(ls -ldL "$1") in -??[xs]*) echo x; esac"#
+);
+
+/// Packs what is in the folder $1; the archive's size. Exits 1 when files changed meanwhile.
+const TAKE_DIR: &str = on_archive!(
+    r#"cd -- "$1" || exit 2
+tar -c -z -f "$d/archive" .
 s=$?
 [ "$s" -le 1 ] || exit "$s"
-wc -c < "$2"
-exit "$s""#;
+wc -c < "$d/archive"
+exit "$s""#
+);
 
-/// $3 bytes of $1 from byte $2 (the first is 1) on.
-const READ_AT: &str = r#"tail -c "+$2" "$1" | head -c "$3" | base64"#;
+/// $3 bytes of the archive in the stage's folder $1, from byte $2 (the first is 1) on.
+const READ_AT: &str = r#"tail -c "+$2" "$1/archive" | head -c "$3" | base64"#;
 
-/// Removes its arguments (again when something was just being written there).
-const CLEAN: &str = r#"rm -rf -- "$@" || { sleep 1; rm -rf -- "$@"; }"#;
+/// Ends the script that works on the stage's folder $1, if one still does, and removes the folder
+/// and the file $2.
+const CLEAN: &str = r#"mv -- "$1" "$1.gone" && if g=$(cat "$1.gone/group" 2>/dev/null); then kill -s KILL -- "-$g"; fi
+rm -rf -- "$1.gone" ${2+"$2"}"#;
 
 /// `propel box cp`.
 pub fn cp(out: &Out<'_>, a: &CpArgs) -> Result<u8> {
@@ -236,24 +271,37 @@ fn side(s: &str, os: Os) -> Result<Side> {
     }
     let separators: &[char] = if os == Os::Windows { &['/', '\\'] } else { &['/'] };
     let last = s.rsplit(separators).next().unwrap_or_default();
-    // Without what its end said, which would hide that it is a file.
-    let path = Path::new(s).components().collect();
-    Ok(Side::Here(Place::new(path, last)))
+    Ok(Side::Here(Place::new(endless(s, separators).into(), last)))
+}
+
+/// `s` without the `/` or `/.` at its end, which would hide that it is a file.
+fn endless<'s>(mut s: &'s str, separators: &[char]) -> &'s str {
+    loop {
+        let named = s.strip_suffix('.').filter(|r| r.ends_with(separators));
+        let slashed = named.unwrap_or(s);
+        let bare = slashed.trim_end_matches(separators);
+        if bare.is_empty() || (separators.contains(&'\\') && bare.ends_with(':')) {
+            return slashed; // A root: without its slash it is another path.
+        }
+        if bare == s {
+            return s;
+        }
+        s = bare;
+    }
 }
 
 /// The path of the argument `s` in the server directory: without `.` and doubled `/`.
 fn in_box(s: &str, path: &str) -> Result<Place<String>> {
-    let parts: Vec<&str> = path.split('/').filter(|p| !matches!(*p, "" | ".")).collect();
-    if path.starts_with('/') || path.contains('\\') || parts.contains(&"..") {
-        return Err(Error::invalid(format!(
+    let server = server_path(path).ok_or_else(|| {
+        Error::invalid(format!(
             "{s:?}: a path in a box is relative to its server directory, /-separated (no absolute \
              path, .. or \\)"
-        )));
-    }
+        ))
+    })?;
     let last = path.rsplit('/').next().unwrap_or_default();
-    let mut p = Place::new(parts.join("/"), last);
+    let mut p = Place::new(server, last);
     // The server directory itself has no name to copy it under.
-    p.contents |= parts.is_empty();
+    p.contents |= p.path.is_empty();
     Ok(p)
 }
 
@@ -280,26 +328,48 @@ fn kind_here(p: &Path) -> Result<Kind> {
 const NO_FOLDER: &str = "is a file, not a folder";
 const NOT_PLAIN: &str = "is neither a file nor a folder";
 
-/// Whether SRC goes into DEST under its own name, rather than as DEST; else why it can't go there.
-/// `folder`: SRC is one; `contents`: only what is in it goes; `at`: what DEST is now; `into`: its
-/// path says that it is a folder.
-fn under_own_name(folder: bool, contents: bool, at: Kind, into: bool) -> Result<bool, &'static str> {
-    match at {
-        Kind::Other => Err(NOT_PLAIN),
-        Kind::File if folder || into => Err(NO_FOLDER),
-        Kind::File => Ok(false),
-        Kind::Folder => Ok(!contents),
-        Kind::Nothing => Ok(!contents && into),
-    }
+/// What is copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    File,
+    Folder,
+    /// What is in a folder.
+    Contents,
 }
 
-/// Why SRC (a `folder` or a file) can't replace what is `there` under its own name.
-fn in_the_way(folder: bool, there: Kind) -> Option<&'static str> {
-    match there {
-        Kind::Other => Some(NOT_PLAIN),
-        Kind::File if folder => Some(NO_FOLDER),
-        Kind::Folder if !folder => Some("is a folder, not a file"),
-        _ => None,
+impl Source {
+    /// What SRC is, being `kind` and called `name` in messages.
+    fn new<P>(kind: Kind, src: &Place<P>, name: &str) -> Result<Source> {
+        match kind {
+            Kind::Nothing => Err(Error::not_found(format!("There is no {name}"))),
+            Kind::Other => Err(Error::invalid(format!("{name} {NOT_PLAIN}"))),
+            Kind::File if src.folder() => Err(Error::invalid(format!("{name} {NO_FOLDER}"))),
+            Kind::File => Ok(Source::File),
+            Kind::Folder if src.contents => Ok(Source::Contents),
+            Kind::Folder => Ok(Source::Folder),
+        }
+    }
+
+    /// Whether it goes into DEST under its own name, rather than as DEST; else why it can't go
+    /// there. `at`: what DEST is now; `into`: its path says that it is a folder.
+    fn under_own_name(self, at: Kind, into: bool) -> Result<bool, &'static str> {
+        match at {
+            Kind::Other => Err(NOT_PLAIN),
+            Kind::File if self != Source::File || into => Err(NO_FOLDER),
+            Kind::File => Ok(false),
+            Kind::Folder => Ok(self != Source::Contents),
+            Kind::Nothing => Ok(self != Source::Contents && into),
+        }
+    }
+
+    /// Why it can't replace what is `there` under its own name.
+    fn in_the_way(self, there: Kind) -> Option<&'static str> {
+        match there {
+            Kind::Other => Some(NOT_PLAIN),
+            Kind::File if self != Source::File => Some(NO_FOLDER),
+            Kind::Folder if self == Source::File => Some("is a folder, not a file"),
+            _ => None,
+        }
     }
 }
 
@@ -461,38 +531,31 @@ impl Guest<'_> {
     }
 
     fn progress(&self, done: u64, total: u64) {
-        // Off a terminal every step would be a line.
-        if self.spinner.animated() {
-            self.spinner.substatus(&format!(
-                "{} of {}",
-                units::human_bytes(done),
-                units::human_bytes(total)
-            ));
-        }
+        let (done, total) = (units::human_bytes(done), units::human_bytes(total));
+        self.spinner.substatus(&format!("{done} of {total}"));
     }
 
     /// Copies `src` into the box.
     fn put(&self, src: &Place<PathBuf>, dest: &Place<String>) -> Result<Copied> {
-        let here = src.path.display();
-        let folder = match kind_here(&src.path)? {
-            Kind::Nothing => return Err(Error::not_found(format!("There is no {here}"))),
-            Kind::Other => return Err(Error::invalid(format!("{here} {NOT_PLAIN}"))),
-            Kind::File if src.folder() => return Err(Error::invalid(format!("{here} {NO_FOLDER}"))),
-            k => k == Kind::Folder,
+        let source = Source::new(kind_here(&src.path)?, src, &src.path.display().to_string())?;
+        let name = match source {
+            Source::Contents => None,
+            _ => own_name(&src.path)?,
         };
-        let name = if src.contents { None } else { own_name(&src.path)? };
+        // A root has no name: what is in it goes.
+        let source = if name.is_none() { Source::Contents } else { source };
         let own = name.as_deref().map(|n| join(&dest.path, n));
         let paths: Vec<&str> = std::iter::once(dest.path.as_str())
             .chain(own.as_deref())
             .collect();
         let kinds = self.kinds(&paths)?;
         let refused = |path: &str, why: &str| Error::invalid(format!("{} {why}", self.at(path)));
-        let to = match under_own_name(folder, own.is_none(), kinds[0], dest.folder()) {
+        let to = match source.under_own_name(kinds[0], dest.folder()) {
             Err(why) => return Err(refused(&dest.path, why)),
             Ok(false) => dest.path.clone(),
             Ok(true) => {
                 let own = own.unwrap_or_default();
-                if let Some(why) = in_the_way(folder, kinds[1]) {
+                if let Some(why) = source.in_the_way(kinds[1]) {
                     return Err(refused(&own, why));
                 }
                 own
@@ -500,7 +563,7 @@ impl Guest<'_> {
         };
 
         let (scratch, f) = Scratch::new(self.ctx)?;
-        let packed = self.pack(src, folder, &f);
+        let packed = self.pack(&src.path, &f);
         self.ctx.check_stopped()?;
         let (sum, mode) = packed?;
         let len = f
@@ -508,24 +571,20 @@ impl Guest<'_> {
             .map_err(|e| Error::io(scratch.0.display(), &e))?
             .len();
 
+        let what = format!("put the files at {}", self.at(&to));
         let (parent, _) = to.rsplit_once('/').unwrap_or(("", &to));
         let beside = arg(&join(parent, &format!(".propel-box-cp-{}", tree::unique())));
-        let stage = Stage::new(self, (!folder).then(|| beside.clone()));
-        stage.room(&stage.open()?, len, sum)?;
+        let stage = Stage::new(self, mode.map(|_| beside.clone()));
+        stage.open()?.room(len, sum)?;
         self.send(&stage, f, len)?;
-        let what = format!("put the files at {}", self.at(&to));
-        let archive = stage.archive();
-        if folder {
-            self.done(&what, PUT_DIR, [archive, arg(&to)], WORK)?;
-        } else {
-            let mode = format!("{mode:o}");
-            self.done(
-                &what,
-                PUT_FILE,
-                [archive, arg(parent), beside, arg(&to), mode],
-                WORK,
-            )?;
-        }
+        let dir = stage.dir.clone();
+        match mode {
+            Some(mode) => {
+                let args = [dir, arg(parent), beside, arg(&to), format!("{mode:o}")];
+                self.done(&what, PUT_FILE, args, WORK)?
+            }
+            None => self.done(&what, PUT_DIR, [dir, arg(&to)], WORK)?,
+        };
         Ok(Copied {
             to: self.at(&to),
             sum,
@@ -533,25 +592,26 @@ impl Guest<'_> {
         })
     }
 
-    /// Packs `src` into `f`: what is in it, and a single file's mode.
-    fn pack(&self, src: &Place<PathBuf>, folder: bool, f: &std::fs::File) -> Result<(Sum, u32)> {
-        let io = |e: std::io::Error| Error::io(format!("pack {}", src.path.display()), &e);
+    /// Packs the file or folder `src` into `f`: what is in it, and a single file's mode.
+    fn pack(&self, src: &Path, f: &std::fs::File) -> Result<(Sum, Option<u32>)> {
+        let io = |e: std::io::Error| Error::io(format!("pack {}", src.display()), &e);
         let w = UntilStopped {
             ctx: self.ctx,
             inner: std::io::BufWriter::new(f),
         };
         let mut gz = flate2::write::GzEncoder::new(w, flate2::Compression::fast());
-        let packed = if folder {
-            (tree::pack(&src.path, &mut gz, &|m| Error::invalid(m))?, 0)
+        let packed = if src.is_dir() {
+            let sum = tree::pack(src, &mut gz, Path::to_path_buf, &|m| Error::invalid(m))?;
+            (sum, None)
         } else {
-            let mode = tree::file_mode(&std::fs::metadata(&src.path).map_err(io)?);
-            let mut body = Steady::open(&src.path).map_err(io)?;
+            let mode = tree::file_mode(&std::fs::metadata(src).map_err(io)?);
+            let mut body = Steady::open(src).map_err(io)?;
             std::io::copy(&mut body, &mut gz).map_err(io)?;
-            if let Some(why) = body.changed(&src.path) {
+            if let Some(why) = body.changed(src) {
                 return Err(Error::invalid(why));
             }
             let bytes = body.len;
-            (Sum { files: 1, bytes }, mode)
+            (Sum { files: 1, bytes }, Some(mode))
         };
         gz.finish().and_then(|mut w| w.flush()).map_err(io)?;
         Ok(packed)
@@ -569,7 +629,7 @@ impl Guest<'_> {
                 .read_to_end(&mut chunk)
                 .map_err(|e| Error::io("read the archive", &e))?;
             let pieces = chunk.chunks(PIECE).map(|c| BASE64.encode(c));
-            let args = std::iter::once(stage.archive()).chain(pieces);
+            let args = std::iter::once(stage.dir.clone()).chain(pieces);
             self.done("take the files", APPEND, args, STEP)?;
             sent += chunk.len() as u64;
         }
@@ -579,31 +639,25 @@ impl Guest<'_> {
     /// Copies `src` out of the box.
     fn take(&self, src: &Place<String>, dest: &Place<PathBuf>) -> Result<Copied> {
         let there = self.at(&src.path);
-        let folder = match self.kinds(&[&src.path])?[0] {
-            Kind::Nothing => {
-                return Err(Error::not_found(format!("There is no {there}"))
-                    .with_hint("The path is relative to the server directory"));
+        let source = Source::new(self.kinds(&[&src.path])?[0], src, &there).map_err(|e| {
+            if e.code == code::NOT_FOUND {
+                e.with_hint("The path is relative to the server directory")
+            } else {
+                e
             }
-            Kind::Other => return Err(Error::invalid(format!("{there} {NOT_PLAIN}"))),
-            Kind::File if src.folder() => return Err(Error::invalid(format!("{there} {NO_FOLDER}"))),
-            k => k == Kind::Folder,
-        };
+        })?;
         let refused = |path: &Path, why: &str| Error::invalid(format!("{} {why}", path.display()));
-        let at = kind_here(&dest.path)?;
-        let to = match under_own_name(folder, src.contents, at, dest.folder()) {
+        let to = match source.under_own_name(kind_here(&dest.path)?, dest.folder()) {
             Err(why) => return Err(refused(&dest.path, why)),
-            // The user's own symlink to a file: the file it names is replaced.
-            Ok(false) if at == Kind::File => dest.path.canonicalize().unwrap_or(dest.path.clone()),
             Ok(false) => dest.path.clone(),
             Ok(true) => {
                 let name = src.path.rsplit('/').next().unwrap_or_default();
-                let name = tree::safe(name)
-                    .ok_or_else(|| Error::invalid(format!("{name:?} can't be a file's name here")))?;
+                let name = tree::safe(name).map_err(|why| Error::invalid(format!("{name:?} {why}")))?;
                 let own = dest.path.join(name);
-                if let Some(why) = in_the_way(folder, kind_here(&own)?) {
+                if let Some(why) = source.in_the_way(kind_here(&own)?) {
                     return Err(refused(&own, why));
                 }
-                if folder && own.is_symlink() {
+                if source == Source::Folder && own.is_symlink() {
                     return Err(refused(&own, "is a symlink, and nothing is written through one"));
                 }
                 own
@@ -615,36 +669,44 @@ impl Guest<'_> {
         let exec = {
             let stage = Stage::new(self, None);
             stage.open()?;
-            let script = if folder { TAKE_DIR } else { TAKE_FILE };
+            let script = match source {
+                Source::File => TAKE_FILE,
+                _ => TAKE_DIR,
+            };
             let what = format!("pack {there}");
-            let r = self.run(&what, script, [arg(&src.path), stage.archive()], WORK)?;
+            let r = self.run(&what, script, [stage.dir.clone(), arg(&src.path)], WORK)?;
             let mut said = r.stdout.split_whitespace();
             let len = said.next().and_then(|n| n.parse::<u64>().ok());
-            match (r.status, len) {
-                (0, Some(_)) => {}
-                (1, Some(_)) if folder => warnings.push(
-                    "Some files changed while they were copied; for a world, run \"save-all flush\" first"
-                        .to_owned(),
-                ),
+            let len = match (r.status, len) {
+                (0, Some(len)) => len,
+                (1, Some(len)) if source != Source::File => {
+                    warnings.push(
+                        "Some files changed while they were copied; for a world, run \"save-all flush\" first"
+                            .to_owned(),
+                    );
+                    len
+                }
+                (0, None) => return Err(broke_off()),
                 _ => return Err(failed(&what, &r)),
-            }
-            self.receive(&stage, f, len.unwrap_or_default())?;
+            };
+            self.receive(&stage, f, len)?;
             said.next() == Some("x")
         };
         self.ctx.check_stopped()?;
 
-        let sum = if folder {
-            let u = tree::unpack(&scratch.0, &to, &|| self.ctx.check_stopped())?;
-            warnings.extend(u.skipped.iter().map(|s| format!("Left out {s}")));
-            u.sum
-        } else {
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Error::io(parent.display(), &e))?;
-            }
+        let go_on = || self.ctx.check_stopped();
+        let sum = if source == Source::File {
+            // The user's own symlink to a file stays, and the file it names is replaced.
+            let own_link = to == dest.path && to.is_symlink();
+            let real = own_link.then(|| to.canonicalize().ok()).flatten();
             Sum {
                 files: 1,
-                bytes: tree::unpack_file(&scratch.0, &to, exec)?,
+                bytes: tree::unpack_file(&scratch.0, real.as_ref().unwrap_or(&to), exec, &go_on)?,
             }
+        } else {
+            let u = tree::unpack(&scratch.0, &to, &go_on)?;
+            warnings.extend(u.skipped.iter().map(|s| format!("Left out {s}")));
+            u.sum
         };
         Ok(Copied {
             to: to.display().to_string(),
@@ -662,7 +724,7 @@ impl Guest<'_> {
         while got < len {
             self.progress(got, len);
             let n = READ.min(len - got);
-            let args = [stage.archive(), (got + 1).to_string(), n.to_string()];
+            let args = [stage.dir.clone(), (got + 1).to_string(), n.to_string()];
             let mut text = self.done("hand out the files", READ_AT, args, STEP)?;
             text.retain(|c| !c.is_ascii_whitespace());
             let bytes = BASE64.decode(&text).map_err(|_| broke_off())?;
@@ -720,39 +782,46 @@ impl<'g, 'a> Stage<'g, 'a> {
         }
     }
 
-    fn archive(&self) -> String {
-        format!("{}/archive", self.dir)
-    }
-
-    /// Makes it; the bytes free there and in the server directory, where `df` says it.
-    fn open(&self) -> Result<Vec<Option<u64>>> {
+    /// Makes it.
+    fn open(&self) -> Result<Free> {
         let said = self
             .guest
             .done("make a temporary folder", OPEN, [self.dir.clone()], STEP)?;
-        Ok(said
-            .lines()
-            .map(|l| {
-                let kib = l.split_whitespace().nth(3)?.parse::<u64>().ok()?;
-                kib.checked_mul(1024)
-            })
-            .collect())
+        let mut free = said.lines().map(|l| {
+            let kib = l.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+            kib.checked_mul(1024)
+        });
+        Ok(Free {
+            tmp: free.next().flatten(),
+            server: free.next().flatten(),
+        })
     }
+}
 
-    /// Refuses an archive of `len` bytes holding `sum` that doesn't fit into what is `free`.
-    fn room(&self, free: &[Option<u64>], len: u64, sum: Sum) -> Result<()> {
+/// The bytes free in a box, where its `df` says it.
+struct Free {
+    /// In `/tmp`.
+    tmp: Option<u64>,
+    /// In the server directory.
+    server: Option<u64>,
+}
+
+impl Free {
+    /// Refuses an archive of `len` bytes holding `sum` that doesn't fit.
+    fn room(&self, len: u64, sum: Sum) -> Result<()> {
         // Each file takes whole pages.
         let unpacked = sum.bytes.saturating_add(sum.files.saturating_mul(4096));
         for (need, free, at) in [
-            (len, free.first(), "in its /tmp"),
-            (unpacked, free.get(1), "for what its server writes"),
+            (len, self.tmp, "in its /tmp"),
+            (unpacked, self.server, "for what its server writes"),
         ] {
-            if let Some(Some(free)) = free
-                && need > *free
+            if let Some(free) = free
+                && need > free
             {
                 return Err(Error::invalid(format!(
                     "This takes {}, and the box has {} left {at}",
                     units::human_bytes(need),
-                    units::human_bytes(*free)
+                    units::human_bytes(free)
                 ))
                 .with_hint(MORE_ROOM));
             }

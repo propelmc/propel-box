@@ -140,15 +140,21 @@ propel box start paper@1.21.4 --eula --label next --world ./world --file plugins
   files that are there are replaced, and other files stay. A path here with a `:` in it is written
   `./a:b`.
 - **The server goes on running.** A single file appears whole, never half written, but nothing tells
-  the plugin: reload it. Of files the server is writing, a copy may get an older state; it warns
-  when some changed meanwhile.
+  the plugin: reload it. Of files the server is writing, a copy may get an older state; when some of
+  a folder's changed meanwhile, it warns.
+- **On the way out it is all or nothing:** files here are only replaced once all of the copy has
+  arrived. On the way in, a folder's files are replaced one after another, so stopping it then leaves
+  some of them replaced.
 - **Only files and folders:** a symlink inside a folder is refused on the way in, and left out with a
-  warning on the way out.
+  warning on the way out. So is a name that this computer can't have, one with a `:` on Windows; two
+  names that are one to it, as `A` and `a` usually are on a Mac, refuse the copy.
 - **Room:** a copy waits, packed, in the server's `/tmp`, and what goes in takes the server's own
   room for writes: 256 and 768 MiB, unless the recipe's `[vm]` says otherwise (`tmp_mib`, `run_mib`).
-  What doesn't fit is refused. On gVisor (a machine without KVM), what goes in has no limit of its own
-  and takes the machine's memory.
+  What doesn't fit is refused. On gVisor (a machine without KVM) only `/tmp` has a limit: what is
+  unpacked takes the machine's memory.
 - **`--json`** prints `{box, from, to, files, bytes, warnings}`, `to` being where it is now.
+- **Exit codes:** 14 for a wrong argument, a `SRC` that isn't there, or something in the box that
+  refused the files; 13 for a step that took too long.
 - It needs `debug_exec`, which is on unless the recipe's `[snapshot]` turns it off.
 
 ## Other commands

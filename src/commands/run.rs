@@ -401,7 +401,7 @@ impl<'c> Session<'c> {
             .plan
             .label
             .clone()
-            .unwrap_or_else(|| format!("{}{}", recipe::PREFIX, recipe::random_hex()));
+            .unwrap_or_else(|| format!("{}{}", recipe::PREFIX, crate::tree::unique()));
         let owner = self.client().has(crate::client::OWNER)?.then_some(super::OWNER);
         self.instance_name = Some(name.clone());
         let started = Instant::now();

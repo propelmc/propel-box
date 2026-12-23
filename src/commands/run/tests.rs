@@ -687,8 +687,19 @@ fn extra_ports_are_shown() {
         v["instance"]["ports"],
         json!({"8110": "127.0.0.1:30002", "8200": "127.0.0.1:30003"})
     );
+    // `run` shows them too; it is stopped once it has.
     let ctx = t.ctx();
-    let h = stop_later(ctx.signal, 2, 300);
+    let (signal, said) = (ctx.signal, t.err.clone());
+    let h = std::thread::spawn(move || {
+        let last = |b: Vec<u8>| String::from_utf8_lossy(&b).contains("Port 8200");
+        for _ in 0..2000 {
+            if last(said.lock().unwrap().clone()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        signal.store(2, Ordering::SeqCst);
+    });
     let (code, _, err) = t.run_with(&ctx, &["run", "--recipe", &recipe]);
     h.join().unwrap();
     assert_eq!(code, 130, "{err}");

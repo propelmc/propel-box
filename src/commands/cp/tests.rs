@@ -16,28 +16,30 @@ const EXEC: &str = "POST /v1/instances/i-1/exec";
 
 #[test]
 fn sides() {
+    // As text: two paths are equal although one ends in a slash.
     let here = |s: &str, contents, slash| {
-        Side::Here(Place {
-            path: PathBuf::from(s),
-            contents,
-            slash,
-        })
+        let path = format!("{:?}", PathBuf::from(s));
+        format!("here {path} {contents} {slash}")
     };
-    let boxed = |name: &str, path: &str, contents, slash| {
-        let path = Place {
-            path: path.to_owned(),
-            contents,
-            slash,
-        };
-        Side::Box(name.into(), path)
+    let boxed = |name: &str, path: &str, contents, slash| format!("{name} {path:?} {contents} {slash}");
+    let said = |s: &str, os| match side(s, os).unwrap() {
+        Side::Here(p) => format!("here {:?} {} {}", p.path, p.contents, p.slash),
+        Side::Box(name, p) => format!("{name} {:?} {} {}", p.path, p.contents, p.slash),
     };
-    let linux = |s: &str| side(s, Os::Linux).unwrap();
+    let linux = |s: &str| said(s, Os::Linux);
     assert_eq!(linux("a/b"), here("a/b", false, false));
-    assert_eq!(linux("a/b/"), here("a/b/", false, true));
-    assert_eq!(linux("a/."), here("a/.", true, false));
+    assert_eq!(linux("a/b/"), here("a/b", false, true));
+    assert_eq!(linux("a/b//./"), here("a/b", false, true));
+    assert_eq!(linux("a/."), here("a", true, false));
+    assert_eq!(linux("a/.."), here("a/..", false, false));
     assert_eq!(linux("."), here(".", true, false));
+    assert_eq!(linux("./"), here(".", false, true));
+    assert_eq!(linux("/"), here("/", false, true));
+    assert_eq!(linux("/."), here("/", true, false));
     assert_eq!(linux("a."), here("a.", false, false));
+    // What makes it a path here stays: on Windows `a:b` alone is another.
     assert_eq!(linux("./a:b"), here("./a:b", false, false));
+    assert_eq!(linux("./a:/"), here("./a:", false, true));
     assert_eq!(linux(r"a\b:c"), here(r"a\b:c", false, false));
     assert_eq!(linux("lab:world"), boxed("lab", "world", false, false));
     assert_eq!(linux("lab:./a//b/"), boxed("lab", "a/b", false, true));
@@ -48,10 +50,12 @@ fn sides() {
     assert_eq!(linux("lab:."), boxed("lab", "", true, false));
     // A drive letter only on Windows.
     assert_eq!(linux("c:x"), boxed("c", "x", false, false));
-    let windows = |s: &str| side(s, Os::Windows).unwrap();
+    let windows = |s: &str| said(s, Os::Windows);
     assert_eq!(windows("c:x"), here("c:x", false, false));
-    assert_eq!(windows(r"C:\x\"), here(r"C:\x\", false, true));
-    assert_eq!(windows(r"x\."), here(r"x\.", true, false));
+    assert_eq!(windows(r"C:\x\"), here(r"C:\x", false, true));
+    assert_eq!(windows(r"C:\"), here(r"C:\", false, true));
+    assert_eq!(windows(r"C:\."), here(r"C:\", true, false));
+    assert_eq!(windows(r"x\."), here("x", true, false));
     assert_eq!(windows("lab:x"), boxed("lab", "x", false, false));
     assert_eq!(windows("1:x"), boxed("1", "x", false, false));
     for bad in ["lab:/etc", "lab:../x", "lab:a/../../x", r"lab:a\b", ":x", ""] {
@@ -74,27 +78,28 @@ fn exactly_one_side_is_a_box() {
 
 #[test]
 fn where_it_goes() {
-    use Kind::*;
+    use Kind::{File as AFile, Folder as AFolder, Nothing, Other};
+    use Source::{Contents, File, Folder};
     // A file or folder SRC, all of it: as DEST, or into it.
-    for folder in [false, true] {
-        assert_eq!(under_own_name(folder, false, Folder, false), Ok(true));
-        assert_eq!(under_own_name(folder, false, Nothing, false), Ok(false));
-        assert_eq!(under_own_name(folder, false, Nothing, true), Ok(true));
-        assert_eq!(under_own_name(folder, false, Other, false), Err(NOT_PLAIN));
+    for src in [File, Folder] {
+        assert_eq!(src.under_own_name(AFolder, false), Ok(true));
+        assert_eq!(src.under_own_name(Nothing, false), Ok(false));
+        assert_eq!(src.under_own_name(Nothing, true), Ok(true));
+        assert_eq!(src.under_own_name(Other, false), Err(NOT_PLAIN));
     }
-    assert_eq!(under_own_name(false, false, File, false), Ok(false));
-    assert_eq!(under_own_name(false, false, File, true), Err(NO_FOLDER));
-    assert_eq!(under_own_name(true, false, File, false), Err(NO_FOLDER));
+    assert_eq!(File.under_own_name(AFile, false), Ok(false));
+    assert_eq!(File.under_own_name(AFile, true), Err(NO_FOLDER));
+    assert_eq!(Folder.under_own_name(AFile, false), Err(NO_FOLDER));
     // What is in a folder.
-    assert_eq!(under_own_name(true, true, Folder, false), Ok(false));
-    assert_eq!(under_own_name(true, true, Nothing, true), Ok(false));
-    assert_eq!(under_own_name(true, true, File, false), Err(NO_FOLDER));
-    assert_eq!(in_the_way(true, Folder), None);
-    assert_eq!(in_the_way(false, File), None);
-    assert_eq!(in_the_way(false, Nothing), None);
-    assert_eq!(in_the_way(true, File), Some(NO_FOLDER));
-    assert!(in_the_way(false, Folder).is_some());
-    assert_eq!(in_the_way(false, Other), Some(NOT_PLAIN));
+    assert_eq!(Contents.under_own_name(AFolder, false), Ok(false));
+    assert_eq!(Contents.under_own_name(Nothing, true), Ok(false));
+    assert_eq!(Contents.under_own_name(AFile, false), Err(NO_FOLDER));
+    assert_eq!(Folder.in_the_way(AFolder), None);
+    assert_eq!(File.in_the_way(AFile), None);
+    assert_eq!(File.in_the_way(Nothing), None);
+    assert_eq!(Folder.in_the_way(AFile), Some(NO_FOLDER));
+    assert!(File.in_the_way(AFolder).is_some());
+    assert_eq!(File.in_the_way(Other), Some(NOT_PLAIN));
 }
 
 #[test]
@@ -407,21 +412,59 @@ mod shell {
         assert_eq!(appends[0], 5 + PIECES, "sh -c script sh archive, then the pieces");
         cp(&t, "b1:big", "{}/back");
         assert!(read(t.path("back")) == big);
-        // Exactly one read's worth, and one byte more: nothing is asked for past the end.
-        for extra in [0, 1] {
-            let n = READ as usize + extra;
-            let f = t.engine.guest_tmp("i-1").join("archive");
-            write(&f, &big[..n]);
-            let out = std::process::Command::new("sh")
-                .args(["-c", READ_AT, "sh"])
-                .args([f.to_str().unwrap(), "1", &READ.to_string()])
-                .output()
-                .unwrap();
-            assert!(out.stdout.len() < SHELL_CAPTURE);
-            let mut text = String::from_utf8(out.stdout).unwrap();
-            text.retain(|c| !c.is_ascii_whitespace());
-            assert!(BASE64.decode(text).unwrap() == big[..READ as usize]);
-            std::fs::remove_file(f).unwrap();
+        // Every byte is asked for once, in order, and none past the end.
+        let mut next = 1;
+        let reads = reads(&t);
+        for (from, n) in &reads {
+            assert_eq!(*from, next);
+            assert!(*n > 0 && *n <= READ);
+            next += n;
+        }
+        let (last, full) = reads.split_last().unwrap();
+        assert!(full.len() > 1 && full.iter().all(|(_, n)| *n == READ));
+        assert!(last.1 < READ);
+    }
+
+    /// What `cp` asked for of the archives so far: from which byte on, and how many.
+    fn reads(t: &TestEnv) -> Vec<(u64, u64)> {
+        t.engine
+            .seen_of(EXEC)
+            .iter()
+            .map(|s| s.body["argv"].as_array().unwrap().clone())
+            .filter(|a| a[2] == READ_AT)
+            .map(|a| {
+                [&a[5], &a[6]]
+                    .map(|n| n.as_str().unwrap().parse().unwrap())
+                    .into()
+            })
+            .collect()
+    }
+
+    /// Puts a program before the guest's own of that name.
+    fn program(t: &TestEnv, name: &str, script: &str) {
+        let p = t.path("bin").join(name);
+        write(&p, format!("#!/bin/sh\n{script}\n"));
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        t.engine.set_guest_path(&t.path("bin"));
+    }
+
+    #[test]
+    fn an_archive_of_exactly_one_read_is_read_once() {
+        let t = with_box();
+        write(t.engine.server_dir("i-1").join("x"), "content");
+        for (len, want) in [
+            (READ, vec![(1, READ)]),
+            (READ + 1, vec![(1, READ), (READ + 1, 1)]),
+        ] {
+            // What follows the end of a gzipped file is nothing to gunzip.
+            let pad = format!(
+                "{{ /usr/bin/gzip \"$@\"; head -c {len} /dev/zero; }} | head -c {len}; cat > /dev/null"
+            );
+            program(&t, "gzip", &pad);
+            let had = reads(&t).len();
+            cp(&t, "b1:x", "{}/x");
+            assert_eq!(read(t.path("x")), b"content");
+            assert_eq!(reads(&t)[had..], want);
         }
     }
 
@@ -441,6 +484,54 @@ mod shell {
         cp(&t, "b1:one.sh", "{}/one.sh");
         assert!(exec(&t.path("back/run.sh")) && exec(&t.path("one.sh")));
         assert!(!exec(&t.path("back/data")));
+        // Its owner's right counts, in a folder and by itself.
+        std::fs::set_permissions(server.join("bin/data"), std::fs::Permissions::from_mode(0o611)).unwrap();
+        cp(&t, "b1:bin/data", "{}/data");
+        cp(&t, "b1:bin/.", "{}/again");
+        assert!(!exec(&t.path("data")) && !exec(&t.path("again/data")));
+    }
+
+    #[test]
+    fn a_symlinked_folder_in_the_box_stays() {
+        let t = with_box();
+        let server = t.engine.server_dir("i-1");
+        write(t.path("dir/link/x"), "new");
+        // Only GNU's tar replaces it, unless told not to.
+        let said = t.path("said").display().to_string();
+        for (help, passes) in [("--keep-directory-symlink", true), ("--other", false)] {
+            let tar = format!(
+                r#"[ "$1" = --help ] && {{ echo "  {help}  x"; exit; }}
+echo "$@" > '{said}'"#
+            );
+            program(&t, "tar", &tar);
+            cp(&t, "{}/dir", "b1:dir");
+            let args = String::from_utf8(read(&said)).unwrap();
+            assert_eq!(args.contains("--keep-directory-symlink"), passes, "{args}");
+        }
+        if cfg!(target_os = "linux") {
+            std::fs::remove_file(t.path("bin/tar")).unwrap();
+            write(server.join("real/x"), "old");
+            write(server.join("real/y"), "y");
+            symlink("../real", server.join("dir/link")).unwrap();
+            cp(&t, "{}/dir", "b1:");
+            assert!(server.join("dir/link").is_symlink());
+            assert_eq!(read(server.join("real/x")), b"new");
+            assert_eq!(read(server.join("real/y")), b"y");
+        }
+    }
+
+    /// macOS has no such names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_survives() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = with_box();
+        let odd = std::ffi::OsStr::from_bytes(b"a\xffb");
+        write(t.path("odd").join(odd), "x");
+        cp(&t, "{}/odd", "b1:odd");
+        assert_eq!(read(t.engine.server_dir("i-1").join("odd").join(odd)), b"x");
+        cp(&t, "b1:odd", "{}/back");
+        assert_eq!(read(t.path("back").join(odd)), b"x");
     }
 
     #[test]
@@ -574,14 +665,12 @@ mod shell {
         let server = t.engine.server_dir("i-1");
         write(server.join("world/level.dat"), "level");
         // `tar` packed it all, and says that a file changed: the archive is there.
-        let tar = t.path("bin/tar");
         let real = "PATH=/usr/bin:/bin tar";
-        write(
-            &tar,
-            format!("#!/bin/sh\n{real} \"$@\" || exit 2\necho changed >&2\nexit 1\n"),
+        program(
+            &t,
+            "tar",
+            &format!("{real} \"$@\" || exit 2\necho changed >&2\nexit 1"),
         );
-        std::fs::set_permissions(&tar, std::fs::Permissions::from_mode(0o755)).unwrap();
-        t.engine.set_guest_path(&t.path("bin"));
         let v = cp(&t, "b1:world", "{}/out");
         assert_eq!(v["files"], 1);
         assert!(
@@ -590,7 +679,7 @@ mod shell {
         );
         assert_eq!(read(t.path("out/level.dat")), b"level");
         // Worse is an error, with what it said.
-        write(&tar, "#!/bin/sh\necho tar: broken >&2\nexit 2\n");
+        program(&t, "tar", "echo tar: broken >&2\nexit 2");
         let err = cp_fails(&t, "b1:world", "{}/out2");
         assert!(err.contains("The box couldn't pack b1:world"), "{err}");
         assert!(err.contains("tar: broken"), "{err}");
@@ -620,9 +709,9 @@ mod shell {
         );
         assert!(!t.engine.server_dir("i-1").join("x").exists());
         // Where `df` says nothing of use, it is tried.
-        after(&t, 1, shell(0, "df: odd\n", ""));
-        let (_, _, err) = t.run(&["cp", &t.path("x").display().to_string(), "b1:x"]);
-        assert!(!err.contains("left"), "{err}");
+        program(&t, "df", "echo odd");
+        cp(&t, "{}/x", "b1:x");
+        assert_eq!(read(t.engine.server_dir("i-1").join("x")), noise(20_000));
     }
 
     #[test]
@@ -639,9 +728,57 @@ mod shell {
             clean(&t);
             assert!(!t.path("x").exists());
         }
-        after(&t, 2, shell(0, "99999999999999\n", ""));
-        assert_eq!(t.run(&["cp", "b1:x", &x]).0, 1);
-        clean(&t);
+        for len in ["99999999999999\n", "", "odd\n"] {
+            after(&t, 2, shell(0, len, ""));
+            assert_eq!(t.run(&["cp", "b1:x", &x]).0, 1, "{len:?}");
+            clean(&t);
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_what_still_runs_in_the_box() {
+        use std::sync::atomic::Ordering;
+        let t = with_box();
+        write(t.path("dir/x"), "x");
+        write(t.path("file"), "x");
+        write(t.engine.server_dir("i-1").join("dir/x"), "x");
+        let at = |rel: &str| t.path(rel).display().to_string();
+        // Works on, whoever left.
+        let going = format!("echo $$ > '{0}.new' && mv '{0}.new' '{0}'\nsleep 60", at("going"));
+        for (busy, src, dest) in [
+            ("tar", at("dir"), "b1:new".to_owned()),
+            ("chmod", at("file"), "b1:new".to_owned()),
+            ("tar", "b1:dir".to_owned(), at("out")),
+            ("gzip", "b1:dir/x".to_owned(), at("out")),
+        ] {
+            program(&t, busy, &format!("[ \"$1\" = --help ] && exit\n{going}"));
+            let ctx = t.ctx();
+            let (signal, file) = (ctx.signal, t.path("going"));
+            let stop = std::thread::spawn(move || {
+                while !file.exists() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                signal.store(2, Ordering::SeqCst);
+                let pid = std::fs::read_to_string(&file).unwrap();
+                std::fs::remove_file(&file).unwrap();
+                pid.trim().parse::<i32>().unwrap()
+            });
+            let (code, _, err) = t.run_with(&ctx, &["cp", &src, &dest]);
+            let pid = stop.join().unwrap();
+            assert_eq!(code, 130, "{err}");
+            // It goes once its parent, the script's shell, is collected.
+            let gone = || unsafe { libc::kill(pid, 0) } != 0;
+            for _ in 0..1000 {
+                if gone() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(gone(), "{busy} {src} still runs");
+            clean(&t);
+            std::fs::remove_file(t.path("bin").join(busy)).unwrap();
+        }
+        assert!(!t.engine.server_dir("i-1").join("new").is_file() && !t.path("out").exists());
     }
 
     #[test]

@@ -436,6 +436,12 @@ pub struct ShellExecResponse {
 /// What the runtime keeps of each stream of a program run in the guest.
 pub const SHELL_CAPTURE: usize = 256 << 10;
 
+/// The longest argument Linux takes (`MAX_ARG_STRLEN`, its NUL included).
+pub const SHELL_ARG: usize = 128 << 10;
+
+/// The longest line of the runtime's channel into the guest, which carries `argv` as JSON.
+pub const SHELL_LINE: usize = 1 << 20;
+
 /// One line of `GET /v1/instances/{id}/logs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]

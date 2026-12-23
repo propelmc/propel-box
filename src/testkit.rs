@@ -31,7 +31,7 @@
 //! only a runtime with `snapshots.prune_grace` knows (else refused), 600 s by default there,
 //! none without it. A dry run reports the same and frees nothing.
 
-use crate::api::strip_ansi;
+use crate::api::{SHELL_ARG, SHELL_CAPTURE, SHELL_LINE, strip_ansi};
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1303,12 +1303,6 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
     }
 }
 
-/// The longest argument Linux takes (`MAX_ARG_STRLEN`, its NUL included).
-const MAX_ARG: usize = 128 << 10;
-
-/// The longest line of the runtime's channel into the guest, which carries `argv`.
-const MAX_LINE: usize = 1 << 20;
-
 /// The command a shell-shaped `exec` runs: here, in the instance's stand-in for the guest
 /// ([`FakeEngine::server_dir`]), with `/tmp/…` arguments moved into its own.
 fn shell_command(
@@ -1337,7 +1331,7 @@ fn shell_command(
     if argv.is_empty() || req["shell"] != true {
         return bad("shell: true needs a non-empty argv");
     }
-    if len > MAX_LINE || argv.iter().any(|a| a.len() >= MAX_ARG) {
+    if len > SHELL_LINE || argv.iter().any(|a| a.len() >= SHELL_ARG) {
         return bad("Argument list too long");
     }
     let guest = guest_dir(&s.guests, inst["id"].as_str().unwrap_or(""));
@@ -1351,6 +1345,9 @@ fn shell_command(
     c.env_clear()
         .env("PATH", format!("{}/usr/bin:/bin", s.guest_path))
         .env("LANG", "C.UTF-8");
+    // A group of its own, as in the guest.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     // macOS's tar would add its own `._*` files.
     c.env("COPYFILE_DISABLE", "1");
     Ok(c)
@@ -1363,7 +1360,7 @@ fn run_shell(mut c: std::process::Command) -> Reply {
         Err(e) => return Reply::status(400, "invalid_argument", &format!("spawn: {e}")),
     };
     let cut = |b: &[u8]| {
-        let cap = crate::api::SHELL_CAPTURE;
+        let cap = SHELL_CAPTURE;
         let text = String::from_utf8_lossy(&b[..b.len().min(cap)]).into_owned();
         text + if b.len() > cap {
             "\n[propel: output truncated]\n"
