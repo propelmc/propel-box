@@ -231,6 +231,7 @@ struct State {
     exec: BTreeMap<String, Vec<String>>,
     next: u32,
     spawn_delay: Duration,
+    shell_delay: Duration,
     lose_spawns: usize,
     clock: Option<std::time::SystemTime>,
     /// Where each instance's stand-in for its guest is ([`guest_dir`]).
@@ -363,6 +364,11 @@ impl FakeEngine {
 
     pub fn set_spawn_delay(&self, d: Duration) {
         self.st().spawn_delay = d;
+    }
+
+    /// Has each program run in a guest take `d` longer.
+    pub fn set_shell_delay(&self, d: Duration) {
+        self.st().shell_delay = d;
     }
 
     pub fn append_log(&self, id: &str, text: &str) {
@@ -926,7 +932,9 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
         ("POST", ["v1", "instances", id, "exec"]) if parsed.get("shell").is_some() => {
             match shell_command(&mut s, id, &parsed, body.len()) {
                 Ok(c) => {
+                    let delay = s.shell_delay;
                     drop(s);
+                    std::thread::sleep(delay);
                     run_shell(c)
                 }
                 Err(r) => *r,

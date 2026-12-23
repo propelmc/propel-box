@@ -279,12 +279,15 @@ mod shell {
         assert_eq!(out, "");
         assert!(err.contains("Copied 1 file (2.0 KiB) to b1:new/x "), "{err}");
         assert!(!err.contains("Copying"), "no progress off a terminal: {err}");
+        // How far it is shows with the spinner's next turn, so the box takes longer than one.
+        t.engine.set_shell_delay(3 * crate::ui::SPINNER_INTERVAL);
         let mut ctx = t.ctx();
         ctx.stderr_tty = true;
         let (code, _, err) = t.run_with(&ctx, &["cp", &x, "b1:new/"]);
         assert_eq!(code, 0, "{err}");
         assert!(err.contains("Copying into b1"), "{err}");
         assert!(err.contains("0 B of "), "{err}");
+        t.engine.set_shell_delay(std::time::Duration::ZERO);
         let (_, _, err) = t.run(&["cp", &x, "b1:new/", "--quiet"]);
         assert_eq!(err, "");
     }
