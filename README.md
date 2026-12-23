@@ -139,15 +139,16 @@ propel box start paper@1.21.4 --eula --label next --world ./world --file plugins
   in `/`, else `DEST` is the new name; `SRC/.` copies what is in a folder. Missing folders are made,
   files that are there are replaced, and other files stay. A path here with a `:` in it is written
   `./a:b`.
-- **The server goes on running.** A single file appears whole, never half written, but nothing tells
-  the plugin: reload it. Of files the server is writing, a copy may get an older state; when some of
+- **The server goes on running.** A file appears whole, never half written, but nothing tells the
+  plugin: reload it. Of files the server is writing, a copy may get an older state; when some of
   a folder's changed meanwhile, it warns.
 - **On the way out it is all or nothing:** files here are only replaced once all of the copy has
-  arrived. On the way in, a folder's files are replaced one after another, so stopping it then leaves
-  some of them replaced.
+  arrived. On the way in, every file appears whole, but a folder's are replaced one after another, so
+  stopping it then leaves some of them replaced.
 - **Only files and folders:** a symlink inside a folder is refused on the way in, and left out with a
   warning on the way out. So is a name that this computer can't have, one with a `:` on Windows; two
-  names that are one to it, as `A` and `a` usually are on a Mac, refuse the copy.
+  names that are one to it, as `A` and `a` usually are on a Mac, refuse the copy. A symlink to a
+  folder that the box has already stays, and files go where it leads.
 - **Room:** a copy waits, packed, in the server's `/tmp`, and what goes in takes the server's own
   room for writes: 256 and 768 MiB, unless the recipe's `[vm]` says otherwise (`tmp_mib`, `run_mib`).
   What doesn't fit is refused. On gVisor (a machine without KVM) only `/tmp` has a limit: what is

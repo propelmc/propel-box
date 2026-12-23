@@ -29,11 +29,11 @@
 //! script that hasn't said so by then finds none, and ends by itself.
 //!
 //! **Into the box** go regular files and directories only: a symlink inside SRC is refused, as in a
-//! world ([`crate::tree`]). A single file is written beside its place and renamed into it, so a
-//! plugin never reads half of one; a folder's files are replaced one after another, so a stop
-//! while that goes on leaves those that were, the last one perhaps cut short. A symlink to a folder
-//! in the box stays, and the files go where it leads. They are the server's own (root), executable
-//! or not as here, and as new as the copy.
+//! world ([`crate::tree`]). All of it is unpacked beside its place first and then renamed into it,
+//! so a plugin never reads half a file. A folder's files are replaced one after another, so a stop
+//! while that goes on leaves some of the old ones. A symlink to a folder in the box stays, and the
+//! files go where it leads. They are the server's own (root), executable or not as here, and as new
+//! as the copy.
 //!
 //! **Out of the box** nothing is trusted, and nothing is written here before all of it has arrived
 //! and was read ([`crate::tree::unpack`]). DEST may be a symlink of the user's own; nothing goes
@@ -116,12 +116,25 @@ const PUT_FILE: &str = on_archive!(
 { s=$?; rm -f -- "$2"; exit "$s"; }"#
 );
 
-/// Unpacks the archive, a tar, into the folder $1 (`-m`: as new as now, `-o`: as this user's).
-/// GNU's tar would put a folder in the place of a symlink to one.
+/// Unpacks the archive, a tar, into the new folder $1 (`-m`: as new as now, `-o`: as this user's),
+/// and renames what is in it into the folder $2, a path from there: a folder that $2 doesn't have as
+/// a whole, else the files in it. Not `tar` right into $2: where that has a symlink to a folder,
+/// GNU's replaces it, or refuses to write through it. What is in the way is found before.
 const PUT_DIR: &str = on_archive!(
-    r#"k=
-if tar --help 2>&1 | grep -q -e --keep-directory-symlink; then k=--keep-directory-symlink; fi
-mkdir -p -- "$1" && cd -- "$1" && tar -x -z $k -m -o -f "$d/archive""#
+    r#"export to="$2" move='mv -f -- "$@" "$0"'
+mkdir -p -- "$1" && cd -- "$1" && tar -x -z -m -o -f "$d/archive" &&
+find . -print0 > "$d/names" && xargs -0 sh -c 's=0
+for p; do
+  if [ -d "$p" ]; then [ -d "$to/$p" ] || [ ! -e "$to/$p" ]; else [ ! -d "$to/$p" ]; fi ||
+  { s=1; printf "%s is a folder on one side and a file on the other\n" "$p" >&2; }
+done
+exit $s' sh < "$d/names" && mkdir -p -- "$to" && xargs -0 sh -c 'for p; do
+  if [ ! -d "$p" ]; then continue
+  elif [ -d "$to/$p" ]; then
+    find "$p" -mindepth 1 -maxdepth 1 -type f -exec sh -c "$move" "$to/$p" {} +
+  else mv -- "$p" "$to/$p"
+  fi || exit
+done' sh < "$d/names""#
 );
 
 /// Packs the file $1; the archive's size, and `x` if its owner may execute it.
@@ -144,7 +157,7 @@ exit "$s""#
 const READ_AT: &str = r#"tail -c "+$2" "$1/archive" | head -c "$3" | base64"#;
 
 /// Ends the script that works on the stage's folder $1, if one still does, and removes the folder
-/// and the file $2.
+/// and what was unpacked to $2.
 const CLEAN: &str = r#"mv -- "$1" "$1.gone" && if g=$(cat "$1.gone/group" 2>/dev/null); then kill -s KILL -- "-$g"; fi
 rm -rf -- "$1.gone" ${2+"$2"}"#;
 
@@ -572,9 +585,9 @@ impl Guest<'_> {
             .len();
 
         let what = format!("put the files at {}", self.at(&to));
-        let (parent, _) = to.rsplit_once('/').unwrap_or(("", &to));
+        let (parent, last) = to.rsplit_once('/').unwrap_or(("", &to));
         let beside = arg(&join(parent, &format!(".propel-box-cp-{}", tree::unique())));
-        let stage = Stage::new(self, mode.map(|_| beside.clone()));
+        let stage = Stage::new(self, Some(beside.clone()));
         stage.open()?.room(len, sum)?;
         self.send(&stage, f, len)?;
         let dir = stage.dir.clone();
@@ -583,7 +596,7 @@ impl Guest<'_> {
                 let args = [dir, arg(parent), beside, arg(&to), format!("{mode:o}")];
                 self.done(&what, PUT_FILE, args, WORK)?
             }
-            None => self.done(&what, PUT_DIR, [dir, arg(&to)], WORK)?,
+            None => self.done(&what, PUT_DIR, [dir, beside, format!("../{last}")], WORK)?,
         };
         Ok(Copied {
             to: self.at(&to),
@@ -766,7 +779,7 @@ const MORE_ROOM: &str = "Copy less at once, or give the box more: tmp_mib (what 
                          default 256) and run_mib (what its server writes; default 768) under [vm] in its recipe";
 
 /// The folder in the guest's `/tmp` that an archive waits in; removed when dropped, whatever
-/// happened, with the file being written beside its place.
+/// happened, with what was unpacked beside its place.
 struct Stage<'g, 'a> {
     guest: &'g Guest<'a>,
     dir: String,

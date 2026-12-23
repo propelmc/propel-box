@@ -413,9 +413,13 @@ impl Writer<'_> {
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, if exec { 0o777 } else { 0o666 });
         #[cfg(not(unix))]
         let _ = exec;
-        let mut f = o.open(to).map_err(|e| match e.kind() {
-            ErrorKind::AlreadyExists => same_name(name),
-            _ => io(e),
+        let mut f = o.open(to).map_err(|e| {
+            // Windows denies access instead, where it is a folder that is there.
+            if e.kind() == ErrorKind::AlreadyExists || to.is_dir() {
+                same_name(name)
+            } else {
+                io(e)
+            }
         })?;
         let mut buf = [0; 64 << 10];
         loop {

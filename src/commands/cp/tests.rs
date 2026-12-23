@@ -182,7 +182,7 @@ mod shell {
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(&d).unwrap() {
                 let p = e.unwrap().path();
-                let rel = p.strip_prefix(root).unwrap().to_str().unwrap().to_owned();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
                 if p.is_dir() {
                     out.push((rel, None));
                     dirs.push(p);
@@ -496,27 +496,80 @@ mod shell {
         let t = with_box();
         let server = t.engine.server_dir("i-1");
         write(t.path("dir/link/x"), "new");
-        // Only GNU's tar replaces it, unless told not to.
-        let said = t.path("said").display().to_string();
-        for (help, passes) in [("--keep-directory-symlink", true), ("--other", false)] {
-            let tar = format!(
-                r#"[ "$1" = --help ] && {{ echo "  {help}  x"; exit; }}
-echo "$@" > '{said}'"#
-            );
-            program(&t, "tar", &tar);
-            cp(&t, "{}/dir", "b1:dir");
-            let args = String::from_utf8(read(&said)).unwrap();
-            assert_eq!(args.contains("--keep-directory-symlink"), passes, "{args}");
+        write(t.path("dir/link/sub/z"), "new");
+        write(server.join("real/x"), "old");
+        write(server.join("real/y"), "y");
+        std::fs::create_dir(server.join("dir")).unwrap();
+        symlink("../real", server.join("dir/link")).unwrap();
+        symlink("dir", server.join("other")).unwrap();
+        cp(&t, "{}/dir", "b1:");
+        let real = || tree_of(&server.join("real"));
+        let want = |new: &str| {
+            let file = |s: &str| Some(s.as_bytes().to_vec());
+            vec![
+                ("sub".to_owned(), None),
+                ("sub/z".to_owned(), file(new)),
+                ("x".to_owned(), file(new)),
+                ("y".to_owned(), file("y")),
+            ]
+        };
+        assert_eq!(real(), want("new"));
+        // DEST itself, and a folder above it.
+        write(t.path("dir/link/x"), "2");
+        write(t.path("dir/link/sub/z"), "2");
+        cp(&t, "{}/dir/.", "b1:other");
+        assert_eq!(real(), want("2"));
+        cp(&t, "{}/dir/link/.", "b1:other/link/");
+        assert_eq!(real(), want("2"));
+        for link in ["dir/link", "other"] {
+            assert!(server.join(link).is_symlink(), "{link}");
         }
-        if cfg!(target_os = "linux") {
-            std::fs::remove_file(t.path("bin/tar")).unwrap();
-            write(server.join("real/x"), "old");
-            write(server.join("real/y"), "y");
-            symlink("../real", server.join("dir/link")).unwrap();
-            cp(&t, "{}/dir", "b1:");
-            assert!(server.join("dir/link").is_symlink());
-            assert_eq!(read(server.join("real/x")), b"new");
-            assert_eq!(read(server.join("real/y")), b"y");
+    }
+
+    #[test]
+    fn nothing_is_replaced_when_something_is_in_the_way() {
+        let t = with_box();
+        let server = t.engine.server_dir("i-1");
+        write(t.path("dir/a"), "new");
+        write(t.path("dir/file/x"), "new");
+        write(t.path("dir/folder"), "new");
+        write(server.join("dir/a"), "old");
+        write(server.join("dir/file"), "old");
+        write(server.join("dir/folder/x"), "old");
+        let before = tree_of(&server);
+        let e = cp_fails(&t, "{}/dir", "b1:");
+        for name in ["./file", "./folder"] {
+            let why = format!("{name} is a folder on one side and a file on the other");
+            assert!(e.contains(&why), "{e}");
+        }
+        assert_eq!(tree_of(&server), before);
+    }
+
+    #[test]
+    fn odd_names_go_in_beside_what_is_there() {
+        let t = with_box();
+        let server = t.engine.server_dir("i-1");
+        // None that starts with a backslash: macOS's tar takes that off.
+        let names = [
+            "-rf",
+            "a b",
+            "[x]",
+            "*",
+            "$(id)",
+            "a\\b",
+            "'\"",
+            "new\nline",
+            ".hidden",
+            "é",
+        ];
+        for name in names {
+            write(t.path("dir").join(name).join(name), name);
+            write(server.join("dir").join(name).join("mine"), "mine");
+        }
+        cp(&t, "{}/dir", "b1:");
+        for name in names {
+            assert_eq!(read(server.join("dir").join(name).join(name)), name.as_bytes());
+            assert_eq!(read(server.join("dir").join(name).join("mine")), b"mine");
         }
     }
 
