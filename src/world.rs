@@ -1,14 +1,7 @@
 //! `--world <path>`: a world directory, or an archive of one (`.tar`, `.tar.gz`/`.tgz`, `.zip`),
-//! as the deterministic tar blob the engine extracts as `<level-name>/` (the engine's
-//! `resolve/world.rs`, whose format this repeats byte for byte, so the same world is the same
+//! as the deterministic tar blob the engine extracts as `<level-name>/` ([`crate::tree::pack`],
+//! which repeats the engine's `resolve/world.rs` byte for byte, so the same world is the same
 //! blob and the same snapshot whichever client packed it).
-//!
-//! **Deterministic:** entries in byte order of their relative path (a directory before its
-//! contents), GNU headers, mtime 0, uid/gid 0, no owner names, directories 0755, files 0755 when
-//! owner-executable else 0644, `/` separators on every platform. Only regular files and
-//! directories: a symlink is refused, never followed. A file whose length changes while it is
-//! packed fails the pack ("changed while it was packed"), as the engine's does, instead of
-//! leaving a corrupt tar.
 //!
 //! **Archives are unpacked into scratch first,** never next to the user's files: only files and
 //! directories, no entry that climbs out (`..`, absolute paths), at most [`MAX_UNPACKED`] bytes in
@@ -23,9 +16,10 @@
 //! `world.path` is packed as the engine's client packs it, without that check.
 
 use crate::error::{Error, Result};
+use crate::tree::{self, MAX_UNPACKED, safe};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// A packed world: the tar in scratch, its sha256 and size.
 #[derive(Debug)]
@@ -48,9 +42,6 @@ impl Drop for Packed {
         }
     }
 }
-
-/// The most an archive may unpack to.
-pub const MAX_UNPACKED: u64 = 16 << 30;
 
 fn invalid(m: impl Into<String>) -> Error {
     Error::invalid(m).with_hint("--world takes a world directory, or a .tar, .tar.gz, .tgz or .zip of one")
@@ -85,7 +76,7 @@ pub fn prepare(path: &Path, scratch: &Path, need_level: bool) -> Result<Packed> 
 
 fn prepare_capped(path: &Path, scratch: &Path, need_level: bool, cap: u64) -> Result<Packed> {
     let meta = std::fs::metadata(path).map_err(|e| invalid(format!("--world {}: {e}", path.display())))?;
-    let id = unique();
+    let id = tree::unique();
     let tar = scratch.join(format!("propel-box-world-{id}.tar"));
     let mut cleanup = Vec::new();
     let root = if meta.is_dir() {
@@ -128,19 +119,11 @@ fn prepare_capped(path: &Path, scratch: &Path, need_level: bool, cap: u64) -> Re
         h: Sha256::new(),
         n: 0,
     };
-    pack(&root, &mut w)?;
+    tree::pack(&root, &mut w, &|m| invalid(format!("--world: {m}")))?;
     w.flush().map_err(|e| Error::io(tar.display(), &e))?;
     packed.sha256 = hex::encode(w.h.finalize());
     packed.bytes = w.n;
     Ok(packed)
-}
-
-fn unique() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("{}-{nanos:x}", std::process::id())
 }
 
 /// The directory to pack in an unpacked archive: its single top-level directory (hidden entries
@@ -161,20 +144,6 @@ fn world_root(dir: &Path) -> PathBuf {
         [only] if only.is_dir() && only.join("level.dat").is_file() => only.clone(),
         _ => dir.to_path_buf(),
     }
-}
-
-/// `name` as a relative path inside the world, or `None` when it would climb out.
-fn safe(name: &str) -> Option<PathBuf> {
-    let p = Path::new(name);
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::Normal(n) => out.push(n),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 /// Whether an archive entry is macOS's litter, not the world's: `__MACOSX/…`, `.DS_Store`,
@@ -212,7 +181,7 @@ fn unpack(archive: &Path, k: Kind, dst: &Path, cap: u64) -> Result<()> {
                         "{name:?} is a symlink; a world holds only files and directories"
                     )));
                 }
-                let rel = safe(&name.replace('\\', "/"))
+                let rel = safe(name.replace('\\', "/"))
                     .ok_or_else(|| bad(format!("{name:?} lies outside the archive")))?;
                 if litter(&rel) {
                     continue;
@@ -299,67 +268,6 @@ fn write_file(out: &Path, r: &mut dyn Read, exec: bool, room: &mut u64) -> Resul
     Ok(true)
 }
 
-/// Every entry under `root`, relative, sorted (a directory before its contents).
-fn entries(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    let mut dirs = vec![PathBuf::new()];
-    while let Some(rel) = dirs.pop() {
-        let dir = root.join(&rel);
-        for e in std::fs::read_dir(&dir).map_err(|e| Error::io(dir.display(), &e))? {
-            let e = e.map_err(|e| Error::io(dir.display(), &e))?;
-            let child = rel.join(e.file_name());
-            if e.file_type()
-                .map_err(|err| Error::io(e.path().display(), &err))?
-                .is_dir()
-            {
-                dirs.push(child.clone());
-            }
-            out.push(child);
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-/// `rel` with `/` separators.
-fn tar_path(rel: &Path) -> PathBuf {
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    PathBuf::from(parts.join("/"))
-}
-
-/// The mode a packed entry gets.
-fn packed_mode(is_dir: bool, mode: u32) -> u32 {
-    if is_dir || mode & 0o100 != 0 { 0o755 } else { 0o644 }
-}
-
-#[cfg(unix)]
-fn mode_of(m: &std::fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    m.permissions().mode()
-}
-
-#[cfg(not(unix))]
-fn mode_of(_: &std::fs::Metadata) -> u32 {
-    0o644
-}
-
-/// Counts what a reader yields.
-struct Counted<R> {
-    inner: R,
-    n: u64,
-}
-
-impl<R: Read> Read for Counted<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let k = self.inner.read(buf)?;
-        self.n += k as u64;
-        Ok(k)
-    }
-}
-
 struct Hashing<W> {
     inner: W,
     h: Sha256,
@@ -377,57 +285,6 @@ impl<W: Write> Write for Hashing<W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
-}
-
-/// Writes the deterministic tar of `root` into `w`.
-pub fn pack(root: &Path, w: impl Write) -> Result<()> {
-    let mut b = tar::Builder::new(w);
-    b.follow_symlinks(false);
-    let io = |p: &Path, e: std::io::Error| Error::io(format!("pack {}", p.display()), &e);
-    for rel in entries(root)? {
-        let full = root.join(&rel);
-        let m = std::fs::symlink_metadata(&full).map_err(|e| io(&full, e))?;
-        let mut h = tar::Header::new_gnu();
-        h.set_mtime(0);
-        h.set_uid(0);
-        h.set_gid(0);
-        let ft = m.file_type();
-        h.set_mode(packed_mode(ft.is_dir(), mode_of(&m)));
-        if ft.is_dir() {
-            h.set_entry_type(tar::EntryType::Directory);
-            h.set_size(0);
-            b.append_data(&mut h, tar_path(&rel), std::io::empty())
-                .map_err(|e| io(&full, e))?;
-        } else if ft.is_file() {
-            // The size comes from the open file, and exactly that many bytes are packed: a file
-            // that changes while it is read fails the pack instead of corrupting the tar.
-            let f = std::fs::File::open(&full).map_err(|e| io(&full, e))?;
-            let len = f.metadata().map_err(|e| io(&full, e))?.len();
-            h.set_entry_type(tar::EntryType::Regular);
-            h.set_size(len);
-            let mut body = Counted {
-                inner: f.take(len),
-                n: 0,
-            };
-            let appended = b.append_data(&mut h, tar_path(&rel), &mut body);
-            let now = body.inner.get_ref().metadata().map(|m| m.len()).ok();
-            if body.n != len || now != Some(len) {
-                return Err(invalid(format!(
-                    "--world: {} changed while it was packed (stop what writes it, then re-run)",
-                    full.display()
-                )));
-            }
-            appended.map_err(|e| io(&full, e))?;
-        } else {
-            return Err(invalid(format!(
-                "--world: {} is not a file or directory (a symlink?); a world holds only files and directories",
-                full.display()
-            )));
-        }
-    }
-    b.into_inner()
-        .and_then(|mut w| w.flush())
-        .map_err(|e| io(root, e))
 }
 
 #[cfg(test)]
@@ -721,38 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_changes_while_packed_fails_the_pack() {
-        struct Grow(PathBuf, bool);
-        impl Write for Grow {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                if !self.1 {
-                    // The header went out; the file grows before its body is read.
-                    self.1 = true;
-                    std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(&self.0)?
-                        .write_all(b"more")?;
-                }
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let d = tempfile::tempdir().unwrap();
-        let w = d.path().join("w");
-        std::fs::create_dir(&w).unwrap();
-        std::fs::write(w.join("level.dat"), b"lvl").unwrap();
-        let e = pack(&w, Grow(w.join("level.dat"), false)).unwrap_err();
-        assert!(e.message.contains("changed while it was packed"), "{}", e.message);
-    }
-
-    #[test]
-    fn safe_paths() {
-        assert_eq!(safe("a/./b"), Some(PathBuf::from("a/b")));
-        assert_eq!(safe("/abs"), None);
-        assert_eq!(safe("."), None);
-        assert_eq!(safe("a/../b"), None);
+    fn a_missing_directory_is_its_own_root() {
         assert_eq!(
             world_root(Path::new("/nonexistent")),
             PathBuf::from("/nonexistent")

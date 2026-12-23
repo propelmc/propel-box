@@ -25,6 +25,7 @@ pub mod recipe;
 pub mod signals;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
+pub mod tree;
 pub mod ui;
 pub mod units;
 pub mod world;
