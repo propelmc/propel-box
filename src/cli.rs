@@ -114,7 +114,7 @@ pub struct ServerArgs {
     /// A plugin jar, a directory of jars, or modrinth:<project>@<version> (repeatable)
     #[arg(long = "plugin", value_name = "PATH")]
     pub plugins: Vec<String>,
-    /// A file to put in the server directory, as DEST=PATH (repeatable)
+    /// A file to put in the server directory, as DEST=PATH, or a folder: its files go below DEST (repeatable)
     #[arg(long = "file", value_name = "DEST=PATH")]
     pub files: Vec<String>,
     /// A server.properties entry, as KEY=VALUE (repeatable)

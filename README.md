@@ -70,7 +70,7 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--recipe PATH` | start from a `propel.toml` (a `SERVER` replaces its `[server]`) |
 | `--eula` | accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) (never implied) |
 | `--plugin PATH` | a jar, a directory of jars, or `modrinth:<project>@<version>` (repeatable) |
-| `--file DEST=PATH` | a file in the server directory (repeatable) |
+| `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable) |
 | `--prop KEY=VALUE` | a `server.properties` entry (repeatable) |
 | `--world PATH` | a world directory, or a `.zip`, `.tar`, `.tar.gz` of one |
 | `--mem SIZE` | the server's memory (`2G`, `3072M`) |
