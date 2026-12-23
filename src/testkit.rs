@@ -12,7 +12,9 @@
 //! restores from isn't removed without `force`, a spawn appends its snapshot's first-boot log
 //! (set with [`FakeEngine::set_boot_log`]) to the instance's log and opens the recipe's
 //! `network.ports` (25565 is on 30001, those from 30002 on), `exec` answers from
-//! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone, exited instances are
+//! [`FakeEngine::on_exec`] and matches `expect` (its shell shape really runs `argv`, within the
+//! guest's limits, in a directory standing for the server's: [`FakeEngine::server_dir`]; refused
+//! for an instance with `debug_exec: false`), a killed instance is gone, exited instances are
 //! listed only with `all=true`. Any route can be
 //! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`] (a
 //! [`Reply::pass`] lets one request through to the route; a scripted `HEAD` answer goes without
@@ -231,6 +233,10 @@ struct State {
     spawn_delay: Duration,
     lose_spawns: usize,
     clock: Option<std::time::SystemTime>,
+    /// Where each instance's stand-in for its guest is ([`guest_dir`]).
+    guests: PathBuf,
+    /// Before the guest's `PATH`.
+    guest_path: String,
 }
 
 impl State {
@@ -249,6 +255,8 @@ impl State {
 pub struct FakeEngine {
     port: u16,
     state: Arc<Mutex<State>>,
+    /// Holds [`State::guests`]; gone with the last clone.
+    guests: Arc<tempfile::TempDir>,
     #[cfg(unix)]
     socket: Option<PathBuf>,
 }
@@ -257,7 +265,9 @@ impl FakeEngine {
     pub fn start() -> FakeEngine {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = l.local_addr().expect("addr").port();
+        let guests = Arc::new(tempfile::tempdir().expect("tempdir"));
         let state = Arc::new(Mutex::new(State {
+            guests: guests.path().to_path_buf(),
             features: FEATURES.map(String::from).to_vec(),
             backend: "firecracker",
             boot_log: "[12:00:00 INFO]: Starting minecraft server\n[12:00:02 INFO]: Done (2.0s)! For help, type \"help\"\n".into(),
@@ -277,6 +287,7 @@ impl FakeEngine {
         FakeEngine {
             port,
             state,
+            guests,
             #[cfg(unix)]
             socket: None,
         }
@@ -422,6 +433,22 @@ impl FakeEngine {
         let i = find(&mut s.instances, id).expect("an instance");
         let ports = i["ports"].as_array_mut().expect("ports");
         ports.push(json!({"guest": guest, "proto": "tcp", "role": null, "host": host}));
+    }
+
+    /// The directory standing for `/srv/server` of instance `id`, where a shell-shaped `exec`
+    /// really runs (on a host with the tools: Unix).
+    pub fn server_dir(&self, id: &str) -> PathBuf {
+        guest_dir(self.guests.path(), id).join("server")
+    }
+
+    /// Programs in `dir` come before the guest's own.
+    pub fn set_guest_path(&self, dir: &std::path::Path) {
+        self.st().guest_path = format!("{}:", dir.display());
+    }
+
+    /// The one standing for its `/tmp`.
+    pub fn guest_tmp(&self, id: &str) -> PathBuf {
+        guest_dir(self.guests.path(), id).join("tmp")
     }
 
     /// Moves instance `id` onto a new snapshot `snapshot` named `name`, as a checkpoint does.
@@ -896,6 +923,15 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
             Some(_) => Reply::json(200, &json!({"version": 1})),
             None => not_found("instance", id),
         },
+        ("POST", ["v1", "instances", id, "exec"]) if parsed.get("shell").is_some() => {
+            match shell_command(&mut s, id, &parsed, body.len()) {
+                Ok(c) => {
+                    drop(s);
+                    run_shell(c)
+                }
+                Err(r) => *r,
+            }
+        }
         ("POST", ["v1", "instances", id, "exec"]) => exec(&mut s, id, &parsed),
         ("GET", ["v1", "instances", id, "logs"]) => {
             let Some(inst) = find(&mut s.instances, id).cloned() else {
@@ -1257,6 +1293,89 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
             &json!({"matched": false, "lines": out, "offset_from": from, "offset_to": to}),
         ),
     }
+}
+
+/// The longest argument Linux takes (`MAX_ARG_STRLEN`, its NUL included).
+const MAX_ARG: usize = 128 << 10;
+
+/// The longest line of the runtime's channel into the guest, which carries `argv`.
+const MAX_LINE: usize = 1 << 20;
+
+/// The command a shell-shaped `exec` runs: here, in the instance's stand-in for the guest
+/// ([`FakeEngine::server_dir`]), with `/tmp/…` arguments moved into its own.
+fn shell_command(
+    s: &mut State,
+    id: &str,
+    req: &Value,
+    len: usize,
+) -> Result<std::process::Command, Box<Reply>> {
+    if let Some(r) = strict(req, &["shell", "argv", "timeout_ms"]) {
+        return Err(r.into());
+    }
+    let Some(inst) = find(&mut s.instances, id).cloned() else {
+        return Err(not_found("instance", id).into());
+    };
+    if inst["debug_exec"] == false {
+        let why = "this image was built with debug_exec = false";
+        return Err(Reply::status(501, "env_unsupported", why).into());
+    }
+    let bad = |m: &str| Err(Reply::status(400, "invalid_argument", m).into());
+    let argv: Vec<&str> = req["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if argv.is_empty() || req["shell"] != true {
+        return bad("shell: true needs a non-empty argv");
+    }
+    if len > MAX_LINE || argv.iter().any(|a| a.len() >= MAX_ARG) {
+        return bad("Argument list too long");
+    }
+    let guest = guest_dir(&s.guests, inst["id"].as_str().unwrap_or(""));
+    let mut c = std::process::Command::new(argv[0]);
+    c.args(argv[1..].iter().map(|a| match a.strip_prefix("/tmp/") {
+        Some(rest) => guest.join("tmp").join(rest).display().to_string(),
+        None => (*a).to_owned(),
+    }));
+    c.current_dir(guest.join("server"))
+        .stdin(std::process::Stdio::null());
+    c.env_clear()
+        .env("PATH", format!("{}/usr/bin:/bin", s.guest_path))
+        .env("LANG", "C.UTF-8");
+    // macOS's tar would add its own `._*` files.
+    c.env("COPYFILE_DISABLE", "1");
+    Ok(c)
+}
+
+/// Runs `c` to its end; each stream cut as the guest cuts it.
+fn run_shell(mut c: std::process::Command) -> Reply {
+    let o = match c.output() {
+        Ok(o) => o,
+        Err(e) => return Reply::status(400, "invalid_argument", &format!("spawn: {e}")),
+    };
+    let cut = |b: &[u8]| {
+        let cap = crate::api::SHELL_CAPTURE;
+        let text = String::from_utf8_lossy(&b[..b.len().min(cap)]).into_owned();
+        text + if b.len() > cap {
+            "\n[propel: output truncated]\n"
+        } else {
+            ""
+        }
+    };
+    Reply::json(
+        200,
+        &json!({"status": o.status.code().unwrap_or(-1), "stdout": cut(&o.stdout), "stderr": cut(&o.stderr)}),
+    )
+}
+
+/// The stand-in for instance `id`'s guest under `guests`: `server/` and `tmp/`, made when missing.
+fn guest_dir(guests: &std::path::Path, id: &str) -> PathBuf {
+    let d = guests.join(id);
+    for sub in ["server", "tmp"] {
+        std::fs::create_dir_all(d.join(sub)).expect("guest directory");
+    }
+    d
 }
 
 #[derive(Debug, Clone)]

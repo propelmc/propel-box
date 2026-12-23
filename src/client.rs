@@ -35,7 +35,10 @@
 //!   Cleanup's requests are [`Client::calm`] (a stop no longer cuts them short, none silent over
 //!   [`CALM_IDLE`]); retention's [`Client::brisk`] (a stop does, none silent over [`BRISK_IDLE`]).
 
-use crate::api::{self, BuildEvent, ExecRequest, ExecResponse, Instance, LogEvent, Removed, Snapshot};
+use crate::api::{
+    self, BuildEvent, ExecRequest, ExecResponse, Instance, LogEvent, Removed, ShellExecRequest,
+    ShellExecResponse, Snapshot,
+};
 use crate::ctx::Ctx;
 use crate::engine::{self, Located};
 use crate::error::{Error, Result, code};
@@ -702,8 +705,18 @@ impl<'c> Client<'c> {
     }
 
     pub fn exec(&self, id: &str, body: &ExecRequest) -> Result<ExecResponse> {
+        self.exec_as(id, body, body.timeout_ms)
+    }
+
+    /// Runs a program in the guest to its end.
+    pub fn shell(&self, id: &str, body: &ShellExecRequest) -> Result<ShellExecResponse> {
+        self.exec_as(id, body, body.timeout_ms)
+    }
+
+    /// Either shape of `POST …/exec`, which may stay silent for its `timeout_ms` and a while.
+    fn exec_as<T: DeserializeOwned>(&self, id: &str, body: &impl Serialize, timeout_ms: u64) -> Result<T> {
         let bytes = serde_json::to_vec(body).map_err(|e| Error::internal(format!("encode request: {e}")))?;
-        let wait = Duration::from_millis(body.timeout_ms);
+        let wait = Duration::from_millis(timeout_ms);
         let req = Request::new("POST", format!("/v1/instances/{}/exec", seg(id)))
             .header("Content-Type", "application/json")
             .body(Body::Bytes(&bytes))
@@ -712,7 +725,7 @@ impl<'c> Client<'c> {
         let body = r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
         serde_json::from_slice(&body).map_err(|e| {
             Error::internal(format!(
-                "The Propel runtime's console answer isn't understood: {e}"
+                "The Propel runtime's answer to a command isn't understood: {e}"
             ))
         })
     }

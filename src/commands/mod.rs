@@ -7,6 +7,7 @@
 //! `--json` are the JSON error body on stderr (`lib.rs`).
 
 pub mod cache;
+pub mod cp;
 pub mod doctor;
 pub mod manage;
 pub mod run;

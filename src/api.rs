@@ -104,6 +104,18 @@ pub struct ExecRequest {
     pub timeout_ms: u64,
 }
 
+/// The other shape of `POST /v1/instances/{id}/exec`: a program run in the guest, in the server
+/// directory, with no input. A snapshot built with `debug_exec = false` refuses it
+/// (`env_unsupported`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShellExecRequest {
+    /// Always `true`: what tells the shapes apart.
+    pub shell: bool,
+    pub argv: Vec<String>,
+    /// The program is killed once this is up (`timeout`).
+    pub timeout_ms: u64,
+}
+
 /// `POST /v1/snapshots/prune` (`PruneRequest`) as Propel Box sends it: keep every expired and
 /// stale snapshot (they may be someone else's), so the engine sweeps only what nothing uses
 /// (unreferenced blobs and images, leftovers, broken snapshots). `expired`/`stale: false` say the
@@ -411,6 +423,19 @@ pub struct ExecResponse {
     pub lines: Vec<String>,
 }
 
+/// `POST /v1/instances/{id}/exec`'s answer to a program (`ShellExecResponse`). Each stream is cut
+/// after [`SHELL_CAPTURE`] bytes, and read as UTF-8 whatever it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ShellExecResponse {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// What the runtime keeps of each stream of a program run in the guest.
+pub const SHELL_CAPTURE: usize = 256 << 10;
+
 /// One line of `GET /v1/instances/{id}/logs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -695,6 +720,15 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&e).unwrap(),
             serde_json::json!({"line": "list", "timeout_ms": 5})
+        );
+        let e = ShellExecRequest {
+            shell: true,
+            argv: vec!["ls".into(), "/srv".into()],
+            timeout_ms: 3000,
+        };
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({"shell": true, "argv": ["ls", "/srv"], "timeout_ms": 3000})
         );
     }
 

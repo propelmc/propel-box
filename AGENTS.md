@@ -37,10 +37,10 @@ stdout/stderr, platform, the engine CLI runner, the signal flag).
 - `cli.rs` (clap tree, `--exec`/`--expect` pairing), `engine.rs` (finding the runtime,
   `connect --json`, its errors in `propel` terms), `client.rs` + `http.rs` (`/v1` over a Unix
   socket or TCP), `api.rs` (request and response shapes), `recipe.rs` (spec + `--recipe` +
-  flags → `propel.toml`), `inputs.rs` (hash and upload host files), `world.rs` (deterministic
-  world tar), `plugins.rs` (jar descriptors, for the automatic `bake = false`), `logscan.rs`
+  flags → `propel.toml`), `inputs.rs` (hash and upload host files), `tree.rs` (a folder as a
+  deterministic tar, and out of an untrusted one), `world.rs` (`--world`), `plugins.rs` (jar descriptors, for the automatic `bake = false`), `logscan.rs`
   (plugin failures in a log), `commands/` (`run`/`start`, `exec`/`reset`/`logs`/`stop`,
-  `ls`/`prune`, `--doctor`), `ui.rs`, `signals.rs`, `units.rs`, `error.rs`.
+  `cp`, `ls`/`prune`, `--doctor`), `ui.rs`, `signals.rs`, `units.rs`, `error.rs`.
 
 ## Invariants
 
@@ -57,6 +57,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **`--doctor` never wakes a sleeping runtime** (`commands/doctor.rs`: `connect --no-start`).
 - **Host inputs stay confined** (`recipe.rs`): a recipe's own paths resolve inside its directory;
   command-line host paths never enter the recipe (virtual `box-cli/…` paths, blobs by digest).
+- **Nothing from a box is trusted** (`tree.rs::unpack`, `commands/cp.rs`): what it sends arrives
+  whole before anything is written here; no absolute or `..` name, no symlink made or written
+  through. A path never becomes part of a script the box runs, only an argument.
 - **The EULA is never implied** (`recipe.rs`): `--eula` or the recipe's own `eula = true`.
 - **A plugin's doubt keeps the bake** (`plugins.rs`): `bake = false` only when every plugin is a
   local jar declaring no `libraries:` or `loader:`.

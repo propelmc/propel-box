@@ -115,11 +115,47 @@ Where it is:
 
 The plugin must listen on every address of the server (`0.0.0.0`), not on `127.0.0.1`.
 
+## Copying files
+
+`propel box cp SRC DEST` copies a file or a folder into a running box, or out of it. One side is
+`BOX:PATH`, the box's name and a path in its server directory.
+
+```bash
+# Try another configuration without a new box: put it in, reload the plugin, read back what it wrote.
+propel box cp lines.yml lab:plugins/MyPlugin/lines.yml
+propel box exec lab "myplugin reload" --expect "reloaded"
+propel box cp lab:plugins/MyPlugin/state.yml .
+
+# Keep a world that was built in a box.
+propel box exec lab "save-all flush" --expect "Saved the game"
+propel box cp lab:world ./world
+
+# What a plugin wrote, as the start of another box.
+propel box cp lab:plugins/MyPlugin ./seed
+propel box start paper@1.21.4 --eula --label next --world ./world --file plugins/MyPlugin=./seed
+```
+
+- **Where it goes** is `docker cp`'s: into `DEST` under its own name when `DEST` is a folder or ends
+  in `/`, else `DEST` is the new name; `SRC/.` copies what is in a folder. Missing folders are made,
+  files that are there are replaced, and other files stay. A path here with a `:` in it is written
+  `./a:b`.
+- **The server goes on running.** A single file appears whole, never half written, but nothing tells
+  the plugin: reload it. Of files the server is writing, a copy may get an older state; it warns
+  when some changed meanwhile.
+- **Only files and folders:** a symlink inside a folder is refused on the way in, and left out with a
+  warning on the way out.
+- **Room:** a copy waits, packed, in the server's `/tmp`, and what goes in takes the server's own
+  room for writes: 256 and 768 MiB, unless the recipe's `[vm]` says otherwise (`tmp_mib`, `run_mib`).
+  What doesn't fit is refused.
+- **`--json`** prints `{box, from, to, files, bytes, warnings}`, `to` being where it is now.
+- It needs `debug_exec`, which is on unless the recipe's `[snapshot]` turns it off.
+
 ## Other commands
 
 - `propel box start …`: the same options as `run`; leaves the server running and prints its name
   and address.
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`, `reset BOX`, `stop BOX | --all`.
+- `propel box cp SRC DEST`: see [Copying files](#copying-files).
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.
 - `propel box ls`: boxes (exited ones too) and cached snapshots, with the disk each takes and
