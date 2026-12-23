@@ -510,6 +510,20 @@ mod command {
     use super::*;
 
     #[test]
+    fn a_command_gets_each_extra_port() {
+        let t = TestEnv::new();
+        let recipe = recipe_with_ports(&t);
+        let mut ctx = t.ctx();
+        // An outer run's: one this run sets anew, one it doesn't have.
+        ctx.env.set("PROPEL_PORT_8110", "1");
+        ctx.env.set("PROPEL_PORT_9000", "1");
+        let script = "echo $PROPEL_PORT_8110 $PROPEL_PORT_8200 ${PROPEL_PORT_9000-unset}";
+        let (code, out, err) = t.run_with(&ctx, &["run", "--recipe", &recipe, "--", "/bin/sh", "-c", script]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "30002 30003 unset\n");
+    }
+
+    #[test]
     fn a_command_gets_the_server_and_its_exit_code_is_ours() {
         let t = TestEnv::new();
         let script = "echo $PROPEL_SERVER_HOST $PROPEL_SERVER_PORT $PROPEL_SERVER_ADDR $PROPEL_API_ENDPOINT; \
@@ -623,7 +637,11 @@ fn a_command_inherits_no_stale_propel_variables() {
     let t = TestEnv::new();
     let ctx = t.ctx();
     let client = crate::client::Client::open(&ctx, &mut |_| {}).unwrap();
-    let env = super::command_env(&client, &crate::api::Instance::default());
+    // An outer run's ports: this one has none of them, or another number for it.
+    let mut outer = crate::ctx::Env::default();
+    outer.set("PROPEL_PORT_8110", "1");
+    outer.set("PROPEL_PORT_8200", "2");
+    let env = super::command_env(&outer, &client, &crate::api::Instance::default());
     for k in [
         "PROPEL_SERVER_HOST",
         "PROPEL_SERVER_PORT",
@@ -631,9 +649,50 @@ fn a_command_inherits_no_stale_propel_variables() {
         "PROPEL_JSON",
         "PROPEL_QUIET",
         "PROPEL_VERBOSE",
+        "PROPEL_PORT_8110",
+        "PROPEL_PORT_8200",
     ] {
         assert!(env.contains(&(k.to_owned(), None)), "{k} is removed");
     }
+}
+
+/// A recipe with two extra ports.
+fn recipe_with_ports(t: &TestEnv) -> String {
+    let p = t.path("propel.toml");
+    std::fs::write(
+        &p,
+        "[server]\ntype = \"paper@1.21.4\"\neula = true\n[network]\nports = [8110, 8200]\n",
+    )
+    .unwrap();
+    p.display().to_string()
+}
+
+#[test]
+fn extra_ports_are_shown() {
+    let t = TestEnv::new();
+    let recipe = recipe_with_ports(&t);
+    let shown = |err: &str| {
+        assert!(err.contains("Join  127.0.0.1:30001"), "{err}");
+        assert!(err.contains("Port 8110  127.0.0.1:30002"), "{err}");
+        assert!(err.contains("Port 8200  127.0.0.1:30003"), "{err}");
+    };
+    let (code, out, err) = t.run(&["start", "--recipe", &recipe, "--label", "web"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "web 127.0.0.1:30001\n", "stdout stays as it was");
+    shown(&err);
+    let (code, out, _) = t.run(&["start", "--recipe", &recipe, "--json"]);
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["instance"]["ports"],
+        json!({"8110": "127.0.0.1:30002", "8200": "127.0.0.1:30003"})
+    );
+    let ctx = t.ctx();
+    let h = stop_later(ctx.signal, 2, 300);
+    let (code, _, err) = t.run_with(&ctx, &["run", "--recipe", &recipe]);
+    h.join().unwrap();
+    assert_eq!(code, 130, "{err}");
+    shown(&err);
 }
 
 #[test]

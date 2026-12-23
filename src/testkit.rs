@@ -10,7 +10,8 @@
 //! keepalive (the phase again without one), `wait_capacity_ms` is a build field only a runtime
 //! with `snapshots.wait_capacity` ([`TestEnv::set_features`]) knows, a snapshot a live instance
 //! restores from isn't removed without `force`, a spawn appends its snapshot's first-boot log
-//! (set with [`FakeEngine::set_boot_log`]) to the instance's log, `exec` answers from
+//! (set with [`FakeEngine::set_boot_log`]) to the instance's log and opens the recipe's
+//! `network.ports` (25565 is on 30001, those from 30002 on), `exec` answers from
 //! [`FakeEngine::on_exec`] and matches `expect`, a killed instance is gone, exited instances are
 //! listed only with `all=true`. Any route can be
 //! overridden with [`FakeEngine::script`] (every time) or [`FakeEngine::script_once`] (a
@@ -219,6 +220,8 @@ struct State {
     orphans: Vec<(String, u64, std::time::SystemTime)>,
     lose_uploads: usize,
     snapshots: Vec<Value>,
+    /// The extra ports (`network.ports`) of each snapshot built here.
+    ports: BTreeMap<String, Vec<u16>>,
     instances: Vec<Value>,
     logs: BTreeMap<String, String>,
     seen: Vec<Seen>,
@@ -411,6 +414,14 @@ impl FakeEngine {
             .to_owned();
         s.instances
             .push(instance(id, Some(name), snapshot, &snap_name, 0));
+    }
+
+    /// Opens guest port `guest` of instance `id` at `host`.
+    pub fn open_port(&self, id: &str, guest: u16, host: &str) {
+        let mut s = self.st();
+        let i = find(&mut s.instances, id).expect("an instance");
+        let ports = i["ports"].as_array_mut().expect("ports");
+        ports.push(json!({"guest": guest, "proto": "tcp", "role": null, "host": host}));
     }
 
     /// Moves instance `id` onto a new snapshot `snapshot` named `name`, as a checkpoint does.
@@ -866,13 +877,14 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                         .get(old["id"].as_str().unwrap_or(""))
                         .cloned()
                         .unwrap_or_default();
-                    let v = instance(
+                    let mut v = instance(
                         &new,
                         old["name"].as_str(),
                         old["snapshot"].as_str().unwrap_or(""),
                         old["snapshot_name"].as_str().unwrap_or(""),
                         log.len() as u64,
                     );
+                    v["ports"] = old["ports"].clone();
                     s.logs.insert(new.clone(), log);
                     s.instances.push(v.clone());
                     restored(&mut s, old["snapshot"].as_str().unwrap_or(""));
@@ -1003,6 +1015,13 @@ fn build(s: &mut State, req: &Value) -> Reply {
         .unwrap_or("paper")
         .to_owned();
     let (kind, version) = ty.split_once('@').unwrap_or((&ty, ""));
+    let ports: Vec<u16> = recipe
+        .get("network")
+        .and_then(|n| n.get("ports")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| u16::try_from(p.as_integer()?).ok())
+        .collect();
     let name = req["name"].as_str().unwrap_or("unnamed").to_owned();
     let force = req["force"].as_bool().unwrap_or(false);
     // Each phase's message, then a keepalive: the phase again without one.
@@ -1024,6 +1043,7 @@ fn build(s: &mut State, req: &Value) -> Reply {
         v["created_at"] = json!(rfc3339(s.now()));
         s.snapshots.push(v.clone());
         s.refs.insert(id.clone(), digests);
+        s.ports.insert(id.clone(), ports);
         phase("bake", "baking the server image");
         phase("boot", "booting the snapshot VM");
         phase("warmup", "warmup join");
@@ -1103,6 +1123,13 @@ fn spawn(s: &mut State, req: &Value) -> Reply {
     );
     if let Some(o) = req.get("owner") {
         v["owner"] = o.clone();
+    }
+    let extra = s.ports.get(found["id"].as_str().unwrap_or(""));
+    for (k, guest) in extra.into_iter().flatten().enumerate() {
+        let host = format!("127.0.0.1:{}", 30002 + k);
+        if let Some(ports) = v["ports"].as_array_mut() {
+            ports.push(json!({"guest": guest, "proto": "tcp", "role": null, "host": host}));
+        }
     }
     s.logs.insert(id, log);
     s.instances.push(v.clone());

@@ -76,7 +76,7 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--mem SIZE` | the server's memory (`2G`, `3072M`) |
 | `--meta JSON` | metadata the server's plugins can read |
 | `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them |
-| `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` set |
+| `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports) |
 | `--bake` / `--no-bake` | force or skip the bake boot (default: skipped when every plugin is a local jar that downloads nothing) |
 | `--no-cache` | build a fresh snapshot, and remove it afterwards |
 | `--keep-on-fail` | leave a failed server (and its snapshot) for a look |
@@ -93,6 +93,27 @@ always removed at the end, also after an error or Ctrl-C.
 **Exit codes:** `0` passed; a `COMMAND`'s own; `10` an `--expect` didn't match; `11` the server
 didn't build, boot or restore; `12` a plugin failed to load or enable; `13` Propel's runtime is
 unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143` interrupted.
+
+## Extra ports
+
+A web map, a debugger, an HTTP API: list the ports a server opens besides the game's in the
+recipe's `[network]`, up to 19 of them (TCP), and pass it with `--recipe`.
+
+```toml
+[network]
+ports = [8110]
+```
+
+On this machine each gets a port Propel picks, so several boxes of one recipe can run at once.
+Where it is:
+
+- **To read:** `run` (following the log) and `start` print it under the address to join
+  (`Port 8110  127.0.0.1:25601`), and `propel box ls` lists it (`8110=127.0.0.1:25601`).
+- **With `--json`** (`run`, `start`, `ls`, `reset`): `"ports": {"8110": "127.0.0.1:25601"}` next to
+  the box's `address`; `{}` without extra ports.
+- **In a `-- COMMAND`:** `PROPEL_PORT_8110=25601`, on the host `PROPEL_SERVER_HOST` names.
+
+The plugin must listen on every address of the server (`0.0.0.0`), not on `127.0.0.1`.
 
 ## Other commands
 

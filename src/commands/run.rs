@@ -43,10 +43,15 @@
 //! recipe says what is in the snapshot, not how it is restored.
 //!
 //! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
-//! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_INSTANCE_ID`,
-//! `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` (unset on a Unix socket) set, whose exit
-//! code becomes ours. With neither, the server's log is followed until Ctrl-C. `start` stops
-//! after the plugin check and leaves the server running.
+//! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
+//! for each extra port, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE`
+//! (unset on a Unix socket) set, whose exit code becomes ours. With neither, the server's log is
+//! followed until Ctrl-C. `start` stops after the plugin check and leaves the server running.
+//!
+//! **Extra ports** (`[network] ports` in the recipe; no flag) keep the number the runtime gives
+//! them on this machine, so that several boxes of one recipe run side by side. Each is shown next
+//! to the game's address (`run` that follows the log, `start`, `ls`), as `ports` in `--json`, and
+//! to the command as the number alone.
 //!
 //! **Cleanup always runs** (an error, a failed check, Ctrl-C or SIGTERM, which also stops the
 //! command): the server is killed; a `--no-cache` snapshot is removed, and so is one this run built
@@ -68,6 +73,7 @@ use super::{Out, cache, instance_json};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
 use crate::client::{Client, Removal};
+use crate::ctx::Env;
 use crate::error::{Error, Result, code, exit};
 use crate::recipe::{self, Built, Layers, Spec};
 use crate::ui::{self, Ui};
@@ -97,7 +103,7 @@ pub struct Plan {
 
 impl Plan {
     /// `players`: whether something will log in (else no warmup join).
-    pub fn from_args(s: &ServerArgs, players: bool, env: &crate::ctx::Env) -> Result<Plan> {
+    pub fn from_args(s: &ServerArgs, players: bool, env: &Env) -> Result<Plan> {
         let cache_max = env
             .non_empty("PROPEL_BOX_CACHE_MAX")
             .map(|v| {
@@ -857,7 +863,7 @@ fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) ->
         r?;
     }
     if !command.is_empty() {
-        let env = command_env(s.client(), &inst);
+        let env = command_env(&out.ctx.env, s.client(), &inst);
         let code = run_command(out, command, &env)?;
         s.summary["command"] = json!({ "argv": command, "exit": code });
         return Ok(code);
@@ -923,10 +929,14 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
     Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
 }
 
-/// What a `-- <COMMAND>` gets: the server's address, the instance, and the API. Every other
-/// `PROPEL_*` it could inherit wrongly is removed: an outer run's server, the front door's
+/// What the port variables of a `-- <COMMAND>` start with; the guest port follows.
+const PORT_VAR: &str = "PROPEL_PORT_";
+
+/// What a `-- <COMMAND>` gets: the server's address, each extra port's number here
+/// (`PROPEL_PORT_<guest port>`), the instance, and the API. Every other `PROPEL_*` it could
+/// inherit wrongly is removed: an outer run's server and ports, the front door's
 /// `--json`/`--quiet`/`-v` (meant for us, not for a `propel` the command runs).
-fn command_env(client: &Client<'_>, inst: &Instance) -> Vec<(String, Option<String>)> {
+fn command_env(env: &Env, client: &Client<'_>, inst: &Instance) -> Vec<(String, Option<String>)> {
     let set = |k: &str, v: Option<String>| (k.to_owned(), v);
     let (host, port, addr) = match inst.address() {
         Some(addr) => {
@@ -940,7 +950,7 @@ fn command_env(client: &Client<'_>, inst: &Instance) -> Vec<(String, Option<Stri
         None => (None, None, None),
     };
     let l = client.located();
-    vec![
+    let mut vars = vec![
         set("PROPEL_SERVER_HOST", host),
         set("PROPEL_SERVER_PORT", port),
         set("PROPEL_SERVER_ADDR", addr),
@@ -954,7 +964,25 @@ fn command_env(client: &Client<'_>, inst: &Instance) -> Vec<(String, Option<Stri
         set("PROPEL_JSON", None),
         set("PROPEL_QUIET", None),
         set("PROPEL_VERBOSE", None),
-    ]
+    ];
+    // In order: this run's own ports are set after the outer run's went.
+    vars.extend(env.names(PORT_VAR).map(|k| set(k, None)));
+    vars.extend(inst.extra_ports().into_iter().filter_map(|(guest, addr)| {
+        let (_, port) = addr.rsplit_once(':')?;
+        Some(set(&format!("{PORT_VAR}{guest}"), Some(port.to_owned())))
+    }));
+    vars
+}
+
+/// The addresses people use, after the name or alone: the game's, then each extra port's. Plain
+/// ones: what listens there may be a web map, a debugger or RCON.
+fn show_addresses(ui: &mut Ui, inst: &Instance) {
+    if let Some(a) = inst.address() {
+        ui.info("Join", a);
+    }
+    for (guest, addr) in inst.extra_ports() {
+        ui.info(&format!("Port {guest}"), addr);
+    }
 }
 
 /// The command's program. On Windows `Command` finds only `.exe` files on `PATH`, and `npm`,
@@ -1081,9 +1109,7 @@ fn exit_code(c: i32) -> u8 {
 /// Interactive: the address, then the log until Ctrl-C.
 fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> Result<u8> {
     let ctx = out.ctx;
-    if let Some(a) = inst.address() {
-        ui.info("Join", a);
-    }
+    show_addresses(ui, inst);
     ui.status("Following the server log; Ctrl-C stops the server and removes it");
     ui.end_block();
     let color = ctx.style().color;
@@ -1141,7 +1167,7 @@ pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
         out.json_out(&s.summary);
     } else {
         ui.info("Name", &name);
-        ui.info("Join", &addr);
+        show_addresses(&mut ui, &inst);
         ui.end_block();
         ui.status(&format!("propel box exec {name} \"list\""));
         ui.status(&format!("propel box stop {name}"));
