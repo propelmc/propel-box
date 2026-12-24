@@ -12,7 +12,7 @@
 //! | `0` | every `--expect` matched, the command exited 0 | |
 //! | `1` | an internal error | `internal`, anything unknown |
 //! | `10` | an `--expect` timed out | `expect_not_matched`, `timeout` |
-//! | `11` | the server failed to build or boot | `boot_failed`, `restore_failed`, `guest_crashed`, `step_failed`, `snapshot_stale`, `unsupported_snapshot`, `flush_failed`, `download_failed`, `remote_*` |
+//! | `11` | the server failed to build or boot | `boot_failed`, `restore_failed`, `guest_crashed`, `step_failed`, `snapshot_stale`, `unsupported_snapshot`, `flush_failed`, `download_failed`, `remote_*`, `server_busy` |
 //! | `12` | a plugin failed to load or enable | `plugin_failed` |
 //! | `13` | the Propel runtime is unavailable or full | `daemon_unreachable`, `unauthorized`, `version_mismatch`, `capacity_exhausted`, `env_unsupported`, `not_implemented`, `infra_kvm_entry_failed`, `in_use` |
 //! | `14` | a configuration or argument error (a missing EULA included) | `invalid_argument`, `recipe_invalid`, `not_found`, `name_conflict`, `durable_ineligible` |
@@ -78,7 +78,8 @@ pub fn exit_code(code: &str) -> u8 {
         | "flush_failed"
         | "download_failed"
         | "remote_fetch_failed"
-        | "remote_store_failed" => exit::BOOT,
+        | "remote_store_failed"
+        | "server_busy" => exit::BOOT,
         "plugin_failed" => exit::PLUGIN,
         "daemon_unreachable"
         | "unauthorized"
@@ -107,6 +108,7 @@ pub fn retryable(code: &str) -> bool {
             | "download_failed"
             | "remote_fetch_failed"
             | "remote_store_failed"
+            | "server_busy"
     )
 }
 
@@ -270,6 +272,7 @@ mod tests {
         assert_eq!(exit_code("boot_failed"), 11);
         assert_eq!(exit_code("restore_failed"), 11);
         assert_eq!(exit_code("download_failed"), 11);
+        assert_eq!(exit_code("server_busy"), 11);
         assert_eq!(exit_code("plugin_failed"), 12);
         assert_eq!(exit_code("capacity_exhausted"), 13);
         assert_eq!(exit_code("daemon_unreachable"), 13);
