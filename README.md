@@ -49,10 +49,12 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   `--mode native` it is in `.propel/native/dev-world/`).
 - **Room:** a build takes about twice the server's memory, or about once and more time when no
   more is free. A running server takes about twice its memory too (its snapshot in memory, plus
-  all the server itself may come to write; servers on one snapshot share the first half). So a
-  6 GiB runtime runs one 2 GiB server at a time, and two 1 GiB ones side by side. What doesn't fit
-  waits (`--wait-capacity`); a smaller `--mem` fits more at once, and so does a bigger runtime (on
-  a Mac, `propel config --memory 12`, in GiB).
+  all the server itself may come to write; servers on one snapshot share the first half). So
+  6 GiB of free memory run one 2 GiB server at a time, and two 1 GiB ones side by side. What
+  doesn't fit waits (`--wait-capacity`); a smaller `--mem` fits more at once. On Windows the memory
+  is WSL's (`memory=` in `%UserProfile%\.wslconfig`). A Mac never refuses for memory, it swaps:
+  there a build waits only for a free place among the servers, or for disk space, about the
+  server's memory.
 - **Old snapshots go by themselves:** after each `run` and `start`, box snapshots that can never
   be restored here again are removed, then the least recently used (last restored from, else
   built) while they take more than 10 GiB of disk (`PROPEL_BOX_CACHE_MAX=5GiB`; a bare number
@@ -76,7 +78,7 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--mem SIZE` | the server's memory (`2G`, `3072M`) |
 | `--meta JSON` | metadata the server's plugins can read |
 | `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them |
-| `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports) |
+| `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID` and `PROPEL_API_ENDPOINT` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports). The endpoint is Propel's API: `unix:PATH`, a socket that needs no token, on macOS and Linux, or `http://HOST:PORT` (Windows, or a runtime elsewhere), and only then `PROPEL_API_TOKEN_FILE` is set |
 | `--bake` / `--no-bake` | force or skip the bake boot (default: skipped when every plugin is a local jar that downloads nothing) |
 | `--no-cache` | build a fresh snapshot, and remove it afterwards |
 | `--keep-on-fail` | leave a failed server (and its snapshot) for a look |

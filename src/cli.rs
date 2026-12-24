@@ -33,10 +33,11 @@ instead (also after 'propel box reset'). The server's dates are then wrong, and 
 may fail (README: The clock).
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
 A build takes about twice the server's memory (about once, and more time, when no more is free),
-and so does a running server (servers on one snapshot share half of it): a 6 GiB runtime runs one
-2 GiB server at a time, and two 1 GiB ones side by side. What doesn't fit waits (--wait-capacity);
-a smaller --mem fits more at once, and so does a bigger runtime (on a Mac, 'propel config
---memory 12', in GiB).
+and so does a running server (servers on one snapshot share half of it): 6 GiB of free memory run
+one 2 GiB server at a time, and two 1 GiB ones side by side. What doesn't fit waits
+(--wait-capacity); a smaller --mem fits more at once. On Windows the memory is WSL's (memory= in
+%UserProfile%\\.wslconfig). A Mac never refuses for memory, it swaps: there a build waits only for
+a free place among the servers, or for disk space, about the server's memory.
 Afterwards, box snapshots that can't be restored any more go, then the least recently used (last
 restored from, else built) while they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB;
 0: no limit). Never one in use or the one the run used; the budget never takes one created or

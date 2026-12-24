@@ -1,8 +1,8 @@
 //! A small HTTP/1.1 client for the engine's two listeners (`docs/api-v1.md` "Listeners"): the
-//! Unix socket (`unix:/run/propel/propel.sock`, Linux, no token) and the loopback TCP listener
-//! (`http://127.0.0.1:7171`, macOS and Windows or a remote `PROPEL_HOST`, `Authorization:
-//! Bearer <token>`). Plain HTTP only (the engine serves no TLS), one request per connection
-//! (`Connection: close`), bodies by `Content-Length`, chunked or to EOF.
+//! Unix socket (`unix:/run/propel/propel.sock` on Linux, `~/.propel/run/propel.sock` on macOS, no
+//! token) and the loopback TCP listener (`http://127.0.0.1:7171`, Windows or a remote `PROPEL_HOST`,
+//! `Authorization: Bearer <token>`). Plain HTTP only (the engine serves no TLS), one request per
+//! connection (`Connection: close`), bodies by `Content-Length`, chunked or to EOF.
 //!
 //! **Every wait can be stopped.** Reads time out every `poll` to look at the signal flag
 //! (`signals.rs`): a stop closes the connection, which the engine takes as the client leaving

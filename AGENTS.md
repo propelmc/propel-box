@@ -51,10 +51,10 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   request object carries only fields the engine has (it refuses unknown ones; so does the fake).
 - **The token is never printed** (`engine.rs`, `http.rs`): `connect` gives its file, which is read
   per connection and only ever written into `Authorization`; a `-- <COMMAND>` gets the file's
-  path (`PROPEL_API_TOKEN_FILE`), never the token.
+  path (`PROPEL_API_TOKEN_FILE`; none for a Unix socket), never the token.
 - **The engine stays behind the front door** (`engine.rs::translate`, `remedy`): no user-facing
   text tells anyone to run `propel-engine`, `propel setup` or `propel vm`; hints are
-  `propel doctor`, `propel update`, `propel config --memory`.
+  `propel doctor`, `propel update`, and what makes room (`engine.rs::make_room`).
 - **`--doctor` never wakes a sleeping runtime** (`commands/doctor.rs`: `connect --no-start`).
 - **Host inputs stay confined** (`recipe.rs`): a recipe's own paths resolve inside its directory;
   command-line host paths never enter the recipe (virtual `box-cli/…` paths, blobs by digest).

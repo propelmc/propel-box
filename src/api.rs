@@ -383,7 +383,7 @@ impl Instance {
     }
 
     /// The game port's address for clients: its `host` (`127.0.0.1:<port>`). Never `direct`, the
-    /// guest itself, which only the runtime's own host (inside the VM on macOS) can reach.
+    /// guest itself, which at most the runtime's own host reaches (on Windows that is WSL).
     pub fn address(&self) -> Option<&str> {
         self.game_port()?.host.as_deref()
     }
