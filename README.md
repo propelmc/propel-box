@@ -70,13 +70,13 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--recipe PATH` | start from a `propel.toml` (a `SERVER` replaces its `[server]`) |
 | `--eula` | accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) (never implied) |
 | `--plugin PATH` | a jar, a directory of jars, or `modrinth:<project>@<version>` (repeatable) |
-| `--file DEST=PATH` | a file in the server directory (repeatable) |
+| `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable) |
 | `--prop KEY=VALUE` | a `server.properties` entry (repeatable) |
 | `--world PATH` | a world directory, or a `.zip`, `.tar`, `.tar.gz` of one |
 | `--mem SIZE` | the server's memory (`2G`, `3072M`) |
 | `--meta JSON` | metadata the server's plugins can read |
 | `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them |
-| `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` set |
+| `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports) |
 | `--bake` / `--no-bake` | force or skip the bake boot (default: skipped when every plugin is a local jar that downloads nothing) |
 | `--no-cache` | build a fresh snapshot, and remove it afterwards |
 | `--keep-on-fail` | leave a failed server (and its snapshot) for a look |
@@ -94,11 +94,76 @@ always removed at the end, also after an error or Ctrl-C.
 didn't build, boot or restore; `12` a plugin failed to load or enable; `13` Propel's runtime is
 unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143` interrupted.
 
+## Extra ports
+
+A web map, a debugger, an HTTP API: list the ports a server opens besides the game's in the
+recipe's `[network]`, up to 19 of them (TCP), and pass it with `--recipe`.
+
+```toml
+[network]
+ports = [8110]
+```
+
+On this machine each gets a port Propel picks, so several boxes of one recipe can run at once.
+Where it is:
+
+- **To read:** `run` (following the log) and `start` print it under the address to join
+  (`Port 8110  127.0.0.1:25601`), and `propel box ls` lists it (`8110=127.0.0.1:25601`).
+- **With `--json`** (`run`, `start`, `ls`, `reset`): `"ports": {"8110": "127.0.0.1:25601"}` next to
+  the box's `address`; `{}` without extra ports.
+- **In a `-- COMMAND`:** `PROPEL_PORT_8110=25601`, on the host `PROPEL_SERVER_HOST` names.
+
+The plugin must listen on every address of the server (`0.0.0.0`), not on `127.0.0.1`.
+
+## Copying files
+
+`propel box cp SRC DEST` copies a file or a folder into a running box, or out of it. One side is
+`BOX:PATH`, the box's name and a path in its server directory.
+
+```bash
+# Try another configuration without a new box: put it in, reload the plugin, read back what it wrote.
+propel box cp lines.yml lab:plugins/MyPlugin/lines.yml
+propel box exec lab "myplugin reload" --expect "reloaded"
+propel box cp lab:plugins/MyPlugin/state.yml .
+
+# Keep a world that was built in a box.
+propel box exec lab "save-all flush" --expect "Saved the game"
+propel box cp lab:world ./world
+
+# What a plugin wrote, as the start of another box.
+propel box cp lab:plugins/MyPlugin ./seed
+propel box start paper@1.21.4 --eula --label next --world ./world --file plugins/MyPlugin=./seed
+```
+
+- **Where it goes** is `docker cp`'s: into `DEST` under its own name when `DEST` is a folder or ends
+  in `/`, else `DEST` is the new name; `SRC/.` copies what is in a folder. Missing folders are made,
+  files that are there are replaced, and other files stay. A path here with a `:` in it is written
+  `./a:b`.
+- **The server goes on running.** A file appears whole, never half written, but nothing tells the
+  plugin: reload it. Of files the server is writing, a copy may get an older state; when some of
+  a folder's changed meanwhile, it warns.
+- **On the way out it is all or nothing:** files here are only replaced once all of the copy has
+  arrived. On the way in, every file appears whole, but a folder's are replaced one after another, so
+  stopping it then leaves some of them replaced.
+- **Only files and folders:** a symlink inside a folder is refused on the way in, and left out with a
+  warning on the way out. So is a name that this computer can't have, one with a `:` on Windows; two
+  names that are one to it, as `A` and `a` usually are on a Mac, refuse the copy. A symlink to a
+  folder that the box has already stays, and files go where it leads.
+- **Room:** a copy waits, packed, in the server's `/tmp`, and what goes in takes the server's own
+  room for writes: 256 and 768 MiB, unless the recipe's `[vm]` says otherwise (`tmp_mib`, `run_mib`).
+  What doesn't fit is refused. On gVisor (a machine without KVM) only `/tmp` has a limit: what is
+  unpacked takes the machine's memory.
+- **`--json`** prints `{box, from, to, files, bytes, warnings}`, `to` being where it is now.
+- **Exit codes:** 14 for a wrong argument, a `SRC` that isn't there, or something in the box that
+  refused the files; 13 for a step that took too long.
+- It needs `debug_exec`, which is on unless the recipe's `[snapshot]` turns it off.
+
 ## Other commands
 
 - `propel box start …`: the same options as `run`; leaves the server running and prints its name
   and address.
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`, `reset BOX`, `stop BOX | --all`.
+- `propel box cp SRC DEST`: see [Copying files](#copying-files).
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.
 - `propel box ls`: boxes (exited ones too) and cached snapshots, with the disk each takes and

@@ -286,6 +286,18 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
                 ago(i.created_at.as_deref(), now),
             ]);
         }
+        // Most boxes have no extra ports: a column only when one does.
+        if boxes.iter().any(|i| !i.extra_ports().is_empty()) {
+            rows[0].push("PORTS".into());
+            for (row, i) in rows[1..].iter_mut().zip(&boxes) {
+                let ports: Vec<String> = i
+                    .extra_ports()
+                    .into_iter()
+                    .map(|(guest, addr)| format!("{guest}={addr}"))
+                    .collect();
+                row.push(ports.join(" "));
+            }
+        }
         for l in table(&rows) {
             out.line(&l);
         }
@@ -824,6 +836,30 @@ mod tests {
             last.contains(&json!("2026-12-02T10:00:00Z")) && last.contains(&Value::Null),
             "{last:?}"
         );
+    }
+
+    #[test]
+    fn ls_has_a_ports_column_when_a_box_has_some() {
+        let t = TestEnv::new();
+        t.engine.add_snapshot("snp_1", "box-paper-1");
+        t.engine.add_instance("i-1", "b1", "snp_1");
+        t.engine.add_instance("i-2", "b2", "snp_1");
+        let (_, out, _) = t.run(&["ls"]);
+        assert!(!out.contains("PORTS"), "{out}");
+        t.engine.open_port("i-1", 8200, "127.0.0.1:25602");
+        t.engine.open_port("i-1", 8110, "127.0.0.1:25601");
+        let (_, out, _) = t.run(&["ls"]);
+        assert!(out.lines().next().unwrap().ends_with("PORTS"), "{out}");
+        let row = |name: &str| out.lines().find(|l| l.starts_with(name)).unwrap().to_owned();
+        assert!(
+            row("b1").ends_with("8110=127.0.0.1:25601 8200=127.0.0.1:25602"),
+            "{out}"
+        );
+        assert!(!row("b2").contains("8110"), "{out}");
+        let (_, out, _) = t.run(&["ls", "--json"]);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["instances"][0]["ports"]["8110"], "127.0.0.1:25601");
+        assert_eq!(v["instances"][1]["ports"], json!({}));
     }
 
     #[test]

@@ -64,6 +64,14 @@ impl Env {
         self.non_empty(key).is_some_and(|v| v != "0")
     }
 
+    /// The names set that start with `prefix`.
+    pub fn names(&self, prefix: &str) -> impl Iterator<Item = &str> {
+        self.0
+            .keys()
+            .map(String::as_str)
+            .filter(move |k| k.starts_with(prefix))
+    }
+
     pub fn set(&mut self, k: &str, value: &str) {
         self.0.insert(key(k).into_owned(), value.to_owned());
     }
@@ -357,6 +365,8 @@ mod tests {
         assert_eq!(e.non_empty("C"), Some("x"));
         e.remove("C");
         assert_eq!(e.str("C"), None);
+        e.set("AB", "");
+        assert_eq!(e.names("A").collect::<Vec<_>>(), ["A", "AB"]);
         assert!(Env::from_process().str("PATH").is_some());
         assert_ne!(Os::current(), Os::Other);
     }

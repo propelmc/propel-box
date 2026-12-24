@@ -25,7 +25,8 @@
 //! engine does: `./a//b` is `a/b`; no absolute path, `..` or `\`), never a file Propel writes
 //! (`eula.txt`, `server.properties`, `.propel`, `velocity.toml`, `forwarding.secret`, or anything
 //! under them; the server jar `paper.jar`) and never one another `--file` or the recipe already
-//! writes; `--mem` is an even number of MiB in 512..=262144; a `--prop` key or value holds no
+//! writes; one whose PATH is a folder stands for a `--file` of each file in it, checked the same
+//! ([`each_file`]); `--mem` is an even number of MiB in 512..=262144; a `--prop` key or value holds no
 //! control character; a `--plugin` that isn't a host path is `modrinth:<project>@<version>`
 //! ([`is_remote`] is the engine's test for a source, shared with the recipe's own entries; a URL
 //! plugin needs its sha256, so only a recipe's `[[plugins]]` table can name one).
@@ -59,7 +60,7 @@
 use crate::error::{Error, Result, code};
 use crate::inputs::{self, Input, Slot};
 use crate::plugins::{self, Verdict};
-use crate::world;
+use crate::{tree, world};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -88,6 +89,10 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// The engine's `vm.memory_mib` bounds (an even number in between).
 const MEM_MIB: std::ops::RangeInclusive<u32> = 512..=262_144;
+
+/// The most files `--file` may add, as a folder can hold any number: each is uploaded by itself, and
+/// the build's request, which names them all, may take 2 MiB.
+const MAX_FILES: usize = 4000;
 
 /// Server-directory paths the engine writes itself: no input may write them or anything under
 /// them (the engine's `PROPEL_WRITES`), nor the server jar ([`SERVER_JAR`]).
@@ -199,7 +204,7 @@ pub struct Layers {
     pub eula: bool,
     /// Host paths (a jar or a directory of jars), or `modrinth:<project>@<version>`.
     pub plugins: Vec<String>,
-    /// `(dest, host path)`.
+    /// `(dest, host path)`: a file, or a folder of them.
     pub files: Vec<(String, PathBuf)>,
     /// `(key, value)`, typed like TOML (`true`, `20`, else a string).
     pub props: Vec<(String, String)>,
@@ -353,22 +358,18 @@ fn prop_value(v: &str) -> Value {
     }
 }
 
-/// A destination in the server directory in the engine's canonical form (`./a//b/` is `a/b`), or
-/// `None` when it is empty, absolute, climbs out with `..` or has a `\` (the engine's
-/// `normalize_dest`).
+/// A path in the server directory in the engine's canonical form (`./a//b/` is `a/b`; the directory
+/// itself is empty), or `None` when it is absolute, climbs out with `..` or has a `\`.
+pub fn server_path(p: &str) -> Option<String> {
+    let parts: Vec<&str> = p.split('/').filter(|c| !matches!(*c, "" | ".")).collect();
+    let outside = p.starts_with('/') || p.contains('\\') || parts.contains(&"..");
+    (!outside).then(|| parts.join("/"))
+}
+
+/// A `[[files]]` destination ([`server_path`]), or `None` also when it is the directory itself (the
+/// engine's `normalize_dest`).
 fn normalize_dest(p: &str) -> Option<String> {
-    if p.starts_with('/') || p.contains('\\') {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for c in p.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => return None,
-            n => parts.push(n),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    server_path(p).filter(|p| !p.is_empty())
 }
 
 /// Whether a normalized destination is one the engine writes itself, or under one.
@@ -392,9 +393,41 @@ fn is_remote(s: &str) -> bool {
     })
 }
 
-/// Checks what the command line adds that needs no file read, by the engine's rules, so a mistake
-/// fails before anything is hashed or uploaded. Returns the `--file` destinations, normalized.
-fn check_flags(l: &Layers) -> Result<Vec<String>> {
+/// The `--file` options, each one whose PATH is a folder replaced by one per regular file below it
+/// (`DEST/<relative path>`, sorted, so that the recipe is the same every time; without macOS's
+/// litter, which comes and goes). A symlink in one is refused, as in a world, and a name that isn't
+/// UTF-8, which a recipe can't say; a folder without files is a mistake.
+fn each_file(files: &[(String, PathBuf)]) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    for (dest, src) in files {
+        if !src.is_dir() {
+            out.push((dest.clone(), src.clone()));
+            continue;
+        }
+        let bad = |m: String| Error::invalid(format!("--file {dest}={}: {m}", src.display()));
+        let found = tree::files(src, &bad)?;
+        if found.is_empty() {
+            return Err(bad("no files in it".into()));
+        }
+        for rel in found {
+            if rel.to_str().is_none() {
+                return Err(bad(format!("{rel:?}: its name isn't UTF-8")));
+            }
+            out.push((format!("{dest}/{}", tree::slashed(&rel)), src.join(rel)));
+        }
+    }
+    if out.len() > MAX_FILES {
+        return Err(
+            Error::invalid(format!("--file: {} files, at most {MAX_FILES}", out.len()))
+                .with_hint("A world goes in with --world, as one file"),
+        );
+    }
+    Ok(out)
+}
+
+/// Checks what the command line adds that needs no file's content, by the engine's rules, so a
+/// mistake fails before anything is hashed or uploaded.
+fn check_flags(l: &Layers) -> Result<()> {
     if let Some(m) = l.mem_mib
         && (!MEM_MIB.contains(&m) || m % 2 != 0)
     {
@@ -441,8 +474,13 @@ fn check_flags(l: &Layers) -> Result<Vec<String>> {
             .with_hint(hint));
         }
     }
+    Ok(())
+}
+
+/// Refuses a `--file` whose DEST can't be one; their DESTs ([`each_file`]), normalized.
+fn check_files(files: &[(String, PathBuf)]) -> Result<Vec<String>> {
     let mut dests = Vec::new();
-    for (dest, _) in &l.files {
+    for (dest, _) in files {
         let Some(d) = normalize_dest(dest) else {
             return Err(Error::invalid(format!(
                 "--file {dest}: DEST must be a relative path inside the server directory, \
@@ -581,7 +619,9 @@ fn plugin_path(v: &Value) -> Option<&str> {
 /// Builds the recipe for `l`. Scratch (a packed world) goes to `scratch`. Nothing is uploaded
 /// here: every mistake this can see fails before the caller uploads anything.
 pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
-    let cli_dests = check_flags(l)?;
+    let files = each_file(&l.files)?;
+    check_flags(l)?;
+    let cli_dests = check_files(&files)?;
     let mut inputs = Vec::new();
     let (mut t, base_name, lock, origin, base_dir) = match &l.recipe {
         Some(p) => {
@@ -641,7 +681,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
                 .collect()
         })
         .unwrap_or_default();
-    for ((dest, _), d) in l.files.iter().zip(&cli_dests) {
+    for ((dest, _), d) in files.iter().zip(&cli_dests) {
         if base_dests.contains(d) {
             return Err(Error::invalid(format!(
                 "--file {dest}: the recipe already writes {d:?}"
@@ -681,7 +721,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         array(&mut t, key)?.push(Value::Table(e));
     }
 
-    for (k, ((dest, src), d)) in l.files.iter().zip(&cli_dests).enumerate() {
+    for (k, ((dest, src), d)) in files.iter().zip(&cli_dests).enumerate() {
         let meta = std::fs::metadata(src)
             .map_err(|e| Error::invalid(format!("--file {dest}={}: {e}", src.display())))?;
         if !meta.is_file() {
@@ -796,7 +836,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     }
     let digest = hex::encode(h.finalize());
     let name = if l.no_cache {
-        snapshot_name(TMP_PREFIX, &what, &random_hex())
+        snapshot_name(TMP_PREFIX, &what, &tree::unique())
     } else {
         snapshot_name(PREFIX, &what, &digest[..8])
     };
@@ -826,18 +866,6 @@ fn snapshot_name(prefix: &str, what: &str, tag: &str) -> String {
     } else {
         format!("{prefix}{what}-{tag}")
     }
-}
-
-/// 8 random hex digits (time and process id hashed: not secret, only distinct).
-pub fn random_hex() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let h = Sha256::digest(format!("{t}-{}-{n}", std::process::id()).as_bytes());
-    hex::encode(&h[..4])
 }
 
 /// What a recipe runs, for people: `purpur 26.2#2618`, `paper (custom jar)`.
@@ -1194,7 +1222,7 @@ mod tests {
         // A host path that only looks like a source is a path (relative: the working directory,
         // the crate's under cargo test).
         // (Unix only: on Windows the name is a file's alternate data stream.)
-        let rel = format!("box-test-{}:plugin.jar", random_hex());
+        let rel = format!("box-test-{}:plugin.jar", tree::unique());
         if cfg!(unix) && std::fs::write(&rel, b"x").is_ok() {
             struct Rm<'a>(&'a str);
             impl Drop for Rm<'_> {
@@ -1442,10 +1470,112 @@ mod tests {
         l.plugins = vec![d.path().display().to_string()];
         assert!(build(&l, d.path()).unwrap_err().message.contains("no .jar files"));
         l.plugins.clear();
-        l.files = vec![("x".into(), d.path().to_path_buf())];
-        assert!(build(&l, d.path()).unwrap_err().message.contains("not a file"));
+        #[cfg(unix)]
+        {
+            l.files = vec![("x".into(), "/dev/null".into())];
+            assert!(build(&l, d.path()).unwrap_err().message.contains("not a file"));
+        }
         l.files = vec![("x".into(), d.path().join("none"))];
         assert!(build(&l, d.path()).is_err());
+    }
+
+    #[test]
+    fn a_folder_goes_in_file_by_file() {
+        let d = tempfile::tempdir().unwrap();
+        let seed = d.path().join("seed");
+        for (name, text) in [
+            ("b.yml", "b"),
+            ("a/z.yml", "z"),
+            ("a/c d.yml", "c"),
+            ("c.yml", "3"),
+        ] {
+            let p = seed.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        std::fs::create_dir(seed.join("empty")).unwrap();
+        // The Finder's, wherever it looked: not the user's.
+        std::fs::write(seed.join(".DS_Store"), "x").unwrap();
+        std::fs::write(seed.join("a/._z.yml"), "x").unwrap();
+        let ops = d.path().join("ops.json");
+        std::fs::write(&ops, "[]").unwrap();
+        let mut l = layers("paper@1.21.4");
+        l.files = vec![
+            ("ops.json".into(), ops.clone()),
+            ("plugins/Lines/".into(), seed.clone()),
+        ];
+        let b = build(&l, d.path()).unwrap();
+        let dests = |b: &Built| -> Vec<String> {
+            let t = parse(b);
+            let files = t["files"].as_array().unwrap();
+            files
+                .iter()
+                .map(|f| f["dest"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            dests(&b),
+            [
+                "ops.json",
+                "plugins/Lines/a/c d.yml",
+                "plugins/Lines/a/z.yml",
+                "plugins/Lines/b.yml",
+                "plugins/Lines/c.yml",
+            ]
+        );
+        assert_eq!(b.inputs[1].slot, Slot::File(1));
+        assert_eq!(b.inputs[1].path, seed.join("a/c d.yml"));
+        assert!(!b.toml.contains(&d.path().display().to_string()));
+        // The same from anywhere, and the same as each file by itself.
+        let copy = d.path().join("elsewhere");
+        std::fs::rename(&seed, &copy).unwrap();
+        l.files[1].1 = copy.clone();
+        assert_eq!(build(&l, d.path()).unwrap().name, b.name);
+        l.files = dests(&b)
+            .iter()
+            .map(|to| {
+                let from = to.strip_prefix("plugins/Lines/").map(|f| copy.join(f));
+                (to.clone(), from.unwrap_or(ops.clone()))
+            })
+            .collect();
+        assert_eq!(build(&l, d.path()).unwrap().name, b.name);
+        // A name that a recipe can't say. (macOS has no such names.)
+        #[cfg(target_os = "linux")]
+        {
+            let odd: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff.yml");
+            std::fs::create_dir(d.path().join("odd")).unwrap();
+            std::fs::write(d.path().join("odd").join(odd), "x").unwrap();
+            l.files = vec![("x".into(), d.path().join("odd"))];
+            let e = build(&l, d.path()).unwrap_err();
+            assert!(e.message.contains("isn't UTF-8"), "{e}");
+        }
+        // Into the server directory itself.
+        l.files = vec![(".".into(), copy.join("a"))];
+        assert_eq!(dests(&build(&l, d.path()).unwrap()), ["c d.yml", "z.yml"]);
+
+        // Each file is checked as one given by itself.
+        let err = |files: Vec<(&str, &Path)>| {
+            let mut l = layers("paper@1.21.4");
+            l.files = files.into_iter().map(|(to, p)| (to.into(), p.into())).collect();
+            let e = build(&l, d.path()).unwrap_err();
+            assert_eq!(e.code, "invalid_argument");
+            e.message
+        };
+        assert!(err(vec![("../x", &copy)]).contains("DEST must be a relative path"));
+        assert!(err(vec![(".propel", &copy)]).contains("Propel writes"));
+        assert!(err(vec![("x/b.yml", &ops), ("x", &copy)]).contains("--file x/b.yml: another --file"));
+        assert!(err(vec![("x", &copy.join("empty"))]).contains("no files in it"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ops, copy.join("link")).unwrap();
+            assert!(err(vec![("x", &copy)]).contains("link is not a file or directory (a symlink?)"));
+        }
+        let many = d.path().join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..=MAX_FILES {
+            std::fs::write(many.join(i.to_string()), "").unwrap();
+        }
+        assert!(err(vec![("x", &many)]).contains("4001 files, at most 4000"));
     }
 
     #[test]
@@ -1741,7 +1871,7 @@ mod tests {
         let n = snapshot_name("box-tmp-", &long, "abcd1234");
         assert_eq!(n.len(), 63);
         assert_eq!(prop_value("-3"), Value::Integer(-3));
-        assert_ne!(random_hex(), random_hex());
+        assert_ne!(tree::unique(), tree::unique());
         assert!(plugin_path(&Value::String("modrinth:a@1".into())).is_none());
         assert_eq!(plugin_path(&Value::String("C:x.jar".into())), Some("C:x.jar"));
         assert!(plugin_path(&Value::Integer(1)).is_none());

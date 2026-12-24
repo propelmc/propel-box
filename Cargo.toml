@@ -18,6 +18,7 @@ name = "propel_box"
 path = "src/lib.rs"
 
 [dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "color", "wrap_help"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
@@ -48,3 +49,13 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = "z"
+
+# What `cp` puts every byte through: twice as fast for a few KiB.
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.base64]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3

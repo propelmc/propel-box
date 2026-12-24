@@ -7,6 +7,7 @@
 //! `--json` are the JSON error body on stderr (`lib.rs`).
 
 pub mod cache;
+pub mod cp;
 pub mod doctor;
 pub mod manage;
 pub mod run;
@@ -123,6 +124,8 @@ pub fn instance_json(i: &Instance) -> Value {
         "name": i.name,
         "state": i.state,
         "address": i.address(),
+        // Guest port → address here (a JSON object's keys are strings).
+        "ports": i.extra_ports(),
         "snapshot": i.snapshot,
         "snapshot_name": i.snapshot_name,
         "created_at": i.created_at,
@@ -173,6 +176,15 @@ mod tests {
         assert_eq!(
             instance_json(&c.instance("b1").unwrap())["address"],
             "127.0.0.1:30001"
+        );
+        assert_eq!(
+            instance_json(&c.instance("b1").unwrap())["ports"],
+            serde_json::json!({})
+        );
+        t.engine.open_port("i-1", 8110, "127.0.0.1:25601");
+        assert_eq!(
+            instance_json(&c.instance("b1").unwrap())["ports"],
+            serde_json::json!({"8110": "127.0.0.1:25601"})
         );
     }
 

@@ -104,6 +104,18 @@ pub struct ExecRequest {
     pub timeout_ms: u64,
 }
 
+/// The other shape of `POST /v1/instances/{id}/exec`: a program run in the guest, in the server
+/// directory, with no input. A snapshot built with `debug_exec = false` refuses it
+/// (`env_unsupported`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShellExecRequest {
+    /// Always `true`: what tells the shapes apart.
+    pub shell: bool,
+    pub argv: Vec<String>,
+    /// The program is killed once this is up (`timeout`).
+    pub timeout_ms: u64,
+}
+
 /// `POST /v1/snapshots/prune` (`PruneRequest`) as Propel Box sends it: keep every expired and
 /// stale snapshot (they may be someone else's), so the engine sweeps only what nothing uses
 /// (unreferenced blobs and images, leftovers, broken snapshots). `expired`/`stale: false` say the
@@ -321,6 +333,9 @@ pub struct ErrorBody {
     pub error: ErrorObject,
 }
 
+/// The guest port every server listens on for players.
+const GAME_PORT: u16 = 25565;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Port {
@@ -370,12 +385,28 @@ impl Instance {
     /// The game port's address for clients: its `host` (`127.0.0.1:<port>`). Never `direct`, the
     /// guest itself, which only the runtime's own host (inside the VM on macOS) can reach.
     pub fn address(&self) -> Option<&str> {
-        let game = self
-            .ports
+        self.game_port()?.host.as_deref()
+    }
+
+    /// The game port: the one with that role, else 25565, else the first.
+    fn game_port(&self) -> Option<&Port> {
+        self.ports
             .iter()
             .find(|p| p.role.as_deref() == Some("game"))
-            .or_else(|| self.ports.first())?;
-        game.host.as_deref()
+            .or_else(|| self.ports.iter().find(|p| p.guest == GAME_PORT))
+            .or_else(|| self.ports.first())
+    }
+
+    /// The other ports the recipe opened (`network.ports`: a web map, a debugger): each guest port
+    /// with its address on this machine, by guest port. One without an address isn't reachable
+    /// from here, and left out.
+    pub fn extra_ports(&self) -> BTreeMap<u16, &str> {
+        let game = self.game_port().map(|p| p.guest);
+        self.ports
+            .iter()
+            .filter(|p| Some(p.guest) != game)
+            .filter_map(|p| Some((p.guest, p.host.as_deref()?)))
+            .collect()
     }
 
     /// What people call it: its name, else its id.
@@ -391,6 +422,25 @@ pub struct ExecResponse {
     pub matched: bool,
     pub lines: Vec<String>,
 }
+
+/// `POST /v1/instances/{id}/exec`'s answer to a program (`ShellExecResponse`). Each stream is cut
+/// after [`SHELL_CAPTURE`] bytes, and read as UTF-8 whatever it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ShellExecResponse {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// What the runtime keeps of each stream of a program run in the guest.
+pub const SHELL_CAPTURE: usize = 256 << 10;
+
+/// The longest argument Linux takes (`MAX_ARG_STRLEN`, its NUL included).
+pub const SHELL_ARG: usize = 128 << 10;
+
+/// The longest line of the runtime's channel into the guest, which carries `argv` as JSON.
+pub const SHELL_LINE: usize = 1 << 20;
 
 /// One line of `GET /v1/instances/{id}/logs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -677,6 +727,15 @@ mod tests {
             serde_json::to_value(&e).unwrap(),
             serde_json::json!({"line": "list", "timeout_ms": 5})
         );
+        let e = ShellExecRequest {
+            shell: true,
+            argv: vec!["ls".into(), "/srv".into()],
+            timeout_ms: 3000,
+        };
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({"shell": true, "argv": ["ls", "/srv"], "timeout_ms": 3000})
+        );
     }
 
     #[test]
@@ -693,6 +752,37 @@ mod tests {
         assert_eq!(i.address(), Some("127.0.0.1:25601"));
         i.name = Some("n".into());
         assert_eq!(i.handle(), "n");
+    }
+
+    #[test]
+    fn extra_ports_are_all_but_the_game_port() {
+        let port = |guest, role: Option<&str>, host: Option<&str>| Port {
+            guest,
+            role: role.map(Into::into),
+            host: host.map(Into::into),
+            ..Port::default()
+        };
+        let with = |ports: Vec<Port>| Instance {
+            ports,
+            ..Instance::default()
+        };
+        let i = with(vec![
+            port(8200, None, Some("127.0.0.1:25602")),
+            port(25565, Some("game"), Some("127.0.0.1:25600")),
+            port(8110, None, Some("127.0.0.1:25601")),
+            port(9000, None, None),
+        ]);
+        assert_eq!(i.address(), Some("127.0.0.1:25600"));
+        let extra: Vec<_> = i.extra_ports().into_iter().collect();
+        assert_eq!(extra, [(8110, "127.0.0.1:25601"), (8200, "127.0.0.1:25602")]);
+        // Without roles, 25565 is the game's.
+        let i = with(vec![
+            port(8110, None, Some("127.0.0.1:25601")),
+            port(25565, None, Some("127.0.0.1:25600")),
+        ]);
+        assert_eq!(i.address(), Some("127.0.0.1:25600"));
+        assert_eq!(i.extra_ports().len(), 1);
+        assert!(with(vec![]).extra_ports().is_empty());
     }
 
     #[test]

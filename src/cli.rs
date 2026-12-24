@@ -44,6 +44,21 @@ used in the last 10 minutes. The budget counts box snapshots' own disk; once som
 runtime also sweeps the server images and uploads nothing uses any more, except what changed in
 the last 10 minutes (an older runtime, without that grace, leaves them to 'propel box prune').";
 
+/// `cp --help`'s notes.
+pub const CP_NOTES: &str = "\
+Examples:
+  propel box cp lines.yml lab:plugins/MyPlugin/lines.yml
+  propel box cp lab:plugins/MyPlugin ./out
+  propel box cp build/config/. lab:plugins/MyPlugin
+
+One side is BOX:PATH: a box's name (--label) or id, and a path in its server directory. A DEST that
+is a folder, or ends in '/', gets SRC under its own name; else DEST is the new name. 'SRC/.' copies
+what is in a folder. Missing folders are made, and files that are there are replaced.
+A path here with a ':' in it needs a '/' before that: './a:b'.
+The server goes on running: before copying a world out, save it ('propel box exec BOX
+\"save-all flush\" --expect \"Saved the game\"').
+It needs the recipe's debug_exec, which is on unless its [snapshot] says otherwise.";
+
 /// `prune --help`'s note.
 pub const PRUNE_NOTE: &str = "\
 Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not
@@ -92,6 +107,9 @@ pub enum Command {
     Logs(LogsArgs),
     /// Stop a box and remove it
     Stop(StopArgs),
+    /// Copy a file or folder into a running box, or out of it
+    #[command(after_help = CP_NOTES)]
+    Cp(CpArgs),
     /// List running boxes and cached box snapshots
     Ls,
     /// Remove cached box snapshots
@@ -114,7 +132,7 @@ pub struct ServerArgs {
     /// A plugin jar, a directory of jars, or modrinth:<project>@<version> (repeatable)
     #[arg(long = "plugin", value_name = "PATH")]
     pub plugins: Vec<String>,
-    /// A file to put in the server directory, as DEST=PATH (repeatable)
+    /// A file to put in the server directory, as DEST=PATH, or a folder: its files go below DEST (repeatable)
     #[arg(long = "file", value_name = "DEST=PATH")]
     pub files: Vec<String>,
     /// A server.properties entry, as KEY=VALUE (repeatable)
@@ -229,6 +247,16 @@ pub struct StopArgs {
     /// Every box
     #[arg(long, conflicts_with = "target")]
     pub all: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CpArgs {
+    /// What to copy: a path here, or BOX:PATH
+    #[arg(value_name = "SRC")]
+    pub src: String,
+    /// Where to: BOX:PATH, or a path here
+    #[arg(value_name = "DEST")]
+    pub dest: String,
 }
 
 #[derive(Debug, Clone, Args)]
