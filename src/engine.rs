@@ -5,22 +5,22 @@
 //!    `PROPEL_HOST` that is a Unix socket (`unix:PATH`, no token needed): used directly, as
 //!    `propel-dev` does.
 //! 2. Otherwise the engine's machine CLI is asked: `<engine> connect --json` (`docs/api-v1.md`
-//!    "Machine CLI"), which starts a sleeping runtime (macOS, Windows: the VM) and reports
+//!    "Machine CLI"), which starts a sleeping runtime (on Windows with its WSL distro) and reports
 //!    `{api, running, endpoint, token_file, engine, backend, features}`. The engine program is
 //!    `PROPEL_ENGINE` (the front door sets it), else `propel-engine` in an absolute `PATH`
 //!    entry (`.exe` on Windows). `PROPEL_HOST` passes through to it.
 //!
 //! `connect` never prints the token, only the file that holds it: the client reads it for each
-//! connection, and runs `connect` again after a refused connection or a `401` (a VM set up
-//! again has a new token). `propel box --doctor` asks `connect --no-start --json`, which never
+//! connection, and runs `connect` again after a refused connection or a `401` (a runtime set up
+//! again may have a new token). `propel box --doctor` asks `connect --no-start --json`, which never
 //! wakes a sleeping runtime.
 //!
 //! **Users never see the engine** ([`translate`], [`remedy`]): its messages are put in `propel`
 //! terms (`propel-engine setup` → `propel update`, `propel-engine vm config` → `propel config`,
 //! other mentions → "the Propel runtime"), and the hint under an error comes from its code alone:
-//! `propel doctor` when the runtime doesn't answer, `propel update` when it doesn't match,
-//! `propel config --memory` (macOS) when it has no room (`capacity exhausted: …` reads `Not enough
-//! room: …`). A busy store's message (it names the
+//! `propel doctor` when the runtime doesn't answer, `propel update` when it doesn't match. With no
+//! room (`capacity exhausted: …` reads `Not enough room: …`) it says what makes some, by what is
+//! short ([`make_room`]). A busy store's message (it names the
 //! store's path and the engine command holding it) is replaced whole. Never `propel-engine`,
 //! `propel setup` or `propel vm`.
 
@@ -327,22 +327,41 @@ pub fn remedy(e: Error, os: Os) -> Error {
             DOCTOR.to_owned()
         }
         "version_mismatch" | "not_implemented" | "unsupported_snapshot" => UPDATE.to_owned(),
-        "capacity_exhausted" => {
-            let slots = e.details.get("unit").and_then(|u| u.as_str()) == Some("slots");
-            match os {
-                _ if slots => STOP_OTHERS.to_owned(),
-                Os::MacOs => {
-                    format!("{STOP_OTHERS}, or give Propel more memory: 'propel config --memory <GiB>'")
-                }
-                Os::Windows => format!("{STOP_OTHERS}, or give WSL more memory in %UserProfile%\\.wslconfig"),
-                _ => format!("{STOP_OTHERS}, or free memory on this machine"),
-            }
-        }
+        "capacity_exhausted" => make_room(&e.details, os),
         "in_use" if e.store_busy() => "Try again in a moment".to_owned(),
         "in_use" => "Propel is busy with it; try again once it is done".to_owned(),
         _ => return e,
     };
     e.with_hint(hint)
+}
+
+/// What a refusal's `resource` begins with when the disk is short, not RAM (the engine's
+/// `docs/api-v1.md`, `capacity_exhausted`).
+const DISK: &str = "space for a memory dump in ";
+
+/// What makes room on `os` for what a `capacity_exhausted` with `details` is short of: servers (`unit` is
+/// `slots` or `instances`), disk space, or else memory. On a Mac only a runtime before 0.4 runs out of memory:
+/// that and its disk are those of a VM that nothing sizes any more, and later ones have none.
+fn make_room(details: &serde_json::Value, os: Os) -> String {
+    let is = |k: &str| details.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    if matches!(is("unit"), "slots" | "instances") {
+        return STOP_OTHERS.to_owned();
+    }
+    let prune = "'propel box prune --all' removes every box snapshot not in use";
+    if let Some(dir) = is("resource").strip_prefix(DISK) {
+        return if os == Os::MacOs && dir.starts_with("/var/lib/propel") {
+            format!(
+                "Free disk space in Propel's VM ({prune}), or run 'propel update', which does without that VM"
+            )
+        } else {
+            format!("Free disk space on this machine ({prune})")
+        };
+    }
+    match os {
+        Os::MacOs => format!("{STOP_OTHERS}, or run 'propel update': memory is then the whole Mac's"),
+        Os::Windows => format!("{STOP_OTHERS}, or give WSL more memory in %UserProfile%\\.wslconfig"),
+        _ => format!("{STOP_OTHERS}, or free memory on this machine"),
+    }
 }
 
 /// Engine commands, as a user says them instead, longest first.
@@ -506,21 +525,6 @@ mod tests {
         let h = |code: &str, os| remedy(Error::new(code, "x"), os).hint;
         assert_eq!(h("daemon_unreachable", Os::Linux).as_deref(), Some(DOCTOR));
         assert_eq!(h("version_mismatch", Os::Linux).as_deref(), Some(UPDATE));
-        assert!(
-            h("capacity_exhausted", Os::MacOs)
-                .unwrap()
-                .contains("propel config --memory")
-        );
-        assert!(
-            h("capacity_exhausted", Os::Windows)
-                .unwrap()
-                .contains(".wslconfig")
-        );
-        assert!(
-            h("capacity_exhausted", Os::Linux)
-                .unwrap()
-                .contains("free memory")
-        );
         let full = from_engine(crate::api::ErrorObject {
             code: "capacity_exhausted".into(),
             message: "capacity exhausted: memory needs 4 MiB, 2 MiB available".into(),
@@ -530,8 +534,6 @@ mod tests {
             full.message,
             "Not enough room: memory needs 4 MiB, 2 MiB available"
         );
-        let slots = Error::new("capacity_exhausted", "x").with_details(serde_json::json!({"unit": "slots"}));
-        assert_eq!(remedy(slots, Os::MacOs).hint.as_deref(), Some(STOP_OTHERS));
         assert!(h("in_use", Os::Linux).unwrap().contains("busy"));
         assert_eq!(h("boot_failed", Os::Linux), None);
         assert_eq!(
@@ -540,6 +542,58 @@ mod tests {
                 .as_deref(),
             Some("mine")
         );
+    }
+
+    #[test]
+    fn what_makes_room_depends_on_what_is_short() {
+        let short = |unit: &str, resource: &str, os| {
+            let details = serde_json::json!({"unit": unit, "resource": resource, "need": 2, "available": 1});
+            let e = Error::new("capacity_exhausted", "x").with_details(details);
+            remedy(e, os).hint.unwrap()
+        };
+        let disk = "space for a memory dump in /var/lib/propel/staging";
+        for os in [Os::Linux, Os::MacOs, Os::Windows] {
+            for servers in ["slots", "instances"] {
+                assert_eq!(short(servers, "network slots", os), STOP_OTHERS);
+            }
+            let hint = short("MiB", disk, os);
+            let vm = os == Os::MacOs;
+            assert!(
+                hint.starts_with("Free disk space") && hint.contains("prune --all"),
+                "{hint}"
+            );
+            assert_eq!(
+                (hint.contains("in Propel's VM"), hint.contains("propel update")),
+                (vm, vm),
+                "{hint}"
+            );
+            let own = short(
+                "MiB",
+                "space for a memory dump in /Volumes/x/propel/snapshots",
+                os,
+            );
+            assert!(own.starts_with("Free disk space on this machine"), "{own}");
+            // RAM is short, and the disk only as well.
+            let both = format!("build RAM (nor can the memory be staged on disk: {disk})");
+            for (unit, resource) in [
+                ("pages", "memory"),
+                ("MiB", "build RAM"),
+                ("MiB", &both),
+                ("", ""),
+            ] {
+                let hint = short(unit, resource, os);
+                assert!(hint.starts_with(STOP_OTHERS), "{hint}");
+                let more = match os {
+                    Os::Linux => ", or free memory on this machine",
+                    Os::Windows => ", or give WSL more memory in %UserProfile%\\.wslconfig",
+                    _ => ", or run 'propel update': memory is then the whole Mac's",
+                };
+                assert_eq!(&hint[STOP_OTHERS.len()..], more);
+            }
+        }
+        // One that says nothing about it.
+        let bare = remedy(Error::new("capacity_exhausted", "x"), Os::MacOs);
+        assert!(bare.hint.unwrap().starts_with(STOP_OTHERS));
     }
 
     #[test]
