@@ -340,18 +340,25 @@ pub fn remedy(e: Error, os: Os) -> Error {
 const DISK: &str = "space for a memory dump in ";
 
 /// What makes room on `os` for what a `capacity_exhausted` with `details` is short of: servers (`unit` is
-/// `slots` or `instances`), disk space, or else memory.
+/// `slots` or `instances`), disk space, or else memory. On a Mac only a runtime before 0.4 runs out of memory:
+/// that and its disk are those of a VM that nothing sizes any more, and later ones have none.
 fn make_room(details: &serde_json::Value, os: Os) -> String {
     let is = |k: &str| details.get(k).and_then(|v| v.as_str()).unwrap_or_default();
     if matches!(is("unit"), "slots" | "instances") {
         return STOP_OTHERS.to_owned();
     }
-    if is("resource").starts_with(DISK) {
-        return "Free disk space on this machine ('propel box prune' removes snapshots of boxes)".to_owned();
+    let prune = "'propel box prune --all' removes every box snapshot not in use";
+    if let Some(dir) = is("resource").strip_prefix(DISK) {
+        return if os == Os::MacOs && dir.starts_with("/var/lib/propel") {
+            format!(
+                "Free disk space in Propel's VM ({prune}), or run 'propel update', which does without that VM"
+            )
+        } else {
+            format!("Free disk space on this machine ({prune})")
+        };
     }
     match os {
-        // Only a runtime before 0.4 runs out of it, whose VM nothing sizes any more.
-        Os::MacOs => STOP_OTHERS.to_owned(),
+        Os::MacOs => format!("{STOP_OTHERS}, or run 'propel update': memory is then the whole Mac's"),
         Os::Windows => format!("{STOP_OTHERS}, or give WSL more memory in %UserProfile%\\.wslconfig"),
         _ => format!("{STOP_OTHERS}, or free memory on this machine"),
     }
@@ -550,7 +557,22 @@ mod tests {
                 assert_eq!(short(servers, "network slots", os), STOP_OTHERS);
             }
             let hint = short("MiB", disk, os);
-            assert!(hint.starts_with("Free disk space"), "{os:?}: {hint}");
+            let vm = os == Os::MacOs;
+            assert!(
+                hint.starts_with("Free disk space") && hint.contains("prune --all"),
+                "{hint}"
+            );
+            assert_eq!(
+                (hint.contains("in Propel's VM"), hint.contains("propel update")),
+                (vm, vm),
+                "{hint}"
+            );
+            let own = short(
+                "MiB",
+                "space for a memory dump in /Volumes/x/propel/snapshots",
+                os,
+            );
+            assert!(own.starts_with("Free disk space on this machine"), "{own}");
             // RAM is short, and the disk only as well.
             let both = format!("build RAM (nor can the memory be staged on disk: {disk})");
             for (unit, resource) in [
@@ -564,14 +586,14 @@ mod tests {
                 let more = match os {
                     Os::Linux => ", or free memory on this machine",
                     Os::Windows => ", or give WSL more memory in %UserProfile%\\.wslconfig",
-                    _ => "",
+                    _ => ", or run 'propel update': memory is then the whole Mac's",
                 };
                 assert_eq!(&hint[STOP_OTHERS.len()..], more);
             }
         }
         // One that says nothing about it.
         let bare = remedy(Error::new("capacity_exhausted", "x"), Os::MacOs);
-        assert_eq!(bare.hint.as_deref(), Some(STOP_OTHERS));
+        assert!(bare.hint.unwrap().starts_with(STOP_OTHERS));
     }
 
     #[test]
