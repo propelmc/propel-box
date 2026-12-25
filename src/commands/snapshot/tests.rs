@@ -1067,8 +1067,13 @@ mod shell {
     fn a_new_server_starts_from_it() {
         let t = with_box();
         assert_eq!(t.run(&["snapshot", "lab", "--name", "net"]).0, 0);
+        // It has the server's own `help.yml`, for which it is always built whole. Nobody can help that.
+        let why = "the server reads help.yml once";
+        t.engine
+            .set_layering(json!({"used": false, "reason": "server_files", "detail": why}));
         let (code, out, err) = t.run(&["start", "--from", "net", "--json"]);
         assert_eq!(code, 0, "{err}");
+        assert!(!err.contains(why), "{err}");
         assert!(
             err.contains("From") && err.contains("net (saved ") && err.contains(" ago from lab"),
             "{err}"

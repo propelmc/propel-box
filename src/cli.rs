@@ -21,6 +21,9 @@ use std::time::Duration;
 /// `run --help` and `start --help`'s notes.
 pub const RUN_NOTES: &str = "\
 Plugins load and run onEnable() once, when the snapshot is built, not on every restore.
+From the second change of a plugin on, only that one is loaded, into a snapshot of the rest that
+was made in the background after the build before. --no-layers starts the server with all plugins
+again, for example to see whether one minds being loaded late (README: Building after a change).
 Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
 state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
 generator) is the same in every restore.
@@ -194,6 +197,9 @@ pub struct ServerArgs {
     /// Never: build the snapshot from the first start (plugins get no network then)
     #[arg(long, overrides_with = "bake")]
     pub no_bake: bool,
+    /// Build the server as a whole, also when only a plugin changed (see below)
+    #[arg(long)]
+    pub no_layers: bool,
     /// Build a fresh snapshot, and remove it afterwards
     #[arg(long)]
     pub no_cache: bool,

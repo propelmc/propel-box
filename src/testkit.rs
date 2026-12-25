@@ -47,10 +47,11 @@ use std::time::Duration;
 pub const TOKEN: &str = "test-token-0123456789";
 
 /// The fake runtime's features unless a test says otherwise.
-pub const FEATURES: [&str; 8] = [
+pub const FEATURES: [&str; 9] = [
     "blobs",
     "guest.renew_entropy",
     crate::client::SNAPSHOT_CLOCK.feature,
+    crate::client::LAYERS.feature,
     "instances.metadata",
     crate::client::OWNER,
     "plugins.resolve",
@@ -212,6 +213,8 @@ pub struct Seen {
 #[derive(Default)]
 struct State {
     features: Vec<String>,
+    /// `layering` of the snapshots it builds.
+    layering: Option<Value>,
     backend: &'static str,
     scripts: Vec<(String, Reply, bool)>,
     /// Each blob and when it last changed (an upload, a `HEAD`), on the runtime's clock.
@@ -273,6 +276,7 @@ impl FakeEngine {
         let state = Arc::new(Mutex::new(State {
             guests: guests.path().to_path_buf(),
             features: FEATURES.map(String::from).to_vec(),
+            layering: None,
             backend: "firecracker",
             boot_log: "[12:00:00 INFO]: Starting minecraft server\n[12:00:02 INFO]: Done (2.0s)! For help, type \"help\"\n".into(),
             ..State::default()
@@ -340,6 +344,11 @@ impl FakeEngine {
 
     pub fn set_features(&self, f: &[&str]) {
         self.st().features = f.iter().map(|s| (*s).to_owned()).collect();
+    }
+
+    /// How the plugins get into the snapshots it builds from now on.
+    pub fn set_layering(&self, layering: Value) {
+        self.st().layering = Some(layering);
     }
 
     /// Its backend and features.
@@ -1092,6 +1101,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
         v["created_at"] = json!(rfc3339(s.now()));
         if own_jar {
             v["guest"]["server"]["build"] = json!(0);
+        }
+        if let Some(l) = &s.layering {
+            v["layering"] = l.clone();
         }
         s.snapshots.push(v.clone());
         s.refs.insert(id.clone(), digests);

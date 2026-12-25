@@ -8,8 +8,8 @@
 //! - **Errors are the engine's** (`{"error": {...}}`), put in `propel` terms with a hint for their
 //!   code ([`crate::engine::from_engine`], [`crate::engine::remedy`]).
 //! - **Features gate what isn't everywhere** ([`Client::require`], [`Client::has`]): each [`Need`]
-//!   (local inputs, `--meta`, `--replay-random`, `--snapshot-clock`; [`FLAG_NEEDS`] those only a
-//!   flag needs, for `--doctor`), and `snapshots.wait_capacity` for a build that waits for room
+//!   (local inputs, `--meta`, `--replay-random`, `--snapshot-clock`, `--no-layers`; [`FLAG_NEEDS`]
+//!   those only a flag needs, for `--doctor`), and `snapshots.wait_capacity` for a build that waits for room
 //!   itself. They come from `connect --json`, else `GET /v1/health`.
 //! - **A build's keepalives are not progress:** the engine repeats the latest phase without `msg`
 //!   every 2 s; [`Client::build`] passes on only events with a `msg`.
@@ -90,8 +90,14 @@ pub const SNAPSHOT_CLOCK: Need = Need {
     what: "--snapshot-clock",
     not_on_gvisor: true,
 };
+/// `--no-layers`: `snapshot.layers` in a recipe, and `layering` in a snapshot.
+pub const LAYERS: Need = Need {
+    feature: "snapshots.layers",
+    what: "--no-layers",
+    not_on_gvisor: true,
+};
 /// What only a flag needs (`--doctor` warns about each one missing that an update can bring).
-pub const FLAG_NEEDS: [Need; 3] = [META, REPLAY_RANDOM, SNAPSHOT_CLOCK];
+pub const FLAG_NEEDS: [Need; 4] = [META, REPLAY_RANDOM, SNAPSHOT_CLOCK, LAYERS];
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
 /// `owner` on `POST /v1/instances` ([`crate::api::CreateInstanceRequest::owner`]).

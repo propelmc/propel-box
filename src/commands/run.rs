@@ -30,6 +30,11 @@
 //! doesn't share: said when it is built ([`Built::auto_no_join`]) and when the other one is
 //! ([`Built::without_join`]).
 //!
+//! **How a new snapshot got its plugins** is a line too ([`how_built`]): that only the changed ones were
+//! loaded, or why the server started with all of them. `--json` has the runtime's own `layering` in
+//! `snapshot`. `--no-layers` has it start with all ([`crate::client::LAYERS`]; 13 on a runtime without
+//! that). The snapshot goes by the same name then, as it is the same server.
+//!
 //! **A plugin failure** shows the log from the first failing line on, without what every server
 //! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
 //! when the log looks like the plugin wanted the network ([`logscan::wanted_network`]).
@@ -100,6 +105,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod how_built;
 
 /// Log lines shown under a failure.
 const TAIL: usize = 15;
@@ -224,6 +231,7 @@ impl Plan {
             bake,
             players,
             no_cache: s.no_cache,
+            no_layers: s.no_layers,
         };
         let project = dir.map(|d| project::find(&d, &mut layers, ctx.os)).transpose()?;
         Ok(Plan {
@@ -338,6 +346,7 @@ impl<'c> Session<'c> {
             (self.plan.meta.is_some(), crate::client::META),
             (self.plan.replay_random, crate::client::REPLAY_RANDOM),
             (self.plan.snapshot_clock, crate::client::SNAPSHOT_CLOCK),
+            (self.plan.layers.no_layers, crate::client::LAYERS),
         ] {
             if wanted {
                 client.require(need)?;
@@ -489,6 +498,30 @@ impl<'c> Session<'c> {
         ui.info("Server", &line);
     }
 
+    /// How the plugins got into the new snapshot ([`how_built`]).
+    fn show_how_built(&self, ui: &mut Ui, layering: &Value) {
+        let verbose = self.out.verbose > 0;
+        // `--bake` asks for a start, and a saved server has the `help.yml` that a server reads only then.
+        let expected = [
+            (self.plan.layers.bake == Some(true)).then_some("needs_bake"),
+            self.plan.from.as_ref().map(|_| "server_files"),
+        ];
+        let expected: Vec<&str> = expected.into_iter().flatten().collect();
+        let line = how_built::line(layering, &expected).unwrap_or_default();
+        if !line.is_empty() {
+            ui.status(&line);
+        }
+        for d in how_built::differs(layering, verbose) {
+            ui.status(&format!(
+                "A server built as a whole (--no-layers) may differ: {d}"
+            ));
+        }
+        let detail = layering["detail"].as_str().unwrap_or_default();
+        if verbose && !line.ends_with(detail) {
+            detail.lines().for_each(|l| ui.detail(l));
+        }
+    }
+
     /// Uploads the host inputs of `self.built` the runtime doesn't have.
     fn upload(&self, ui: &mut Ui) -> Result<()> {
         let inputs = &self.built.as_ref().expect("built").inputs;
@@ -556,6 +589,9 @@ impl<'c> Session<'c> {
         self.summary["snapshot"] = json!({
             "id": snap.id, "name": snap.name, "cached": snap.cached, "created_at": snap.created_at,
         });
+        if let Some(l) = &snap.layering {
+            self.summary["snapshot"]["layering"] = l.clone();
+        }
         let g = &snap.guest.server;
         if !g.kind.is_empty() {
             self.summary["server"]["type"] = json!(g.kind);
@@ -567,6 +603,9 @@ impl<'c> Session<'c> {
             self.summary["server"]["vcpus"] = json!(snap.fingerprint.vcpus);
         }
         self.show_server(ui, &snap);
+        if let Some(l) = snap.layering.as_ref().filter(|_| !snap.cached) {
+            self.show_how_built(ui, l);
+        }
         self.snapshot = Some(snap);
         Ok(Took {
             waited,
@@ -838,7 +877,9 @@ fn build_snapshot(
             if let Some(why) = msg.strip_prefix(AGAIN) {
                 *again = Some(format!("Building again: {why}"));
             }
-            sp.substatus(&format!("{phase}: {msg}"));
+            if !how_built::TOLD_LATER.iter().any(|t| msg.starts_with(t)) {
+                sp.substatus(&format!("{phase}: {msg}"));
+            }
         });
         let e = match r {
             Err(e) if !native && e.code == code::CAPACITY_EXHAUSTED => e,

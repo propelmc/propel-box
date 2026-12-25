@@ -226,6 +226,8 @@ pub struct Layers {
     /// Whether anything will log in (a `-- <COMMAND>`, or interactive): else no warmup join.
     pub players: bool,
     pub no_cache: bool,
+    /// Every plugin starts with the server.
+    pub no_layers: bool,
 }
 
 /// The recipe to build, and what it needs.
@@ -969,7 +971,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         }
     }
 
-    let toml = write(&t)?;
+    let mut toml = write(&t)?;
     let label = label(&server_type, &t);
     let what = base_name.unwrap_or_else(|| server_type.replace(['@', '#', '+'], "-"));
     let cached_name = |toml: &str| {
@@ -986,6 +988,12 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         let without = joinless.as_ref().map(write).transpose()?;
         (cached_name(&toml), without.as_deref().map(cached_name))
     };
+    // After the names: it says how to build, not what. So the runtime takes the snapshot that is there, unless
+    // plugins were loaded late into it, and what it builds now is any later run's too.
+    if l.no_layers {
+        table(&mut t, "snapshot")?.insert("layers".into(), Value::Boolean(false));
+        toml = write(&t)?;
+    }
     Ok(Built {
         toml,
         kept,

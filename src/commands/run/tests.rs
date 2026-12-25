@@ -1990,3 +1990,102 @@ fn retention_skips_a_runtime_that_is_down() {
     assert_eq!(code, 13);
     assert_eq!(t.engine.seen_of("GET /v1/snapshots").len(), 1);
 }
+
+#[test]
+fn how_a_new_snapshot_got_its_plugins() {
+    let t = TestEnv::new();
+    let layered =
+        json!({"used": true, "base": "snp_01", "late": ["Shop"], "problems": ["Shop is late", "so"]});
+    t.engine.set_layering(layered.clone());
+    let only = "Only Shop was loaded anew, into a snapshot of the rest";
+    let differs = "A server built as a whole (--no-layers) may differ: Shop is late";
+    let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(only) && err.contains(&format!("{differs} (and 1 more: -v)")),
+        "{err}"
+    );
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["snapshot"]["layering"], layered, "as the runtime has it");
+    // From the cache there is nothing to say of it.
+    let (_, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    assert!(
+        err.contains("cache hit") && !err.contains(only) && !err.contains(differs),
+        "{err}"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["snapshot"]["layering"],
+        layered
+    );
+
+    // The runtime's own words only with -v, and a sentence once.
+    let why = "base snp_01 can't be used: gone";
+    t.engine
+        .set_layering(json!({"used": false, "reason": "base_failed", "detail": why}));
+    let fresh = |more: &[&str]| {
+        t.run(&[&args(&["--exec", "list", "--no-cache"])[..], more].concat())
+            .2
+    };
+    let err = fresh(&[]);
+    assert!(
+        err.contains("Built as a whole: the snapshot") && !err.contains(why),
+        "{err}"
+    );
+    assert!(fresh(&["-v"]).contains(why));
+    t.engine
+        .set_layering(json!({"used": false, "reason": "needs_start", "detail": "Shop: it starts early"}));
+    assert_eq!(fresh(&["-v"]).matches("Shop: it starts early").count(), 1);
+    t.engine
+        .set_layering(json!({"used": false, "reason": "needs_bake", "detail": "asks for a start"}));
+    assert!(fresh(&[]).contains("Built as a whole: asks for a start"));
+    assert!(!fresh(&["--bake"]).contains("Built as a whole"));
+}
+
+#[test]
+fn what_the_answer_says_of_the_plugins_is_no_progress() {
+    let t = TestEnv::new();
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&[
+            r#"{"event":"progress","phase":"resolve","msg":"whole build: there is no base"}"#,
+            r#"{"event":"progress","phase":"boot","msg":"late plugins: Shop is late"}"#,
+            r#"{"event":"progress","phase":"boot","msg":"booting"}"#,
+            r#"{"event":"result","snapshot":{"id":"snp_1","eligible":true}}"#,
+        ]),
+    );
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(
+        err.contains("boot: booting") && !err.contains("no base") && !err.contains("is late"),
+        "{err}"
+    );
+}
+
+#[test]
+fn no_layers_is_the_same_server_built_as_a_whole() {
+    let t = TestEnv::new();
+    let (code, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--no-layers", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["snapshot"].get("layering").is_none(),
+        "none of the runtime's: {out}"
+    );
+    let (_, _, err) = t.run(&["start", "paper@1.21.4", "--eula"]);
+    assert!(err.contains("cache hit"), "whoever asks next has it, too: {err}");
+    let posts = t.engine.seen_of("POST /v1/snapshots");
+    let layers = |i: usize| {
+        let recipe: toml::Table = posts[i].body["recipe"].as_str().unwrap().parse().unwrap();
+        recipe.get("snapshot").and_then(|s| s.get("layers")?.as_bool())
+    };
+    assert_eq!((layers(0), layers(1)), (Some(false), None));
+
+    // A runtime that can't: 13, before anything is built.
+    t.set_features(&features_without(client::LAYERS.feature));
+    let (code, _, err) = t.run(&["start", "paper@1.21.4", "--eula", "--no-layers"]);
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        err.contains("can't take --no-layers") && err.contains("propel update"),
+        "{err}"
+    );
+    assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), posts.len());
+}

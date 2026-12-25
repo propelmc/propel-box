@@ -325,7 +325,7 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             v["checks"][2]["summary"],
-            "This runtime can't take --meta, --replay-random or --snapshot-clock"
+            "This runtime can't take --meta, --replay-random, --snapshot-clock or --no-layers"
         );
         t.engine.set_features(&["blobs", "instances.metadata"]);
         let (code, out, _) = t.run(&["--doctor", "--json"]);
@@ -333,7 +333,7 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             v["checks"][2]["summary"],
-            "This runtime can't take --replay-random or --snapshot-clock"
+            "This runtime can't take --replay-random, --snapshot-clock or --no-layers"
         );
         // What gVisor can't have is nothing an update mends.
         t.set_backend("gvisor");
