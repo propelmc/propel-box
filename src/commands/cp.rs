@@ -490,15 +490,13 @@ impl Guest<'_> {
                     "Copying needs a box with debug_exec, and this one was built with 'debug_exec = false'",
                 )
                 .with_hint("Take that out of [snapshot] in its recipe, and start the box again"),
-                // No --expect that timed out: the box didn't do its part.
                 code::TIMEOUT => Error::new(
                     code::TIMEOUT,
                     format!(
                         "The box couldn't {what} within {}",
                         units::human_duration(timeout)
                     ),
-                )
-                .exit_as(exit::ENGINE),
+                ),
                 _ => e,
             })
     }

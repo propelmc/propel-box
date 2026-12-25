@@ -14,13 +14,16 @@ propel run paper@1.21.4 --eula --plugin build/libs/MyPlugin.jar \
 propel run purpur@1.21.4 --eula --plugin build/libs/MyPlugin.jar -- npm test
 
 # One to poke at: join it, then stop it.
-propel box start paper@1.21.4 --eula --label dev
-propel box exec dev "list" --expect "players online"
-propel box stop dev
+propel box start paper@1.21.4 --eula --name lab
+propel box exec lab "list"
+propel box stop lab
 ```
 
 The first run builds a snapshot of the server, and every later run with the same inputs restores
 it. Plugins load and run `onEnable()` once, while the snapshot is built, not on each restore.
+Each run prints which server it is, its memory and CPUs, and how old the snapshot is. A version
+without a build number (`paper@1.21.4`) is its newest build at each run, so a new build of the server
+makes a new snapshot; `paper@1.21.4#232` stays on that one.
 
 - **Randomness:** each restore gets fresh random numbers by default (the runtime renews the
   kernel's and the JVM's random state), but anything drawn before the snapshot (in `onEnable()`,
@@ -41,12 +44,13 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
   `propel box reset`). The server is then behind by the snapshot's age, and what needs the right
   time goes wrong: dates in logs and data, tokens, HTTPS to a site whose certificate is newer than
   the snapshot, and so possibly online-mode logins. Use it for checks of time in the game, not for
-  ones that talk to other services. It needs Propel's Firecracker backend (gVisor servers have the
-  host's clock), and it is no recipe setting: it changes the restore, not the snapshot.
+  ones that talk to other services. It isn't possible on gVisor (a machine without KVM), whose servers
+  have the host's clock, and it is no recipe setting: it changes the restore, not the snapshot.
 - **`propel dev` or `propel box`:** iterating on a plugin, with live reload, is `propel dev`;
   repeatable runs, CI and repros are `propel box`. For a box on the world of a session, end the
-  session and pass `--world .propel/dev-world/world` (the last part is the world's name; with
-  `--mode native` it is in `.propel/native/dev-world/`).
+  session, then name the same server version and the world:
+  `propel box start paper@1.21.4 --eula --world .propel/dev-world/world` (the last part is the world's
+  name; with `--mode native` it is in `.propel/native/dev-world/`). The plugins' data isn't in it.
 - **Room:** a build takes about twice the server's memory, or about once and more time when no
   more is free. A running server takes about twice its memory too (its snapshot in memory, plus
   all the server itself may come to write; servers on one snapshot share the first half). So
@@ -72,29 +76,42 @@ it. Plugins load and run `onEnable()` once, while the snapshot is built, not on 
 | `--recipe PATH` | start from a `propel.toml` (a `SERVER` replaces its `[server]`) |
 | `--eula` | accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) (never implied) |
 | `--plugin PATH` | a jar, a directory of jars, or `modrinth:<project>@<version>` (repeatable) |
-| `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable) |
+| `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable). It takes the place of one that the recipe puts there |
 | `--prop KEY=VALUE` | a `server.properties` entry (repeatable) |
 | `--world PATH` | a world directory, or a `.zip`, `.tar`, `.tar.gz` of one |
 | `--mem SIZE` | the server's memory (`2G`, `3072M`) |
 | `--meta JSON` | metadata the server's plugins can read |
-| `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them |
+| `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them. The answers go to stdout, or with `--expect` the line that matched; with a `COMMAND`, which owns stdout, only the latter. Only an `--expect` makes it a check: the server doesn't say whether a command worked |
 | `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID` and `PROPEL_API_ENDPOINT` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports). The endpoint is Propel's API: `unix:PATH`, a socket that needs no token, on macOS and Linux, or `http://HOST:PORT` (Windows, or a runtime elsewhere), and only then `PROPEL_API_TOKEN_FILE` is set |
 | `--bake` / `--no-bake` | force or skip the bake boot (default: skipped when every plugin is a local jar that downloads nothing) |
 | `--no-cache` | build a fresh snapshot, and remove it afterwards |
 | `--keep-on-fail` | leave a failed server (and its snapshot) for a look |
-| `--label NAME` | the server's name |
+| `--name NAME` | the box's name (default: `box-` and something random) |
 | `--wait-capacity DUR` | how long to wait for room to build the snapshot, and again to start the server (default `60s`; `0` fails at once) |
 | `--allow-plugin-errors` | go on when a plugin fails to load or enable |
 | `--replay-random` | keep the snapshot's random state, so every restore draws the same numbers (see **Randomness**) |
 | `--snapshot-clock` | let the server's clock go on from when the snapshot was built, not from now (see **The clock**) |
-| `--json` | one JSON object on stdout (on stderr when a `COMMAND` owns stdout) |
+| `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr. How far it is goes to stderr (not with `-q`). An option that doesn't exist has no report, only the error |
 
-With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. The server is
-always removed at the end, also after an error or Ctrl-C.
+With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. That needs a
+terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants something to check.
+The server is always removed at the end, also after an error or Ctrl-C.
 
-**Exit codes:** `0` passed; a `COMMAND`'s own; `10` an `--expect` didn't match; `11` the server
-didn't build, boot or restore; `12` a plugin failed to load or enable; `13` Propel's runtime is
-unavailable or full; `14` a configuration, argument or EULA problem; `130`/`143` interrupted.
+**Exit codes:** `0` passed, or you ended the log with Ctrl-C; a `COMMAND`'s own; `10` an `--expect`
+didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable;
+`13` Propel's runtime is unavailable or full; `14` a configuration, argument or EULA problem;
+`130`/`143` interrupted before the end.
+
+## Options of every command
+
+They go before or after the command: `propel box --json ls` is `propel box ls --json`.
+
+| | |
+|---|---|
+| `--json` | one JSON object on one line. A failed command prints `{"error": {"code", "message", "hint", …}}` on the last line of stderr instead (`run` its report). When `stop --all` or `prune` can't do all of it, the error's `details` have what was done and what `failed` |
+| `-q`, `-v` | print only results, warnings and errors; say more |
+| `--host URL` | the Propel runtime to use: `unix:PATH` or `http://HOST:PORT` (with its token in `PROPEL_API_TOKEN`), instead of `PROPEL_HOST` or this machine's |
+| `-h`, `--version` | the help; the version |
 
 ## Extra ports
 
@@ -109,8 +126,7 @@ ports = [8110]
 On this machine each gets a port Propel picks, so several boxes of one recipe can run at once.
 Where it is:
 
-- **To read:** `run` (following the log) and `start` print it under the address to join
-  (`Port 8110  127.0.0.1:25601`), and `propel box ls` lists it (`8110=127.0.0.1:25601`).
+- **To read:** `run` and `start` print it (`Port 8110  127.0.0.1:25601`), and `propel box ls` lists it (`8110=127.0.0.1:25601`).
 - **With `--json`** (`run`, `start`, `ls`, `reset`): `"ports": {"8110": "127.0.0.1:25601"}` next to
   the box's `address`; `{}` without extra ports.
 - **In a `-- COMMAND`:** `PROPEL_PORT_8110=25601`, on the host `PROPEL_SERVER_HOST` names.
@@ -134,7 +150,7 @@ propel box cp lab:world ./world
 
 # What a plugin wrote, as the start of another box.
 propel box cp lab:plugins/MyPlugin ./seed
-propel box start paper@1.21.4 --eula --label next --world ./world --file plugins/MyPlugin=./seed
+propel box start paper@1.21.4 --eula --name next --world ./world --file plugins/MyPlugin=./seed
 ```
 
 - **Where it goes** is `docker cp`'s: into `DEST` under its own name when `DEST` is a folder or ends
@@ -157,18 +173,23 @@ propel box start paper@1.21.4 --eula --label next --world ./world --file plugins
   unpacked takes the machine's memory.
 - **`--json`** prints `{box, from, to, files, bytes, warnings}`, `to` being where it is now.
 - **Exit codes:** 14 for a wrong argument, a `SRC` that isn't there, or something in the box that
-  refused the files; 13 for a step that took too long.
+  refused the files; 10 for a step that took too long.
 - It needs `debug_exec`, which is on unless the recipe's `[snapshot]` turns it off.
 
 ## Other commands
 
-- `propel box start …`: the same options as `run`; leaves the server running and prints its name
-  and address.
-- `propel box exec BOX CMD [--expect RE] [--timeout DUR]`, `reset BOX`, `stop BOX | --all`.
+- `propel box start …`: the server options of `run` (no `--exec`, no `COMMAND`); leaves the server
+  running and prints its name and address. While it builds the snapshot, a player joins once, so that
+  your first join is quick. A `run` with only `--exec` leaves that out when the server has a plugin, a
+  file or a world of its own, so the first `start` after it builds again.
+- `propel box exec BOX CMD [--expect RE] [--timeout DUR]`: a console command. Prints its answer, or with
+  `--expect` the line that matched (exit 10 if none does).
+- `propel box reset BOX`, `propel box stop BOX | --all`.
 - `propel box cp SRC DEST`: see [Copying files](#copying-files).
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.
-- `propel box ls`: boxes (exited ones too) and cached snapshots, with the disk each takes and
+- `propel box ls`: boxes (exited ones too), what else runs in the runtime and takes room (a session of
+  `propel dev`, say), and cached snapshots, with the disk each takes and
   whether it is `ready`, `in use`, `not here` (built for the other backend or by a newer Propel,
   or the host's fingerprint isn't known yet; it may come back) or `unusable` (it can't be
   restored any more).

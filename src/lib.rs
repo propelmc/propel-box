@@ -5,10 +5,10 @@
 //! in-process against a fake runtime (`testkit.rs`). `main.rs` installs the signal handlers and
 //! exits with what [`run`] returns.
 //!
-//! Exit codes (`error.rs`): 0 success; a `-- <COMMAND>`'s own; 1 internal; 10 an `--expect`
-//! didn't match; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime
-//! is unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped by
-//! SIGINT/SIGTERM.
+//! Exit codes (`error.rs`): 0 success, or Ctrl-C while following a log; a `-- <COMMAND>`'s own;
+//! 1 internal; 10 an `--expect` didn't match; 11 the server didn't build, boot or restore; 12 a
+//! plugin failed; 13 the runtime is unavailable or full; 14 a configuration, argument or EULA
+//! problem; 130/143 stopped by SIGINT/SIGTERM.
 
 pub mod api;
 pub mod cli;
@@ -41,7 +41,10 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
     let style = ctx.style();
     // Help and the version go to stdout: colored only when it is a terminal.
     let stdout_color = ctx.stdout_color();
-    let mut cmd = Cli::command().styles(ui::clap_styles());
+    // `run --version` prints what `--version` does, not `propel-box-run …`.
+    let mut cmd = Cli::command()
+        .styles(ui::clap_styles())
+        .mut_subcommands(|c| c.display_name("propel-box"));
     if ctx.env.non_empty("PROPEL_BIN").is_some() {
         cmd = cmd.bin_name("propel box");
     }
@@ -67,13 +70,15 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
                     ui::write(&ctx.stdout, &render(stdout_color));
                     exit::PASS
                 }
-                // `--json` asked for errors as JSON: clap's first line, as `invalid_argument`.
-                _ if json => {
-                    let text = render(false);
-                    let first = text.lines().next().unwrap_or("").trim();
-                    let msg = first.strip_prefix("error: ").unwrap_or(first);
-                    let err = Error::invalid(msg).with_hint("Run 'propel box --help' for the options");
-                    ui::print_error(&ctx.stderr, style, true, &err);
+                _ if json || renamed(&e).is_some() => {
+                    let err = renamed(&e).unwrap_or_else(|| {
+                        // clap's first line.
+                        let text = render(false);
+                        let first = text.lines().next().unwrap_or("").trim();
+                        Error::invalid(first.strip_prefix("error: ").unwrap_or(first))
+                            .with_hint("Run 'propel box --help' for the options")
+                    });
+                    ui::print_error(&ctx.stderr, style, json, &err);
                     err.exit_code()
                 }
                 _ => {
@@ -90,6 +95,13 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
             return exit::CONFIG;
         }
     };
+    // `--host` is `PROPEL_HOST`, here and for a `-- <COMMAND>`.
+    let hosted = cli.host.as_ref().map(|h| {
+        let mut ctx = ctx.clone();
+        ctx.env.set("PROPEL_HOST", h);
+        ctx
+    });
+    let ctx = hosted.as_ref().unwrap_or(ctx);
     let verbose = ctx
         .env
         .non_empty("PROPEL_VERBOSE")
@@ -106,6 +118,11 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
         commands::doctor::run(&out)
     } else {
         match &cli.command {
+            // It has no JSON, so it says that rather than print text.
+            None if out.json => {
+                Err(Error::invalid("--json needs a command")
+                    .with_hint("'propel box --help' lists the commands"))
+            }
             None => {
                 let help = cmd.render_help();
                 ui::write(
@@ -132,6 +149,19 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
     match result {
         Ok(code) => code,
         Err(e) => report(&out, &e),
+    }
+}
+
+/// What a wrong option of the command line is called now, if it was one until 0.3.1.
+fn renamed(e: &clap::Error) -> Option<Error> {
+    use clap::error::{ContextKind, ContextValue};
+    let Some(ContextValue::String(old)) = e.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    match old.as_str() {
+        "--label" => Some(Error::invalid("--label is now --name")),
+        "-V" => Some(Error::invalid("-V is now --version")),
+        _ => None,
     }
 }
 
@@ -167,6 +197,64 @@ mod tests {
         let (code, _, err) = t.run(&["frobnicate"]);
         assert_eq!(code, 14);
         assert!(err.contains("frobnicate"));
+    }
+
+    #[test]
+    fn common_options_go_before_and_after_the_command() {
+        let t = TestEnv::new();
+        let version = format!("propel-box {}\n", env!("CARGO_PKG_VERSION"));
+        let hello = |args: &[&str]| {
+            let (code, out, _) = t.run(args);
+            assert_eq!(code, 0, "{args:?}");
+            out
+        };
+        assert_eq!(hello(&["--version"]), version);
+        assert_eq!(hello(&["run", "--version"]), version);
+        assert!(hello(&["help"]).contains("Usage: propel-box"));
+        assert_eq!(hello(&["help", "run"]), hello(&["run", "--help"]));
+        // What has another name now.
+        for (args, now) in [
+            (&["-V"][..], "-V is now --version"),
+            (&["run", "-V"], "-V is now --version"),
+            (&["start", "paper@1", "--label", "lab"], "--label is now --name"),
+            (&["run", "paper@1", "--label=lab"], "--label is now --name"),
+        ] {
+            let (code, _, err) = t.run(args);
+            assert_eq!((code, err), (14, format!("\n  ✗  {now}\n\n")), "{args:?}");
+            let (code, _, err) = t.run(&[args, &["--json"]].concat());
+            let v: serde_json::Value = serde_json::from_str(&err).unwrap();
+            assert_eq!((code, v["error"]["message"].as_str()), (14, Some(now)));
+        }
+        assert_eq!(hello(&["--json", "ls"]), hello(&["ls", "--json"]));
+        assert_eq!(t.run(&["-q", "ls"]).2, "");
+        assert_eq!(t.run(&["ls", "-q", "-v"]).2, "");
+
+        // --host is PROPEL_HOST, and counts more than it.
+        let mut ctx = t.ctx();
+        ctx.env.set("PROPEL_API_TOKEN", crate::testkit::TOKEN);
+        ctx.env.set("PROPEL_HOST", "http://127.0.0.1:1");
+        let url = t.engine.url();
+        for args in [["--host", &url, "ls"], ["ls", "--host", &url]] {
+            let (code, _, err) = t.run_with(&ctx, &args);
+            assert_eq!(code, 0, "{err}");
+        }
+        assert_eq!(
+            t.run_with(&ctx, &["ls"]).0,
+            13,
+            "nothing answers at the variable's"
+        );
+        let (code, _, err) = t.run(&["--host", "gopher://x", "ls"]);
+        assert_eq!(code, 14);
+        assert!(err.contains("gopher://x") && err.contains("--host"), "{err}");
+    }
+
+    #[test]
+    fn json_without_a_command_is_refused() {
+        let t = TestEnv::new();
+        let (code, out, err) = t.run(&["--json"]);
+        assert_eq!((code, out.as_str()), (14, ""), "never text instead");
+        let v: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_argument");
     }
 
     #[test]
@@ -224,5 +312,12 @@ mod tests {
         let (code, _, err) = t.run_with(&ctx, &["ls"]);
         assert_eq!(code, 0);
         assert_eq!(err, "");
+        // Empty and 0 are off.
+        for off in ["", "0"] {
+            for v in ["PROPEL_QUIET", "PROPEL_VERBOSE", "PROPEL_JSON"] {
+                ctx.env.set(v, off);
+            }
+            assert!(t.run_with(&ctx, &["ls"]).2.contains("No boxes are running"));
+        }
     }
 }

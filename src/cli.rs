@@ -7,9 +7,10 @@
 //! usage error. clap keeps each repeated option's values apart, so [`steps`] pairs them by their
 //! positions on the command line ([`clap::ArgMatches::indices_of`]).
 //!
-//! Global flags follow the front door's conventions: `--json` (also `PROPEL_JSON=1`), `-q`
-//! (`PROPEL_QUIET=1`), `-v` (`PROPEL_VERBOSE=<n>`), and `propel box --doctor [--json]` for
-//! `propel doctor`'s module checks.
+//! The options every Propel tool takes, before and after the command: `--json` (also
+//! `PROPEL_JSON=1`), `-q` (`PROPEL_QUIET=1`), `-v` (`PROPEL_VERBOSE=<n>`), `--host` (`PROPEL_HOST`),
+//! `--help` and `--version`. Only `-q`, `-v`, `-h` and `-f` (`logs --follow`) have a short form.
+//! `propel box --doctor [--json]` is for `propel doctor`'s module checks.
 
 use crate::error::{Error, Result};
 use crate::units;
@@ -45,6 +46,11 @@ used in the last 10 minutes. The budget counts box snapshots' own disk; once som
 runtime also sweeps the server images and uploads nothing uses any more, except what changed in
 the last 10 minutes (an older runtime, without that grace, leaves them to 'propel box prune').";
 
+/// `exec --help`'s note.
+pub const EXEC_NOTE: &str = "\
+The server doesn't say whether a command worked, so one it doesn't know passes too. --expect makes
+it a check: exit 10 when no line of the answer matches.";
+
 /// `cp --help`'s notes.
 pub const CP_NOTES: &str = "\
 Examples:
@@ -52,7 +58,7 @@ Examples:
   propel box cp lab:plugins/MyPlugin ./out
   propel box cp build/config/. lab:plugins/MyPlugin
 
-One side is BOX:PATH: a box's name (--label) or id, and a path in its server directory. A DEST that
+One side is BOX:PATH: a box's name (--name) or id, and a path in its server directory. A DEST that
 is a folder, or ends in '/', gets SRC under its own name; else DEST is the new name. 'SRC/.' copies
 what is in a folder. Missing folders are made, and files that are there are replaced.
 A path here with a ':' in it needs a '/' before that: './a:b'.
@@ -71,8 +77,9 @@ starting meanwhile uploads again what it lost.";
 #[command(
     name = "propel-box",
     version,
+    propagate_version = true,
+    disable_version_flag = true,
     about = "Disposable Minecraft servers for tests and quick checks, restored in a blink",
-    disable_help_subcommand = true,
     arg_required_else_help = false
 )]
 pub struct Cli {
@@ -80,14 +87,20 @@ pub struct Cli {
     #[arg(long, global = false)]
     pub doctor: bool,
     /// Print one JSON object (stdout) instead of the human view
-    #[arg(long, global = true)]
+    #[arg(long, global = true, display_order = 900)]
     pub json: bool,
-    /// Print only errors and results
-    #[arg(short, long, global = true)]
+    /// Print only results, warnings and errors
+    #[arg(short, long, global = true, display_order = 901)]
     pub quiet: bool,
     /// Say more (repeat for more)
-    #[arg(short, long, global = true, action = ArgAction::Count)]
+    #[arg(short, long, global = true, display_order = 902, action = ArgAction::Count)]
     pub verbose: u8,
+    /// The Propel runtime to use [default: $PROPEL_HOST]
+    #[arg(long, global = true, display_order = 903, value_name = "URL")]
+    pub host: Option<String>,
+    /// Print the version
+    #[arg(long, global = true, display_order = 904, action = ArgAction::Version)]
+    version: Option<bool>,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -100,7 +113,8 @@ pub enum Command {
     /// Start a server and leave it running (stop it with 'propel box stop')
     #[command(after_help = RUN_NOTES)]
     Start(StartArgs),
-    /// Send a console command to a running box
+    /// Send a console command to a running box and print its answer
+    #[command(after_help = EXEC_NOTE)]
     Exec(ExecArgs),
     /// Put a running box back to its snapshot (a fresh server in a blink)
     Reset(TargetArgs),
@@ -162,7 +176,7 @@ pub struct ServerArgs {
     pub keep_on_fail: bool,
     /// The box's name (default: box-<random>)
     #[arg(long, value_name = "NAME")]
-    pub label: Option<String>,
+    pub name: Option<String>,
     /// How long to wait for room to build the snapshot, and again to start the server (0: fail at once)
     #[arg(long, value_name = "DURATION", default_value = "60s")]
     pub wait_capacity: String,
@@ -181,7 +195,7 @@ pub struct ServerArgs {
 pub struct RunArgs {
     #[command(flatten)]
     pub server: ServerArgs,
-    /// A console command to run, in order (repeatable)
+    /// A console command to run, in order; only an --expect makes it a check (repeatable)
     #[arg(long = "exec", value_name = "COMMAND")]
     pub exec: Vec<String>,
     /// A regex the output of the --exec before it must match
@@ -203,14 +217,14 @@ pub struct StartArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct TargetArgs {
-    /// The box: its name (--label) or id
+    /// The box: its name (--name) or id
     #[arg(value_name = "BOX")]
     pub target: String,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct ExecArgs {
-    /// The box: its name (--label) or id
+    /// The box: its name (--name) or id
     #[arg(value_name = "BOX")]
     pub target: String,
     /// The console command
@@ -226,7 +240,7 @@ pub struct ExecArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct LogsArgs {
-    /// The box: its name (--label) or id
+    /// The box: its name (--name) or id
     #[arg(value_name = "BOX")]
     pub target: String,
     /// Keep printing new lines until Ctrl-C
@@ -242,7 +256,7 @@ pub struct LogsArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct StopArgs {
-    /// The box: its name (--label) or id
+    /// The box: its name (--name) or id
     #[arg(value_name = "BOX", required_unless_present = "all")]
     pub target: Option<String>,
     /// Every box

@@ -151,6 +151,14 @@ pub struct Guest {
     pub server: GuestServer,
 }
 
+/// What a snapshot's servers have (the sizes Propel Box reads of its `fingerprint`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Fingerprint {
+    pub memory_mib: u64,
+    pub vcpus: u32,
+}
+
 /// A Snapshot (the manifest's fields flattened, plus the API's view).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -165,6 +173,7 @@ pub struct Snapshot {
     pub expires_at: Option<String>,
     pub max_age_s: Option<u64>,
     pub guest: Guest,
+    pub fingerprint: Fingerprint,
     pub eligible: bool,
     pub ineligible_reasons: Vec<IneligibleReason>,
     pub cached: bool,
@@ -181,6 +190,22 @@ impl Snapshot {
     /// What people call it: its name, else its id.
     pub fn handle(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// What it runs, as a recipe names it: `paper@26.3#273`, `fabric@26.3+0.20.1`.
+    pub fn server(&self) -> String {
+        let g = &self.guest.server;
+        let mut s = g.kind.clone();
+        if !g.version.is_empty() {
+            s.push_str(&format!("@{}", g.version));
+        }
+        if let Some(b) = g.build {
+            s.push_str(&format!("#{b}"));
+        }
+        if let Some(l) = &g.loader {
+            s.push_str(&format!("+{l}"));
+        }
+        s
     }
 
     /// Whether a box can restore from it: `ready` (or a listing without a state) and eligible.

@@ -11,7 +11,9 @@
 //!
 //! **`ls`** prints the boxes (exited ones too) and the box snapshots on stdout, each snapshot's
 //! disk ([`Snapshot::disk_bytes`]: its own files, not the hot tier's RAM nor the server images it
-//! shares) and status: `in use`, `ready`, `not here` (may come back) or `unusable` (dead).
+//! shares) and status: `in use`, `ready`, `not here` (may come back) or `unusable` (dead). What
+//! else runs takes room too, so a line on stderr counts it (`others` in `--json`): Propel Box shows
+//! other tools' servers, but touches none ([`others`]).
 //!
 //! **`prune`** removes box snapshots (`DELETE /v1/snapshots/{id}`):
 //!
@@ -21,7 +23,10 @@
 //!   so a rebuild loop keeps its latest N and a server matrix keeps N of each);
 //! - `--all`: every one;
 //! - `NAME…`: just those (by name or id), refusing one that isn't a box snapshot or is in use
-//!   before removing any; a refusal partway still reports what went, then exits with its code.
+//!   before removing any.
+//!
+//! One that can't be removed doesn't keep the others: the error says how many are left, and under
+//! `--json` its `details` have what went and what didn't (`removed`, `failed`).
 //!
 //! A busy store is waited for once ([`Client::remove_snapshot`]): after that the rest are kept
 //! (`store busy`) and the sweep is skipped. Otherwise, except after `NAME…`, the sweep (below)
@@ -56,7 +61,7 @@
 //! sweep frees besides is counted apart: `swept_bytes` in `prune --json` (`freed_bytes` is both)
 //! and `run --json`, and in the one status line.
 
-use super::{Out, is_box};
+use super::{Failures, Out, is_box, is_dev_server};
 use crate::api::{Instance, Snapshot};
 use crate::cli::PruneArgs;
 use crate::client::{Client, PRUNE_GRACE, Removal};
@@ -162,12 +167,9 @@ fn ago(t: Option<&str>, now: i128) -> String {
     }
 }
 
-fn server(s: &Snapshot) -> String {
-    let g = &s.guest.server;
-    match g.build {
-        Some(b) => format!("{} {}#{b}", g.kind, g.version),
-        None => format!("{} {}", g.kind, g.version).trim().to_owned(),
-    }
+/// How long ago `s` was built, by this host's clock.
+pub fn age_here(s: &Snapshot) -> String {
+    ago(s.created_at.as_deref(), host_now())
 }
 
 fn is_box_snapshot(s: &Snapshot) -> bool {
@@ -224,6 +226,12 @@ impl Cache {
         Ok(Cache::new(snaps, instances, date.as_deref()))
     }
 
+    /// The memory of `i`'s snapshot, and so its own, if that is known.
+    fn memory_mib(&self, i: &Instance) -> Option<u64> {
+        let snap = self.snaps.iter().find(|s| s.id == i.snapshot)?;
+        Some(snap.fingerprint.memory_mib).filter(|mib| *mib > 0)
+    }
+
     /// The box snapshots and the instances, exited ones left out: only a live one holds a
     /// snapshot.
     fn of_boxes(client: &Client<'_>) -> Result<Cache> {
@@ -249,19 +257,56 @@ impl Cache {
     }
 }
 
+/// The lines that say which servers run besides the boxes, as they take the same room, and what
+/// ends them.
+fn others(cache: &Cache, others: &[&Instance]) -> Vec<String> {
+    let (dev, rest): (Vec<&Instance>, Vec<&Instance>) = others.iter().partition(|i| is_dev_server(i));
+    let line = |servers: &[&Instance], whose: &str, more: &str| {
+        let n = servers.len();
+        let s = if n == 1 { "" } else { "s" };
+        let mib: u64 = servers.iter().filter_map(|i| cache.memory_mib(i)).sum();
+        let memory = if mib == 0 {
+            String::new()
+        } else {
+            format!(" ({})", units::human_bytes(mib << 20))
+        };
+        (n > 0).then(|| format!("Also running: {n} server{s} of {whose}{memory}{more}"))
+    };
+    let names: Vec<&str> = rest.iter().map(|i| i.handle()).collect();
+    [
+        line(&dev, "'propel dev'", ". Ctrl-C in the session's terminal ends it"),
+        line(
+            &rest,
+            "other tools",
+            &format!(
+                ": {}. Each is stopped by the tool that started it",
+                names.join(", ")
+            ),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// `propel box ls`.
 pub fn ls(out: &Out<'_>) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
-    // Exited boxes too: they are listed.
-    let cache = Cache::list(&client, true, true)?;
+    // Exited boxes too: they are listed. And every snapshot, as one has its servers' memory.
+    let cache = Cache::list(&client, false, true)?;
     let now = cache.now;
-    let boxes: Vec<&Instance> = cache.instances.iter().filter(|i| is_box(i)).collect();
+    let (boxes, mut rest): (Vec<&Instance>, Vec<&Instance>) = cache.instances.iter().partition(|i| is_box(i));
+    rest.retain(|i| i.is_live());
+    let snaps: Vec<&Snapshot> = cache.snaps.iter().filter(|s| is_box_snapshot(s)).collect();
     if out.json {
         out.json_out(&json!({
             "instances": boxes.iter().map(|i| super::instance_json(i)).collect::<Vec<_>>(),
-            "snapshots": cache.snaps.iter().map(|s| json!({
-                "id": s.id, "name": s.name, "server": server(s), "bytes": s.bytes,
+            "others": rest.iter().map(|i| json!({
+                "id": i.id, "name": i.name, "owner": i.owner, "memory_mib": cache.memory_mib(i),
+            })).collect::<Vec<_>>(),
+            "snapshots": snaps.iter().map(|s| json!({
+                "id": s.id, "name": s.name, "server": s.server(), "bytes": s.bytes,
                 "disk_bytes": s.disk_bytes(), "created_at": s.created_at,
                 "last_restored_at": s.last_restored_at, "expires_at": s.expires_at,
                 "eligible": s.eligible, "dead": s.dead(), "in_use": cache.user(s).is_some(),
@@ -302,7 +347,10 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
             out.line(&l);
         }
     }
-    if cache.snaps.is_empty() {
+    for l in others(&cache, &rest) {
+        ui.status(&l);
+    }
+    if snaps.is_empty() {
         ui.status("No box snapshots are cached");
     } else {
         if !boxes.is_empty() {
@@ -313,10 +361,10 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
                 .map(String::from)
                 .to_vec(),
         ];
-        for s in &cache.snaps {
+        for s in &snaps {
             rows.push(vec![
                 s.handle().to_owned(),
-                server(s),
+                s.server(),
                 units::human_bytes(s.disk_bytes()),
                 ago(s.created_at.as_deref(), now),
                 cache.status(s).to_owned(),
@@ -446,15 +494,19 @@ impl Tally {
         self.kept.push(v);
     }
 
-    /// `prune`'s output: `{removed, kept, freed_bytes, swept_bytes, warnings}`, or the warnings
-    /// and a line for people.
+    /// `prune --json`'s object.
+    fn json(&self) -> Value {
+        json!({
+            "removed": self.removed, "kept": self.kept,
+            "freed_bytes": self.disk_bytes + self.swept_bytes, "swept_bytes": self.swept_bytes,
+            "warnings": self.warnings,
+        })
+    }
+
+    /// `prune`'s output: its object, or the warnings and a line for people.
     fn report(&self, out: &Out<'_>, ui: &mut Ui) {
         if out.json {
-            out.json_out(&json!({
-                "removed": self.removed, "kept": self.kept,
-                "freed_bytes": self.disk_bytes + self.swept_bytes, "swept_bytes": self.swept_bytes,
-                "warnings": self.warnings,
-            }));
+            out.json_out(&self.json());
             return;
         }
         for w in &self.warnings {
@@ -462,6 +514,25 @@ impl Tally {
         }
         ui.status(&format!("{}; {} kept", self.line(), self.kept.len()));
         ui.end_view();
+    }
+
+    /// The error of a `prune` that couldn't remove everything it was to.
+    fn failures(&self, out: &Out<'_>, ui: &mut Ui, failed: Failures) -> Result<()> {
+        let what = "box snapshots weren't removed";
+        match failed.into_error(ui, self.removed.len(), what, json!({})) {
+            Some(e) => Err(self.cut_short(out, ui, e)),
+            None => Ok(()),
+        }
+    }
+
+    /// `prune` ended by `e` partway: what went still says so, in the error's `details` where only one
+    /// object may be printed.
+    fn cut_short(&self, out: &Out<'_>, ui: &mut Ui, e: Error) -> Error {
+        if out.json {
+            return e.add_details(self.json());
+        }
+        self.report(out, ui);
+        e
     }
 }
 
@@ -537,25 +608,28 @@ fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
         }
     }
     let mut tally = Tally::default();
+    let mut failed = Failures::default();
     for s in targets {
-        let refusal = match client.remove_snapshot(&s.id, false) {
+        let r = failed
+            .fatal()
+            .map_or_else(|| client.remove_snapshot(&s.id, false), |e| Err(e.clone()));
+        match r {
             Ok(Removal::Removed) => {
                 ui.success(&format!("Removed {}", s.handle()), None);
                 tally.removed(s, Reason::Named);
-                continue;
             }
-            Ok(Removal::Gone) => {
-                tally.kept(s, Some(GONE));
-                continue;
-            }
-            Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => e,
-        };
-        // What went still says so; then the refusal's exit code.
-        tally.report(out, &mut ui);
-        return Err(refusal);
+            Ok(Removal::Gone) => tally.kept(s, Some(GONE)),
+            Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => not_removed(&mut failed, s, e),
+        }
     }
+    tally.failures(out, &mut ui, failed)?;
     tally.report(out, &mut ui);
     Ok(exit::PASS)
+}
+
+fn not_removed(failed: &mut Failures, s: &Snapshot, e: Error) {
+    let what = format!("Couldn't remove {}", s.handle());
+    failed.add(&what, &s.id, s.name.as_deref(), e);
 }
 
 /// The server a box snapshot is of: its name without the trailing `-<tag>`.
@@ -573,6 +647,7 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
     let client = out.connect(&mut ui)?;
     let cache = Cache::of_boxes(&client)?;
     let mut tally = Tally::default();
+    let mut failed = Failures::default();
     // The store stayed busy once: the rest are kept, and the sweep skipped.
     let mut busy = false;
     // Usable snapshots kept so far, per server.
@@ -606,7 +681,10 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
             tally.kept(s, Some(IN_USE));
             continue;
         }
-        match client.remove_snapshot(&s.id, false) {
+        let removal = failed
+            .fatal()
+            .map_or_else(|| client.remove_snapshot(&s.id, false), |e| Err(e.clone()));
+        match removal {
             Ok(Removal::Removed) => {
                 ui.success(&format!("Removed {}", s.handle()), None);
                 tally.removed(s, r);
@@ -617,12 +695,10 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
                 busy = true;
                 tally.kept(s, Some(STORE_BUSY));
             }
-            Err(e) => {
-                tally.report(out, &mut ui);
-                return Err(e);
-            }
+            Err(e) => not_removed(&mut failed, s, e),
         }
     }
+    tally.failures(out, &mut ui, failed)?;
     // With no grace: asked for, the disk comes back now.
     if busy {
         tally.warnings.push(SWEEP_BUSY.to_owned());
@@ -634,8 +710,7 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
         &mut tally,
     ) {
         if e.code == code::CANCELLED {
-            tally.report(out, &mut ui);
-            return Err(e);
+            return Err(tally.cut_short(out, &mut ui, e));
         }
         tally.warnings.push(if e.store_busy() {
             SWEEP_BUSY.to_owned()
@@ -803,12 +878,16 @@ mod tests {
         t.engine.add_snapshot("snp_3", "mine");
         t.engine.add_instance("i-1", "b1", "snp_1");
         t.engine.add_instance("i-3", "other", "snp_3");
-        let (code, out, _) = t.run(&["ls"]);
+        let (code, out, err) = t.run(&["ls"]);
         assert_eq!(code, 0);
+        assert!(
+            err.contains("Also running: 1 server of other tools (2.0 GiB): other. Each is stopped by the tool that started it\n"),
+            "{err}"
+        );
         assert!(out.starts_with("BOX "), "{out}");
         assert!(out.contains("b1") && out.contains("127.0.0.1:30001"));
         assert!(out.contains("box-paper-1") && out.contains("in use") && out.contains("ready"));
-        assert!(out.contains("paper 1.21.4#100"));
+        assert!(out.contains("paper@1.21.4#100"));
         assert!(!out.contains("mine") && !out.contains("other"));
         let (_, out, _) = t.run(&["ls", "--json"]);
         let v: Value = serde_json::from_str(&out).unwrap();
@@ -836,6 +915,52 @@ mod tests {
             last.contains(&json!("2026-12-02T10:00:00Z")) && last.contains(&Value::Null),
             "{last:?}"
         );
+    }
+
+    #[test]
+    fn ls_says_what_else_takes_room() {
+        let t = TestEnv::new();
+        t.engine.add_snapshot("snp_1", "dev-abc");
+        t.engine
+            .edit_snapshot("snp_1", &json!({"fingerprint": {"memory_mib": 1536}}));
+        t.engine.add_instance("i-1", "dev-0123456789ab", "snp_1");
+        let (_, out, err) = t.run(&["ls"]);
+        assert_eq!(out, "");
+        assert!(
+            err.contains(
+                "Also running: 1 server of 'propel dev' (1.5 GiB). Ctrl-C in the session's terminal ends it"
+            ),
+            "{err}"
+        );
+        // Another of the session kind, one of a snapshot that is gone, and one that isn't live.
+        t.engine.add_instance("i-2", "my-plugin", "snp_1");
+        t.engine.edit_instance("i-2", &json!({"owner": "dev"}));
+        t.engine.add_instance("i-3", "lobby", "snp_gone");
+        t.engine.add_instance("i-4", "over", "snp_1");
+        t.engine.edit_instance("i-4", &json!({"state": "crashed"}));
+        let (_, _, err) = t.run(&["ls"]);
+        assert!(
+            err.contains("Also running: 2 servers of 'propel dev' (3.0 GiB)"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Also running: 1 server of other tools: lobby. "),
+            "{err}"
+        );
+        let (_, out, _) = t.run(&["ls", "--json"]);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let others = v["others"].as_array().unwrap();
+        assert_eq!(others.len(), 3, "{others:?}");
+        assert_eq!(
+            others[1],
+            json!({"id": "i-2", "name": "my-plugin", "owner": "dev", "memory_mib": 1536})
+        );
+        assert_eq!(others[2]["memory_mib"], Value::Null, "not known, not 0");
+        t.engine
+            .edit_snapshot("snp_1", &json!({"fingerprint": {"memory_mib": 0}}));
+        let (_, out, _) = t.run(&["ls", "--json"]);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["others"][0]["memory_mib"], Value::Null, "nor here");
     }
 
     #[test]
@@ -1095,19 +1220,49 @@ mod tests {
         t.engine.add_snapshot("snp_3", "box-c");
         t.engine.script("DELETE /v1/snapshots/snp_2", Reply::store_busy());
         let (code, out, err) = t.run(&["prune", "box-a", "box-b", "box-c", "--json"]);
-        assert_eq!(code, 13, "{err}");
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["removed"].as_array().unwrap().len(), 1);
-        assert_eq!(v["removed"][0]["name"], "box-a");
-        assert!(err.contains("snapshot store is busy"), "{err}");
+        assert_eq!((code, out.as_str()), (13, ""), "{err}");
+        // One object: the error, with what went.
+        let v: Value = serde_json::from_str(&err).unwrap();
+        let details = &v["error"]["details"];
+        assert_eq!(details["removed"].as_array().unwrap().len(), 1);
+        assert_eq!(details["removed"][0]["name"], "box-a");
+        assert_eq!(details["kind"], "store", "and its own details");
+        assert_eq!(v["error"]["message"], "2 of 3 box snapshots weren't removed");
+        let failed: Vec<_> = details["failed"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            (&failed[0]["name"], &failed[1]["name"]),
+            (&json!("box-b"), &json!("box-c"))
+        );
+        assert_eq!(failed[0]["error"]["details"]["kind"], "store");
         let left: Vec<_> = t.engine.snapshots().iter().map(|s| s["id"].clone()).collect();
-        assert_eq!(left, ["snp_2", "snp_3"], "nothing after the refusal");
+        assert_eq!(left, ["snp_2", "snp_3"], "nothing more is asked of a busy store");
         let (code, _, err) = t.run(&["prune", "box-c", "box-b"]);
         assert_eq!(code, 13);
         assert!(
             err.contains("Removed box-c") && err.contains("Removed 1 box snapshot(s)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn one_that_can_not_be_removed_does_not_keep_the_others() {
+        for args in [&["prune", "box-a", "box-b", "box-c"][..], &["prune", "--all"]] {
+            let t = TestEnv::new();
+            for (id, name) in [("snp_1", "box-a"), ("snp_2", "box-b"), ("snp_3", "box-c")] {
+                t.engine.add_snapshot(id, name);
+            }
+            let broken = Reply::status(500, "internal", "broken");
+            t.engine.script("DELETE /v1/snapshots/snp_2", broken);
+            let (code, _, err) = t.run(args);
+            assert_eq!(code, 1, "{err}");
+            assert!(
+                err.contains("Couldn't remove box-b: broken")
+                    && err.contains("✗  1 of 3 box snapshots weren't removed"),
+                "{err}"
+            );
+            let left: Vec<_> = t.engine.snapshots().iter().map(|s| s["id"].clone()).collect();
+            assert_eq!(left, ["snp_2"]);
+        }
     }
 
     #[test]
@@ -1388,11 +1543,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             flag.store(2, std::sync::atomic::Ordering::SeqCst);
         });
-        let (code, out, _) = t.run_with(&ctx, &["prune", "--json"]);
+        let (code, out, err) = t.run_with(&ctx, &["prune", "--json"]);
         h.join().unwrap();
-        assert_eq!(code, 130);
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["removed"][0]["id"], "snp_1", "what went is still said");
+        assert_eq!((code, out.as_str()), (130, ""));
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(
+            v["error"]["details"]["removed"][0]["id"], "snp_1",
+            "what went is still said"
+        );
     }
 
     #[test]
@@ -1484,10 +1642,13 @@ mod tests {
             Reply::status(500, "internal", "disk on fire"),
         );
         let (code, out, err) = t.run(&["prune", "--all", "--json"]);
-        assert_eq!(code, 1);
+        assert_eq!((code, out.as_str()), (1, ""));
         assert!(err.contains("disk on fire"));
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["removed"][0]["id"], "snp_0", "what went is still said");
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(
+            v["error"]["details"]["removed"][0]["id"], "snp_0",
+            "what went is still said"
+        );
         t.engine
             .script("DELETE /v1/snapshots/snp_1", Reply::status(409, "in_use", "busy"));
         let (code, out, _) = t.run(&["prune", "--all", "--json"]);

@@ -14,6 +14,17 @@ fn args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
     v
 }
 
+/// A [`TestEnv::ctx`] whose stderr is a terminal (without colors).
+fn on_a_terminal(t: &TestEnv) -> crate::ctx::Ctx {
+    let mut ctx = t.ctx();
+    ctx.stderr_tty = true;
+    ctx.env.set("NO_COLOR", "1");
+    ctx
+}
+
+/// What `run` says before the log it follows.
+const FOLLOWING: &str = "Following the server log";
+
 /// Stops `ctx` with `sig` after `ms`.
 fn stop_later(flag: &'static std::sync::atomic::AtomicI32, sig: i32, ms: u64) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -39,14 +50,11 @@ fn runs_checks_and_cleans_up() {
     ]));
     assert_eq!(code, 0, "{err}");
     assert_eq!(
-        out,
-        "[12:00:10 INFO]: There are 0 of a max of 20 players online:\n"
+        out, "[12:00:10 INFO]: There are 0 of a max of 20 players online:\n[12:00:10 INFO]: ran save-all\n",
+        "each command's answer, with --expect the line that matched"
     );
-    assert!(err.contains("paper 1.21.4 · built in"), "{err}");
-    assert!(
-        err.contains("ran save-all"),
-        "an unchecked step's output is shown: {err}"
-    );
+    assert!(!err.contains("ran save-all"), "once: {err}");
+    assert!(err.contains("Ready · built in"), "{err}");
     assert!(t.engine.instances().is_empty(), "the server is gone");
     assert_eq!(t.engine.snapshots().len(), 1, "the snapshot stays cached");
 
@@ -75,7 +83,47 @@ fn runs_checks_and_cleans_up() {
     // Again: the snapshot is a cache hit.
     let (code, _, err) = t.run(&args(&["--exec", "list"]));
     assert_eq!(code, 0);
-    assert!(err.contains("cache hit"), "{err}");
+    assert!(err.contains("Ready · cache hit"), "{err}");
+}
+
+#[test]
+fn what_runs_is_said() {
+    let t = TestEnv::new();
+    let (_, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    assert!(err.contains("boot: booting"), "how far it is: {err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["server"]["label"], "paper@1.21.4");
+    assert_eq!(v["server"]["memory_mib"], 2048);
+    assert_eq!(v["server"]["vcpus"], 4);
+    assert!(v["snapshot"]["created_at"].is_string());
+    // The build that the version came to, what a plugin can feel, and how old it all is.
+    let id = v["snapshot"]["id"].as_str().unwrap();
+    let day = std::time::SystemTime::now() - Duration::from_secs(26 * 3600);
+    t.engine.edit_snapshot(
+        id,
+        &json!({"created_at": crate::testkit::rfc3339(day), "fingerprint": {"memory_mib": 1536}}),
+    );
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(
+        err.contains("Server  paper@1.21.4#100 · 1.5 GiB, 4 CPUs · snapshot from 1d2h ago"),
+        "{err}"
+    );
+    t.engine
+        .edit_snapshot(id, &json!({"fingerprint": {"memory_mib": 1536, "vcpus": 1}}));
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(err.contains("1.5 GiB, 1 CPU ·"), "{err}");
+    // A new one has no age. What an older runtime doesn't say is left out.
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--no-cache"]));
+    assert!(
+        err.contains("Server  paper@1.21.4#100 · 2.0 GiB, 4 CPUs\n"),
+        "{err}"
+    );
+    t.engine.edit_snapshot(
+        id,
+        &json!({"fingerprint": {"memory_mib": 0, "vcpus": 0}, "guest": {"server": {"build": null}}}),
+    );
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(err.contains("Server  paper@1.21.4 · snapshot from"), "{err}");
 }
 
 #[test]
@@ -106,9 +154,11 @@ fn a_failed_expect_is_exit_10_and_json_says_so() {
     assert_eq!(v["exit"], 10);
     assert_eq!(v["error"]["code"], "expect_not_matched");
     assert_eq!(v["execs"][0]["line"], "list");
+    assert_eq!(v["execs"][0]["error"]["code"], "expect_not_matched");
     assert!(v["instance"]["id"].is_string());
-    let e: Value = serde_json::from_str(err.trim()).unwrap();
-    assert_eq!(e["error"]["code"], "expect_not_matched");
+    assert!(!err.contains("nobody"), "the report has the error: {err}");
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--json", "-q"]));
+    assert_eq!(err, "", "-q without the progress");
 
     let (code, out, _) = t.run(&args(&["--exec", "list", "--expect", "ran", "--json"]));
     assert_eq!(code, 0);
@@ -127,7 +177,7 @@ fn refuses_bad_arguments_before_the_runtime() {
         (vec!["run", "--eula"], "Name a server"),
         (vec!["run", "spigot@1", "--eula"], "isn't a server"),
         (vec!["run", "paper@1", "--eula", "--meta", "{"], "--meta"),
-        (vec!["run", "paper@1", "--eula", "--label", "Bad Name"], "--label"),
+        (vec!["run", "paper@1", "--eula", "--name", "Bad Name"], "--name"),
         (vec!["run", "paper@1", "--eula", "--file", "nodest"], "DEST=PATH"),
         (vec!["run", "paper@1", "--eula", "--prop", "x"], "KEY=VALUE"),
         (vec!["run", "paper@1", "--eula", "--mem", "lots"], "lots"),
@@ -143,6 +193,39 @@ fn refuses_bad_arguments_before_the_runtime() {
     }
     assert!(t.engine.seen().is_empty(), "nothing reached the runtime");
     assert!(t.runner.calls().is_empty(), "nor the engine CLI");
+    // `run --json` has a report for these too, with the hint that people get.
+    let (code, out, err) = t.run(&["run", "paper@1.21.4", "--exec", "list", "--json"]);
+    assert_eq!(code, 14);
+    assert!(!err.contains("EULA"), "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((&v["ok"], &v["exit"]), (&json!(false), &json!(14)));
+    assert_eq!(
+        v["error"]["hint"],
+        "Accept it (https://aka.ms/MinecraftEULA) with --eula, or with eula = true in propel.toml"
+    );
+}
+
+#[test]
+fn a_run_with_nothing_to_check_needs_a_terminal() {
+    let t = TestEnv::new();
+    // Stopped already, so that a run which did follow the log would end.
+    let mut ctx = t.ctx();
+    ctx.signal = Box::leak(Box::new(std::sync::atomic::AtomicI32::new(2)));
+    let (code, _, err) = t.run_with(&ctx, &PAPER);
+    assert_eq!(code, 14, "{err}");
+    assert!(
+        err.contains("--exec") && err.contains("'propel box start'"),
+        "{err}"
+    );
+    assert!(t.engine.seen().is_empty(), "before anything is built");
+    // `run … 2>&1 | tee run.log` in one: Ctrl-C comes from stdin's.
+    ctx.stdin_tty = true;
+    ctx.signal = t.ctx().signal;
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
+    let (code, _, err) = t.run_with(&ctx, &PAPER);
+    h.join().unwrap();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("Following the server log"), "{err}");
 }
 
 #[test]
@@ -176,7 +259,7 @@ fn a_plugin_failure_is_exit_12_and_removes_the_snapshot() {
     );
 
     // --keep-on-fail leaves both.
-    let (code, _, err) = t.run(&args(&["--exec", "list", "--keep-on-fail", "--label", "look"]));
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--keep-on-fail", "--name", "look"]));
     assert_eq!(code, 12);
     assert!(err.contains("Left look running"), "{err}");
     assert_eq!(t.engine.instances().len(), 1);
@@ -224,13 +307,24 @@ fn build_failures_are_11_or_12() {
     assert_eq!(t.run(&args(&["--exec", "list"])).0, 14);
     t.engine.script(
         "POST /v1/snapshots",
-        Reply::stream(&[&json!({"event": "error", "error": {"code": "expect_not_matched", "message": "warmup step 0", "retryable": false}}).to_string()]),
+        Reply::stream(&[&json!({"event": "error", "error": {"code": "expect_not_matched", "message": "expectation \"frozen\" not matched", "retryable": false, "details": {"expect": "frozen", "lines": ["no"]}}}).to_string()]),
     );
-    assert_eq!(
-        t.run(&args(&["--exec", "list"])).0,
-        11,
-        "a warmup's expect is a build failure"
+    let (code, out, _) = t.run(&args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 11, "a warmup's expect is a build failure");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["code"], "boot_failed");
+    assert_eq!(v["error"]["details"]["expect"], "frozen");
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(
+        said.contains("for its snapshot: expectation \"frozen\""),
+        "{said}"
     );
+    // The runtime's own word for a plugin that failed is one everywhere.
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&[&json!({"event": "error", "error": {"code": "plugin_load_failed", "message": "MyPlugin", "retryable": false}}).to_string()]),
+    );
+    assert_eq!(t.run(&args(&["--exec", "list"])).0, 12);
     assert!(t.engine.seen_of("POST /v1/instances").is_empty());
 }
 
@@ -332,7 +426,8 @@ fn snapshot_clock_restores_at_the_snapshots_time() {
     let (code, _, err) = t.run(&args(&["--snapshot-clock", "--exec", "list"]));
     assert_eq!(code, 13, "{err}");
     assert!(
-        err.contains("--snapshot-clock needs Firecracker") && err.contains("Run it without --snapshot-clock"),
+        err.contains("--snapshot-clock isn't possible on gVisor")
+            && err.contains("Run it without --snapshot-clock"),
         "{err}"
     );
     assert_eq!(
@@ -395,7 +490,7 @@ fn spawn_failures_still_clean_up() {
             json!({"unit": "mib"}),
         ),
     );
-    let (code, _, err) = t.run(&args(&["--exec", "list", "--label", "cap"]));
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--name", "cap"]));
     assert_eq!(code, 13);
     assert!(err.contains("free memory"), "{err}");
     assert!(
@@ -409,8 +504,14 @@ fn spawn_failures_still_clean_up() {
         "POST /v1/instances",
         Reply::status(409, "name_conflict", "an instance is already named taken"),
     );
-    let (code, _, err) = t.run(&args(&["--exec", "list", "--label", "taken"]));
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--name", "taken"]));
     assert_eq!(code, 14);
+    assert!(
+        err.contains("Choose another --name") && !err.contains("propel box stop"),
+        "Propel Box wouldn't stop theirs: {err}"
+    );
+    t.engine.edit_instance("ins_other", &json!({"owner": "box"}));
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--name", "taken"]));
     assert!(err.contains("propel box stop taken"), "{err}");
     assert!(t.engine.seen_of("DELETE /v1/instances/").is_empty());
     assert_eq!(t.engine.instances().len(), 1, "theirs is still running");
@@ -419,17 +520,51 @@ fn spawn_failures_still_clean_up() {
 #[test]
 fn a_spawn_without_an_answer_is_removed_by_name_only_when_ours() {
     let t = TestEnv::new();
-    // The build is snp_…01; the answer to the spawn isn't understood.
+    // The build is snp_…01; the answer to the spawn isn't understood. (Its name was free.)
     t.engine.add_instance("ins_ours", "mine", "snp_0000000000000001");
+    t.engine
+        .script_once("GET /v1/instances/mine", Reply::status(404, "not_found", "none"));
     t.engine.add_instance("ins_theirs", "other", "snp_theirs");
     t.engine.script("POST /v1/instances", Reply::raw(200, "{"));
-    let (code, _, _) = t.run(&args(&["--exec", "list", "--label", "mine"]));
+    let (code, _, _) = t.run(&args(&["--exec", "list", "--name", "mine"]));
     assert_eq!(code, 1);
     let left: Vec<_> = t.engine.instances().iter().map(|i| i["name"].clone()).collect();
     assert_eq!(left, ["other"], "ours went, by name");
-    let (code, _, _) = t.run(&args(&["--exec", "list", "--label", "other"]));
+    let (code, _, _) = t.run(&args(&["--exec", "list", "--name", "other"]));
     assert_eq!(code, 1);
     assert_eq!(t.engine.instances().len(), 1, "theirs stays");
+}
+
+#[test]
+fn a_stopped_start_leaves_the_box_that_has_the_name() {
+    let t = TestEnv::new();
+    let lab = ["start", "paper@1.21.4", "--eula", "--name", "lab"];
+    assert_eq!(t.run(&lab).0, 0);
+    // From the same snapshot, stopped before the runtime can refuse the name.
+    t.engine.set_spawn_delay(Duration::from_secs(20));
+    let ctx = t.ctx();
+    let h = t.stop_once_said(&ctx, 2, "Starting the server");
+    let (code, _, err) = t.run_with(&ctx, &lab);
+    h.join().unwrap();
+    assert_eq!(code, 130, "{err}");
+    assert_eq!(t.engine.instances().len(), 1, "it runs on: {err}");
+}
+
+#[test]
+fn a_server_that_did_not_get_up_in_time_is_no_failed_check() {
+    let late = || Reply::status(408, "timeout", "the clock step took too long");
+    for (at, code) in [
+        ("POST /v1/snapshots", "boot_failed"),
+        ("POST /v1/instances", "restore_failed"),
+        ("GET /v1/instances/i-", "restore_failed"),
+    ] {
+        let t = TestEnv::new();
+        t.engine.script(at, late());
+        let (exit, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+        assert_eq!(exit, 11, "{at}: {err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["error"]["code"], code, "{at}");
+    }
 }
 
 #[test]
@@ -445,10 +580,10 @@ fn an_unreachable_runtime_is_13() {
 #[test]
 fn start_leaves_it_running() {
     let t = TestEnv::new();
-    let (code, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--label", "dev"]);
+    let (code, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--name", "lab"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out, "dev 127.0.0.1:30001\n");
-    assert!(err.contains("propel box stop dev"));
+    assert_eq!(out, "lab 127.0.0.1:30001\n");
+    assert!(err.contains("propel box stop lab"));
     assert_eq!(t.engine.instances().len(), 1);
     assert!(
         !t.engine.seen_of("POST /v1/snapshots")[0].body["recipe"]
@@ -456,14 +591,15 @@ fn start_leaves_it_running() {
             .unwrap()
             .contains("warmup_join")
     );
-    let (code, out, _) = t.run(&["start", "paper@1.21.4", "--eula", "--json"]);
+    let (code, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--json"]);
     assert_eq!(code, 0);
+    assert!(err.contains("Building paper@1.21.4"), "how far it is: {err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["instance"]["address"], "127.0.0.1:30001");
     // A failure cleans up.
     t.engine.set_boot_log("Cannot load plugin X\n");
-    let (code, _, _) = t.run(&["start", "paper@1.21.4", "--eula", "--label", "bad"]);
+    let (code, _, _) = t.run(&["start", "paper@1.21.4", "--eula", "--name", "bad"]);
     assert_eq!(code, 12);
     assert!(!t.engine.instances().iter().any(|i| i["name"] == "bad"));
 }
@@ -471,24 +607,35 @@ fn start_leaves_it_running() {
 #[test]
 fn interactive_follows_the_log_until_stopped() {
     let t = TestEnv::new();
-    let ctx = t.ctx();
-    let h = stop_later(ctx.signal, 2, 300);
+    let ctx = on_a_terminal(&t);
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
     let (code, _, err) = t.run_with(&ctx, &PAPER);
     h.join().unwrap();
-    assert_eq!(code, 130, "{err}");
+    assert_eq!(code, 0, "Ctrl-C is how it ends: {err}");
     assert!(err.contains("Join") && err.contains("127.0.0.1:30001"), "{err}");
     assert!(err.contains("restored"), "the log since the restore: {err}");
     assert!(
         !err.contains("Starting minecraft server"),
         "not the first boot's: {err}"
     );
-    assert!(err.contains("Cancelled"), "{err}");
+    assert!(!err.contains("Cancelled"), "{err}");
     assert!(t.engine.instances().is_empty(), "cleaned up after Ctrl-C");
     assert!(
         t.engine.seen_of("POST /v1/snapshots")[0].body["recipe"]
             .as_str()
             .unwrap()
             .contains("eula = true")
+    );
+
+    let ctx = on_a_terminal(&t);
+    let h = stop_later(ctx.signal, 15, 300);
+    let (code, out, _) = t.run_with(&ctx, &args(&["--json"]));
+    h.join().unwrap();
+    assert_eq!(code, 143, "SIGTERM isn't");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (&v["exit"], &v["error"]["code"]),
+        (&json!(143), &json!("cancelled"))
     );
 }
 
@@ -500,7 +647,7 @@ fn interactive_ends_when_the_server_does() {
         "GET /v1/instances/i-2$",
         Reply::json(200, &json!({"id": "i-2", "state": "crashed"})),
     );
-    let (code, _, err) = t.run(&PAPER);
+    let (code, _, err) = t.run_with(&on_a_terminal(&t), &PAPER);
     assert_eq!(code, 11, "{err}");
     assert!(err.contains("The server stopped (crashed)"), "{err}");
 }
@@ -531,6 +678,7 @@ mod command {
         let (code, out, err) = t.run(&args(&["--exec", "list", "--", "/bin/sh", "-c", script]));
         assert_eq!(code, 3, "{err}");
         let lines: Vec<&str> = out.lines().collect();
+        assert!(err.contains("ran list"), "the --exec's answer: {err}");
         assert_eq!(
             lines[0],
             format!("127.0.0.1 30001 127.0.0.1:30001 {}", t.engine.url())
@@ -539,14 +687,44 @@ mod command {
         assert!(err.contains("oops"));
         assert!(t.engine.instances().is_empty());
 
+        // The line that a check matched is asked for.
+        let check = [
+            "--exec", "list", "--expect", "ran", "--", "/bin/sh", "-c", "echo hi",
+        ];
+        let (_, out, _) = t.run(&args(&check));
+        assert!(out.ends_with("ran list\nhi\n"), "{out}");
+
         // --json: the summary goes to stderr, stdout is the command's.
-        let (code, out, err) = t.run(&args(&["--json", "--", "/bin/sh", "-c", "echo hi"]));
+        let (code, out, err) = t.run(&args(&[
+            "--json",
+            "-q",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi; printf nonl >&2",
+        ]));
         assert_eq!(code, 0);
         assert_eq!(out, "hi\n");
-        let summary = err.lines().find(|l| l.starts_with('{')).unwrap();
+        assert!(err.contains("nonl\n"), "{err}");
+        let summary = err.lines().last().unwrap();
         let v: Value = serde_json::from_str(summary).unwrap();
         assert_eq!(v["command"]["exit"], 0);
         assert_eq!(v["command"]["argv"][0], "/bin/sh");
+        // When it can't run, too: the last line, and the only object.
+        let (code, out, err) = t.run(&args(&["--json", "--", "/nonexistent/tool"]));
+        assert_eq!((code, out.as_str()), (127, ""));
+        let v: Value = serde_json::from_str(err.lines().last().unwrap()).unwrap();
+        assert_eq!(v["exit"], 127);
+        assert!(v["error"]["message"].as_str().unwrap().contains("Can't run"));
+        assert_eq!(err.lines().filter(|l| l.starts_with('{')).count(), 1, "{err}");
+
+        // The host it was told of is the command's as well.
+        let mut ctx = t.ctx();
+        ctx.env.set("PROPEL_API_TOKEN", crate::testkit::TOKEN);
+        let url = t.engine.url();
+        let host = args(&["--host", &url, "--", "/bin/sh", "-c", "echo $PROPEL_HOST"]);
+        let (code, out, err) = t.run_with(&ctx, &host);
+        assert_eq!((code, out), (0, format!("{url}\n")), "{err}");
 
         // A command killed by a signal: 128 + it.
         let (code, _, _) = t.run(&args(&["--", "/bin/sh", "-c", "kill -9 $$"]));
@@ -613,12 +791,12 @@ fn a_stop_signal_outranks_what_it_caused() {
 #[test]
 fn keep_on_fail_never_keeps_a_stopped_run() {
     let t = TestEnv::new();
-    let ctx = t.ctx();
-    let h = stop_later(ctx.signal, 2, 300);
+    let ctx = on_a_terminal(&t);
+    let h = stop_later(ctx.signal, 15, 300);
     let (code, _, err) = t.run_with(&ctx, &args(&["--keep-on-fail"]));
     h.join().unwrap();
-    assert_eq!(code, 130, "{err}");
-    assert!(t.engine.instances().is_empty(), "Ctrl-C removes it: {err}");
+    assert_eq!(code, 143, "{err}");
+    assert!(t.engine.instances().is_empty(), "a stop removes it: {err}");
 }
 
 #[test]
@@ -668,6 +846,24 @@ fn recipe_with_ports(t: &TestEnv) -> String {
 }
 
 #[test]
+fn a_file_of_the_command_line_takes_the_recipes_place() {
+    let t = TestEnv::new();
+    let recipe = t.path("propel.toml");
+    let files = "[[files]]\nsrc = \"gone.yml\"\ndest = \"bukkit.yml\"\n";
+    std::fs::write(
+        &recipe,
+        format!("[server]\ntype = \"paper@1.21.4\"\neula = true\n{files}"),
+    )
+    .unwrap();
+    std::fs::write(t.path("mine.yml"), "a: 1\n").unwrap();
+    let file = format!("bukkit.yml={}", t.path("mine.yml").display());
+    let recipe = recipe.display().to_string();
+    let (code, _, err) = t.run(&["run", "--recipe", &recipe, "--file", &file, "--exec", "list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("--file replaces the recipe's bukkit.yml"), "{err}");
+}
+
+#[test]
 fn extra_ports_are_shown() {
     let t = TestEnv::new();
     let recipe = recipe_with_ports(&t);
@@ -676,7 +872,7 @@ fn extra_ports_are_shown() {
         assert!(err.contains("Port 8110  127.0.0.1:30002"), "{err}");
         assert!(err.contains("Port 8200  127.0.0.1:30003"), "{err}");
     };
-    let (code, out, err) = t.run(&["start", "--recipe", &recipe, "--label", "web"]);
+    let (code, out, err) = t.run(&["start", "--recipe", &recipe, "--name", "web"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "web 127.0.0.1:30001\n", "stdout stays as it was");
     shown(&err);
@@ -687,22 +883,19 @@ fn extra_ports_are_shown() {
         v["instance"]["ports"],
         json!({"8110": "127.0.0.1:30002", "8200": "127.0.0.1:30003"})
     );
-    // `run` shows them too; it is stopped once it has.
-    let ctx = t.ctx();
-    let (signal, said) = (ctx.signal, t.err.clone());
-    let h = std::thread::spawn(move || {
-        let last = |b: Vec<u8>| String::from_utf8_lossy(&b).contains("Port 8200");
-        for _ in 0..2000 {
-            if last(said.lock().unwrap().clone()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        signal.store(2, Ordering::SeqCst);
-    });
+    // `run` shows them too, with a check as well.
+    let (code, _, err) = t.run(&["run", "--recipe", &recipe, "--exec", "list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Port 8110  127.0.0.1:30002") && !err.contains("Join"),
+        "{err}"
+    );
+    // One that follows the log is stopped once it has.
+    let ctx = on_a_terminal(&t);
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
     let (code, _, err) = t.run_with(&ctx, &["run", "--recipe", &recipe]);
     h.join().unwrap();
-    assert_eq!(code, 130, "{err}");
+    assert_eq!(code, 0, "{err}");
     shown(&err);
 }
 
@@ -782,7 +975,7 @@ fn an_offline_snapshot_suggests_bake_on_a_plugin_failure() {
 fn a_plain_server_is_built_once_for_run_and_start() {
     let t = TestEnv::new();
     let (_, _, err) = t.run(&args(&["--exec", "list"]));
-    assert!(!err.contains("warmup login"), "{err}");
+    assert!(!err.contains("without a player"), "{err}");
     let (code, _, err) = t.run(&["start", "paper@1.21.4", "--eula"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("cache hit"), "{err}");
@@ -790,12 +983,36 @@ fn a_plain_server_is_built_once_for_run_and_start() {
     let jar = t.jar("p/A.jar", "name: A\nmain: a.A\nversion: 1\n");
     let run = args(&["--exec", "list", "--plugin", jar.to_str().unwrap()]);
     let (_, _, err) = t.run(&run);
-    assert!(err.contains("Built without a warmup login"), "{err}");
+    assert!(err.contains("Built without a player joining"), "{err}");
     let (_, _, err) = t.run(&run);
     assert!(
-        err.contains("cache hit") && !err.contains("warmup login"),
+        err.contains("cache hit") && !err.contains("without a player"),
         "{err}"
     );
+    // So does the one that `start` builds, before it does; the next one is there.
+    let start = [
+        "start",
+        "paper@1.21.4",
+        "--eula",
+        "--plugin",
+        jar.to_str().unwrap(),
+    ];
+    let why = "Building again, now with a player joining, so that your first join is quick\n";
+    let (code, _, err) = t.run(&start);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.find(why).unwrap() < err.find("Building paper").unwrap(),
+        "{err}"
+    );
+    let (_, _, err) = t.run(&start);
+    assert!(err.contains("cache hit") && !err.contains(why), "{err}");
+    // Nothing to say about a first build, nor about one that is thrown away.
+    let u = TestEnv::new();
+    let (_, _, err) = u.run(&start);
+    assert!(!err.contains(why), "{err}");
+    let mut thrown = start.to_vec();
+    thrown.push("--no-cache");
+    assert!(!u.run(&thrown).2.contains(why));
 }
 
 #[test]
@@ -1095,7 +1312,7 @@ fn a_build_stops_at_a_plugin_failure_unless_it_is_wanted() {
 #[test]
 fn a_box_is_told_by_its_owner() {
     let t = TestEnv::new();
-    assert_eq!(t.run(&["start", "paper@1.21.4", "--eula", "--label", "one"]).0, 0);
+    assert_eq!(t.run(&["start", "paper@1.21.4", "--eula", "--name", "one"]).0, 0);
     let i = t.engine.instances()[0].clone();
     assert_eq!(i["owner"], "box");
     t.engine.checkpoint(i["id"].as_str().unwrap(), "snp_mark", "mark");
@@ -1106,7 +1323,7 @@ fn a_box_is_told_by_its_owner() {
 
     // An older runtime doesn't know the field.
     t.set_features(&crate::testkit::features_without(crate::client::OWNER));
-    assert_eq!(t.run(&["start", "paper@1.21.4", "--eula", "--label", "two"]).0, 0);
+    assert_eq!(t.run(&["start", "paper@1.21.4", "--eula", "--name", "two"]).0, 0);
     assert!(t.engine.instances()[0].get("owner").is_none());
     assert_eq!(t.run(&["stop", "two"]).0, 0);
 }
@@ -1449,7 +1666,7 @@ fn retention_keeps_the_snapshot_it_used_and_can_be_turned_off() {
         "start",
         "paper@1.21.4",
         "--eula",
-        "--label",
+        "--name",
         "s",
         "--prop",
         "motd=x",
@@ -1510,11 +1727,11 @@ fn retention_never_fails_a_run_nor_follows_a_stop() {
     let t = TestEnv::new();
     cached(&t, "snp_dead", "box-dead-1", 2, 1);
     t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
-    let ctx = t.ctx();
-    let h = stop_later(ctx.signal, 2, 300);
+    let ctx = on_a_terminal(&t);
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
     let (code, _, _) = t.run_with(&ctx, &PAPER);
     h.join().unwrap();
-    assert_eq!(code, 130);
+    assert_eq!(code, 0);
     assert!(
         t.engine.seen_of("DELETE /v1/snapshots").is_empty(),
         "a stop exits at once"

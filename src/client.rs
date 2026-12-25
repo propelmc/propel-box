@@ -55,13 +55,13 @@ pub struct Need {
     pub feature: &'static str,
     pub what: &'static str,
     /// No gVisor runtime has it, however new.
-    pub firecracker_only: bool,
+    pub not_on_gvisor: bool,
 }
 
 impl Need {
     /// Whether updating a runtime on `backend` can bring it.
     pub fn possible_on(&self, backend: Option<&str>) -> bool {
-        !(self.firecracker_only && backend == Some("gvisor"))
+        !(self.not_on_gvisor && backend == Some("gvisor"))
     }
 }
 
@@ -69,26 +69,26 @@ impl Need {
 pub const LOCAL_INPUTS: Need = Need {
     feature: "blobs",
     what: "local plugins, files or worlds",
-    firecracker_only: false,
+    not_on_gvisor: false,
 };
 /// `--meta`.
 pub const META: Need = Need {
     feature: "instances.metadata",
     what: "--meta",
-    firecracker_only: false,
+    not_on_gvisor: false,
 };
 /// `--replay-random`: `inject_entropy: false` keeps the snapshot's random state only where a
 /// restore would renew it.
 pub const REPLAY_RANDOM: Need = Need {
     feature: "guest.renew_entropy",
     what: "--replay-random",
-    firecracker_only: false,
+    not_on_gvisor: false,
 };
 /// `--snapshot-clock`: `clock_from: "snapshot"`.
 pub const SNAPSHOT_CLOCK: Need = Need {
     feature: "instances.clock_from",
     what: "--snapshot-clock",
-    firecracker_only: true,
+    not_on_gvisor: true,
 };
 /// What only a flag needs (`--doctor` warns about each one missing that an update can bring).
 pub const FLAG_NEEDS: [Need; 3] = [META, REPLAY_RANDOM, SNAPSHOT_CLOCK];
@@ -279,7 +279,7 @@ impl<'c> Client<'c> {
         if !need.possible_on(self.runtime()?.backend.as_deref()) {
             return Err(Error::new(
                 code::ENV_UNSUPPORTED,
-                format!("{what} needs Firecracker, and this Propel runtime runs on gVisor"),
+                format!("{what} isn't possible on gVisor, which this Propel runtime uses"),
             )
             .with_hint(format!("Run it without {what}"))
             .with_details(serde_json::json!({ "feature": feature })));

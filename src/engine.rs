@@ -18,7 +18,8 @@
 //! **Users never see the engine** ([`translate`], [`remedy`]): its messages are put in `propel`
 //! terms (`propel-engine setup` → `propel update`, `propel-engine vm config` → `propel config`,
 //! other mentions → "the Propel runtime"), and the hint under an error comes from its code alone:
-//! `propel doctor` when the runtime doesn't answer, `propel update` when it doesn't match. With no
+//! `propel doctor` when the runtime doesn't answer, `propel update` when it doesn't match, another try
+//! when a download failed. With no
 //! room (`capacity exhausted: …` reads `Not enough room: …`) it says what makes some, by what is
 //! short ([`make_room`]). A busy store's message (it names the
 //! store's path and the engine command holding it) is replaced whole. Never `propel-engine`,
@@ -117,7 +118,7 @@ pub struct Located {
 
 pub const DOCTOR: &str = "Run 'propel doctor' to see what is wrong";
 pub const UPDATE: &str = "Run 'propel update'";
-const STOP_OTHERS: &str = "Stop other Propel servers ('propel box ls', 'propel box stop <name>')";
+const STOP_OTHERS: &str = "'propel box ls' shows what is running. Stop some of it";
 
 /// `PROPEL_HOST` as the engine reads it (the front door's `--host`).
 fn host(ctx: &Ctx) -> Option<&str> {
@@ -127,8 +128,10 @@ fn host(ctx: &Ctx) -> Option<&str> {
 /// `PROPEL_HOST` (+ `PROPEL_API_TOKEN`), when it names the runtime without asking it.
 pub fn direct(ctx: &Ctx) -> Result<Option<Located>> {
     let Some(h) = host(ctx) else { return Ok(None) };
-    let endpoint = Endpoint::parse(h)
-        .ok_or_else(|| Error::invalid(format!("PROPEL_HOST {h:?} is not unix:PATH or http://HOST:PORT")))?;
+    let endpoint = Endpoint::parse(h).ok_or_else(|| {
+        Error::invalid(format!("The host {h:?} is not unix:PATH or http://HOST:PORT"))
+            .with_hint("It comes from --host, or else from PROPEL_HOST")
+    })?;
     let token = ctx.env.non_empty("PROPEL_API_TOKEN");
     if !endpoint.is_unix() && token.is_none() {
         return Ok(None);
@@ -158,8 +161,12 @@ pub fn program(ctx: &Ctx) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// No engine to ask.
-fn missing() -> Error {
+/// No engine to ask: for the runtime here, or for the token of the one at `http://…`.
+fn missing(ctx: &Ctx) -> Error {
+    if let Some(h) = host(ctx) {
+        return Error::new(code::UNAUTHORIZED, format!("The runtime at {h} needs a token"))
+            .with_hint("Set PROPEL_API_TOKEN to it");
+    }
     Error::unreachable("The Propel runtime isn't installed")
         .with_hint("Install it with 'propel install box'")
         .with_details(serde_json::json!({ "engine": null }))
@@ -176,7 +183,7 @@ pub fn api_mismatch(v: impl std::fmt::Display) -> Error {
 
 /// Runs `<engine> connect --json [--no-start]`.
 pub fn connect(ctx: &Ctx, no_start: bool, progress: &mut dyn FnMut(&str)) -> Result<Connect> {
-    let engine = program(ctx).ok_or_else(missing)?;
+    let engine = program(ctx).ok_or_else(|| missing(ctx))?;
     let mut args = vec!["connect", "--json"];
     if no_start {
         args.push("--no-start");
@@ -328,6 +335,8 @@ pub fn remedy(e: Error, os: Os) -> Error {
         }
         "version_mismatch" | "not_implemented" | "unsupported_snapshot" => UPDATE.to_owned(),
         "capacity_exhausted" => make_room(&e.details, os),
+        // Not for a file that isn't there (404).
+        "download_failed" if e.retryable => "Try again. Is the network up?".to_owned(),
         "in_use" if e.store_busy() => "Try again in a moment".to_owned(),
         "in_use" => "Propel is busy with it; try again once it is done".to_owned(),
         _ => return e,
@@ -367,10 +376,10 @@ fn make_room(details: &serde_json::Value, os: Os) -> String {
 /// Engine commands, as a user says them instead, longest first.
 const COMMANDS: &[(&str, &str)] = &[
     ("propel-engine vm config", "propel config"),
-    ("propel-engine vm upgrade", "propel update engine"),
+    ("propel-engine vm upgrade", "propel update runtime"),
     ("propel-engine vm destroy", "propel uninstall --all"),
     ("propel-engine vm ", "propel doctor"),
-    ("propel-engine setup", "propel update engine"),
+    ("propel-engine setup", "propel update runtime"),
     ("propel-engine uninstall", "propel uninstall --all"),
     ("propel-engine doctor", "propel doctor"),
     ("propel-engine version", "propel version"),
@@ -381,7 +390,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("propel-engine logs", "propel box logs"),
     ("propel vm config", "propel config"),
     ("propel vm", "propel doctor"),
-    ("propel setup", "propel update engine"),
+    ("propel setup", "propel update runtime"),
 ];
 
 /// The engine's other subcommands: `propel-engine <one of these> …` is a command line nobody
@@ -462,7 +471,7 @@ mod tests {
     fn translates_engine_commands() {
         assert_eq!(
             translate("run `sudo propel-engine setup --ci` first"),
-            "run `propel update engine` first"
+            "run `propel update runtime` first"
         );
         assert_eq!(
             translate("restart it: `propel-engine serve --max-instances 4`, or wait"),
@@ -501,7 +510,7 @@ mod tests {
         assert_eq!(e.code, "boot_failed");
         assert_eq!(e.message, "boot failed; see propel box logs");
         assert_eq!(e.detail, ["[ERROR] a"]);
-        assert_eq!(e.details["remedy"], "propel update engine");
+        assert_eq!(e.details["remedy"], "propel update runtime");
         let blank = from_engine(crate::api::ErrorObject::default());
         assert_eq!(blank.code, "internal");
         let busy = remedy(
@@ -535,6 +544,13 @@ mod tests {
             "Not enough room: memory needs 4 MiB, 2 MiB available"
         );
         assert!(h("in_use", Os::Linux).unwrap().contains("busy"));
+        assert_eq!(
+            h("download_failed", Os::Linux).as_deref(),
+            Some("Try again. Is the network up?")
+        );
+        let mut gone = Error::new("download_failed", "404");
+        gone.retryable = false;
+        assert_eq!(remedy(gone, Os::Linux).hint, None);
         assert_eq!(h("boot_failed", Os::Linux), None);
         assert_eq!(
             remedy(Error::new("daemon_unreachable", "x").with_hint("mine"), Os::Linux)
@@ -650,6 +666,12 @@ mod tests {
         let e = connect(&ctx, false, &mut |_| {}).unwrap_err();
         assert_eq!(e.code, "daemon_unreachable");
         assert!(e.hint.unwrap().contains("propel install box"));
+        // One elsewhere needs no program here, but its token.
+        ctx.env.set("PROPEL_HOST", "http://ci:7171");
+        let e = connect(&ctx, false, &mut |_| {}).unwrap_err();
+        assert_eq!((e.code.as_str(), e.exit_code()), ("unauthorized", 13));
+        assert!(e.hint.unwrap().contains("PROPEL_API_TOKEN"));
+        ctx.env.remove("PROPEL_HOST");
         ctx.env.set("PROPEL_ENGINE", "/opt/e");
         assert_eq!(program(&ctx), Some(PathBuf::from("/opt/e")));
     }
@@ -708,7 +730,7 @@ mod tests {
             "progress\n{\"error\":{\"code\":\"daemon_unreachable\",\"message\":\"nothing set up (`propel-engine setup` first)\",\"retryable\":true}}\n",
         );
         let e = locate(&ctx, &mut |_| {}).unwrap_err();
-        assert_eq!(e.message, "nothing set up (`propel update engine` first)");
+        assert_eq!(e.message, "nothing set up (`propel update runtime` first)");
         assert_eq!(e.exit_code(), 13);
         // An engine older than `connect`: clap's usage error.
         t.engine_cli(

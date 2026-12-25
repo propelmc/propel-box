@@ -1,10 +1,12 @@
 //! The commands, and what they share: [`Out`] (where output goes, and in which mode) and
 //! [`find_box`] (a box by name or id, refusing an instance Propel Box didn't start).
 //!
-//! **Output contract.** stdout is for scripts: the matched `--expect` lines, one JSON object
-//! under `--json`, a `-- <COMMAND>`'s own output, or what a command is asked for (`logs`, `ls`).
-//! stderr is for people: the header, progress, warnings, errors and log tails. Errors under
-//! `--json` are the JSON error body on stderr (`lib.rs`).
+//! **Output contract.** stdout is what was asked for: a console command's answer (with `--expect`
+//! the line that matched), `logs`, `ls`, a `-- <COMMAND>`'s own output, or one JSON object under
+//! `--json`. stderr is for people: the header, progress, warnings, errors and log tails. A command
+//! that fails under `--json` prints one object too, the error, on stderr (`lib.rs`), with what it
+//! had done by then in its `details`; `run` and `--doctor` print their report instead, the error in
+//! it.
 
 pub mod cache;
 pub mod cp;
@@ -15,9 +17,9 @@ pub mod run;
 use crate::api::Instance;
 use crate::client::Client;
 use crate::ctx::Ctx;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, code, exit};
 use crate::ui::{self, Mode, Ui};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Where output goes, and how.
 pub struct Out<'c> {
@@ -48,6 +50,18 @@ impl<'c> Out<'c> {
         )
     }
 
+    /// [`Out::ui`] of `run` and `start`, which take a while: with `--json` too it says how far they
+    /// are.
+    pub fn progress(&self) -> Ui {
+        let mode = if self.quiet { Mode::Quiet } else { Mode::Human };
+        Ui::new(
+            self.ctx.stderr.clone(),
+            self.ctx.style(),
+            mode,
+            self.ctx.stderr_tty,
+        )
+    }
+
     /// A line on stdout.
     pub fn line(&self, text: &str) {
         ui::write(&self.ctx.stdout, &format!("{text}\n"));
@@ -65,15 +79,83 @@ impl<'c> Out<'c> {
 
     /// Finds the runtime, showing the engine's progress (a VM starting) under a spinner.
     pub fn connect(&self, ui: &mut Ui) -> Result<Client<'c>> {
-        let sp = ui.spin("Connecting to Propel");
-        let c = Client::open(self.ctx, &mut |l| sp.substatus(l));
-        sp.finish();
-        c
+        ui.spin_late("Connecting to Propel", |say| Client::open(self.ctx, say))
+    }
+}
+
+/// What a command that does one thing to several (`stop --all`, `prune`) couldn't do. One that
+/// fails doesn't keep the others from their turn.
+#[derive(Default)]
+pub struct Failures {
+    /// `{id, name, error}` each, as `details.failed` shows them.
+    list: Vec<Value>,
+    /// A line for each, but for those that a stop signal kept.
+    said: Vec<String>,
+    first: Option<Error>,
+}
+
+impl Failures {
+    /// `what` couldn't be done to `id` (`Couldn't stop lab`).
+    pub fn add(&mut self, what: &str, id: &str, name: Option<&str>, e: Error) {
+        self.list
+            .push(json!({ "id": id, "name": name, "error": e.to_json()["error"] }));
+        let stopped = e.code == code::CANCELLED;
+        if !stopped {
+            self.said.push(format!("{what}: {}", e.message));
+        }
+        // A stop is why the command ended, whatever failed before it.
+        if self.first.is_none() || stopped {
+            self.first = Some(e);
+        }
+    }
+
+    /// Why it is no use to try the others: a stop signal, no runtime, or a store that stays busy.
+    pub fn fatal(&self) -> Option<&Error> {
+        self.first
+            .as_ref()
+            .filter(|e| e.code == code::CANCELLED || e.runtime_down() || e.store_busy())
+    }
+
+    /// All of them as one error, with the first one's code: `2 of 4 <what>`, where `done` worked.
+    /// `more`: what the command did, for `details`.
+    pub fn into_error(self, ui: &mut Ui, done: usize, what: &str, more: Value) -> Option<Error> {
+        let mut e = self.first?;
+        let (n, of) = (self.list.len(), self.list.len() + done);
+        match &self.said[..] {
+            [only] if of == 1 => e.message.clone_from(only),
+            said => {
+                said.iter().for_each(|s| ui.warning(s));
+                if e.code != code::CANCELLED {
+                    e.message = format!("{n} of {of} {what}");
+                }
+            }
+        }
+        Some(e.add_details(more).add_details(json!({ "failed": self.list })))
+    }
+}
+
+/// A server that didn't come up from its snapshot in time is no `--expect` that failed.
+pub fn not_up(mut e: Error) -> Error {
+    if e.code == code::TIMEOUT {
+        e.code = code::RESTORE_FAILED.to_owned();
+        e.message = format!("The server didn't come up in time: {}", e.message);
+    }
+    e
+}
+
+/// Ctrl-C is how following a log ends, so it is no failure. (SIGTERM still is.)
+pub fn followed(r: Result<u8>) -> Result<u8> {
+    match r {
+        Err(e) if e.code == code::CANCELLED && e.exit_code() == exit::SIGINT => Ok(exit::PASS),
+        r => r,
     }
 }
 
 /// The `owner` of the servers Propel Box starts.
 pub const OWNER: &str = "box";
+
+/// The `owner` of a `propel dev` session's server.
+const DEV_OWNER: &str = "dev";
 
 /// Whether an instance is one Propel Box started: its owner says so, whatever snapshot it is on (a
 /// checkpoint puts it on one of another name). One without an owner (an older runtime's, or from
@@ -85,21 +167,24 @@ pub fn is_box(i: &Instance) -> bool {
     }
 }
 
-/// Whether an instance has the name that a `propel dev` session gives its server: `dev-` and 12 hex
-/// digits, then `-next` for one that takes another's place (`ServerHost` in propelmc/propel-dev).
-/// It has no owner.
+/// Whether an instance is the server of a `propel dev` session: its owner says so. One without an
+/// owner is told by the name that a session gives it: `dev-` and 12 hex digits, then `-next` for one
+/// that takes another's place (`ServerHost` in propelmc/propel-dev).
 fn is_dev_server(i: &Instance) -> bool {
-    let id = i.name.as_deref().and_then(|n| n.strip_prefix("dev-"));
-    i.owner.is_none()
-        && id
-            .map(|id| id.strip_suffix("-next").unwrap_or(id))
-            .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    if let Some(o) = &i.owner {
+        return o == DEV_OWNER;
+    }
+    i.name
+        .as_deref()
+        .and_then(|n| n.strip_prefix("dev-"))
+        .map(|id| id.strip_suffix("-next").unwrap_or(id))
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The box named `target` (a name or id).
 pub fn find_box(client: &Client<'_>, target: &str) -> Result<Instance> {
     let i = client.instance(target).map_err(|e| {
-        if e.code == crate::error::code::NOT_FOUND {
+        if e.code == code::NOT_FOUND {
             Error::not_found(format!("No box is called {target:?}")).with_hint("'propel box ls' lists them")
         } else {
             e
@@ -119,7 +204,7 @@ pub fn find_box(client: &Client<'_>, target: &str) -> Result<Instance> {
 
 /// An instance as `--json` shows it.
 pub fn instance_json(i: &Instance) -> Value {
-    serde_json::json!({
+    json!({
         "id": i.id,
         "name": i.name,
         "state": i.state,
@@ -162,6 +247,7 @@ mod tests {
         };
         assert!(named("dev-0123456789ab-next", None));
         assert!(!named("dev-0123456789ab", Some("ci")));
+        assert!(named("my-plugin", Some("dev")));
         for name in ["dev-db", "dev-0123456789abc", "dev-0123456789ag", "0123456789ab"] {
             assert!(!named(name, None), "{name}");
         }

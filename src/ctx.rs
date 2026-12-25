@@ -239,12 +239,14 @@ impl Runner for ProcessRunner {
 }
 
 /// The machine, as `run` sees it.
+#[derive(Clone)]
 pub struct Ctx {
     pub env: Env,
     /// Where scripts read: matched `--expect` lines, `--json` objects, logs.
     pub stdout: Sink,
     /// Where people read: progress, headers, errors.
     pub stderr: Sink,
+    pub stdin_tty: bool,
     pub stdout_tty: bool,
     pub stderr_tty: bool,
     pub os: Os,
@@ -273,6 +275,7 @@ impl Ctx {
             env: Env::from_process(),
             stdout,
             stderr,
+            stdin_tty: std::io::stdin().is_terminal(),
             stdout_tty: std::io::stdout().is_terminal(),
             stderr_tty: std::io::stderr().is_terminal(),
             os: Os::current(),

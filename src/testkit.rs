@@ -579,6 +579,7 @@ fn snapshot(id: &str, name: &str, kind: &str, version: &str) -> Value {
         "artifacts": {"vmstate": {"bytes": 0},
                       "mem": {"bytes": 2u64 << 30, "tiers": {"disk": {"bytes": 1u64 << 30}}}},
         "guest": {"server": {"type": kind, "version": version, "build": 100}},
+        "fingerprint": {"memory_mib": 2048, "vcpus": 4},
         "stats": {"boot_to_ready_ms": 2000.0},
     })
 }
@@ -1525,6 +1526,7 @@ impl TestEnv {
             stdout: self.out.clone(),
             stderr: self.err.clone(),
             stdout_tty: false,
+            stdin_tty: false,
             stderr_tty: false,
             os: Os::Linux,
             runner: self.runner.clone(),
@@ -1554,6 +1556,23 @@ impl TestEnv {
 
     pub fn run(&self, args: &[&str]) -> (u8, String, String) {
         self.run_with(&self.ctx(), args)
+    }
+
+    /// Sends `sig` to the next run on `ctx` once it has printed `text`, however long that takes.
+    pub fn stop_once_said(&self, ctx: &Ctx, sig: i32, text: &'static str) -> std::thread::JoinHandle<()> {
+        let sinks = [self.out.clone(), self.err.clone()];
+        for b in &sinks {
+            b.lock().expect("a sink").clear(); // what the run before said
+        }
+        let signal = ctx.signal;
+        std::thread::spawn(move || {
+            let said = |b: &Buf| String::from_utf8_lossy(&b.lock().expect("a sink")).contains(text);
+            let give_up = std::time::Instant::now() + Duration::from_secs(60);
+            while !sinks.iter().any(said) && std::time::Instant::now() < give_up {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            signal.store(sig, std::sync::atomic::Ordering::SeqCst);
+        })
     }
 
     /// A file under the test directory.

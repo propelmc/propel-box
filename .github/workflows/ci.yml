@@ -83,6 +83,25 @@ jobs:
       # Unit tests against the fake runtime, and the built binary end to end.
       - run: cargo test --locked
 
+  # What every module of Propel has to do alike (docs/module-contract.md in propelmc/propel), as far
+  # as that shows without a runtime.
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: propelmc/propel
+          ref: 7cf4fb2f0b6ddc054dc844c16faa51eea6fc7604
+          path: target/propel
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: contract
+      - run: cargo build --locked
+      - run: target/propel/scripts/check-module.sh target/debug/propel-box
+
   # The release build of the Linux targets: static, and runs anywhere.
   musl:
     name: musl (${{ matrix.target }})

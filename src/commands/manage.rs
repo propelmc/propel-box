@@ -1,21 +1,24 @@
 //! A running box, by name or id: `exec`, `reset`, `logs`, `stop`. Each refuses an instance
 //! Propel Box didn't start ([`super::find_box`]).
 //!
-//! - `exec <box> "<cmd>" [--expect RE] [--timeout DUR]`: one console line; the matched line on
-//!   stdout (exit 10 when nothing matched).
+//! - `exec <box> "<cmd>" [--expect RE] [--timeout DUR]`: one console line; its answer on stdout, with
+//!   `--expect` the line that matched (exit 10 when none did).
 //! - `reset <box>`: back to its snapshot (`POST …/reset`): a fresh server under the same name.
 //! - `logs <box> [--follow] [--tail N] [--boot]`: the log since the box was restored (`--boot`:
 //!   since the server's first boot, when the snapshot was built), on stdout; `--json` prints it
 //!   once as `{box, lines, next}` (`next`: the offset to read on from), so not with `--follow`.
-//!   Notes on stderr: that nothing was logged since the restore, where the first boot's log is,
-//!   and which of the first boot's errors mean nothing ([`crate::logscan::EXPECTED`]).
-//! - `stop <box>` / `stop --all`: kill it (and remove a `--no-cache` box's snapshot).
+//!   Notes on stderr: that nothing was logged since the restore, where the first boot's log is
+//!   (`--follow` says it before it waits),
+//!   and which of the first boot's errors mean nothing ([`crate::logscan::EXPECTED`]). Ctrl-C ends
+//!   `--follow` with 0.
+//! - `stop <box>` / `stop --all`: kill it (and remove a `--no-cache` box's snapshot). When one won't
+//!   stop, the others still do; the error says how many didn't, and `--json` has both in its
+//!   `details` (`stopped`, `failed`).
 
-use super::{Out, find_box, instance_json, is_box};
+use super::{Failures, Out, find_box, instance_json, is_box};
 use crate::api::strip_ansi;
 use crate::cli::{ExecArgs, LogsArgs, Step, StopArgs, TargetArgs};
 use crate::error::{Error, Result, code, exit};
-use crate::ui::Ui;
 use crate::{logscan, units};
 use serde_json::json;
 
@@ -29,7 +32,7 @@ pub fn exec(out: &Out<'_>, a: &ExecArgs) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let inst = find_box(&client, &a.target)?;
-    let v = super::run::exec_step(out, &client, &inst.id, &step, &mut ui)?;
+    let v = super::run::exec_step(out, &client, &inst.id, &step, &mut ui, false)?;
     if out.json {
         out.json_out(&v);
     }
@@ -44,7 +47,7 @@ pub fn reset(out: &Out<'_>, a: &TargetArgs) -> Result<u8> {
     let sp = ui.spin(&format!("Resetting {}", inst.handle()));
     let r = client.reset(&inst.id);
     sp.finish();
-    let new = r?;
+    let new = r.map_err(super::not_up)?;
     if out.json {
         out.json_out(&instance_json(&new));
     } else {
@@ -66,61 +69,43 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let inst = find_box(&client, &a.target)?;
-    let mut from = if a.boot { Some(0) } else { inst.log_offset };
+    let from = if a.boot { Some(0) } else { inst.log_offset };
     let color = out.ctx.stdout_color();
     let show = |text: &str| out.line(&if color { text.to_owned() } else { strip_ansi(text) });
-    let mut printed = false;
-    let mut expected = false;
-    let notes = |ui: &mut Ui, printed: bool, expected: bool| {
-        if !printed && !a.boot {
-            ui.status("Nothing logged since the box started from its snapshot");
-            ui.status(&format!(
-                "'propel box logs {} --boot' shows the server's first boot",
-                inst.handle()
-            ));
-            ui.end_view();
-        } else if expected && a.boot {
-            ui.status(
-                "Errors about the yggdrasil public key and Paper's version, and the warnings about \
-                 root and offline mode, are expected: the snapshot is built offline, in a VM of its own",
-            );
-            ui.end_view();
-        }
-    };
-    if out.json || a.tail.is_some() {
-        let (text, next) = client.log_text(&inst.id, from)?;
-        let lines: Vec<&str> = text.lines().collect();
-        let last = &lines[lines.len().saturating_sub(a.tail.unwrap_or(usize::MAX))..];
-        if out.json {
-            let last: Vec<String> = last.iter().map(|l| strip_ansi(l)).collect();
-            out.json_out(&json!({ "box": inst.handle(), "lines": last, "next": next.unwrap_or(0) }));
-            return Ok(exit::PASS);
-        }
-        for l in last {
-            show(l);
-        }
-        from = next;
-        if !a.follow {
-            notes(
-                &mut ui,
-                !lines.is_empty(),
-                logscan::has_expected(&last.join("\n")),
-            );
-            return Ok(exit::PASS);
-        }
+    let (text, mut next) = client.log_text(&inst.id, from)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let last = &lines[lines.len().saturating_sub(a.tail.unwrap_or(usize::MAX))..];
+    if out.json {
+        let last: Vec<String> = last.iter().map(|l| strip_ansi(l)).collect();
+        out.json_out(&json!({ "box": inst.handle(), "lines": last, "next": next.unwrap_or(0) }));
+        return Ok(exit::PASS);
     }
-    loop {
-        client.logs(&inst.id, from, a.follow, &mut |ev| {
+    for l in last {
+        show(l);
+    }
+    if lines.is_empty() && !a.boot {
+        ui.status("Nothing logged since the box started from its snapshot");
+        ui.status(&format!(
+            "'propel box logs {} --boot' shows the server's first boot",
+            inst.handle()
+        ));
+        ui.end_view();
+    } else if a.boot && logscan::has_expected(&last.join("\n")) {
+        ui.status(
+            "Errors about the yggdrasil public key and Paper's version, and the warnings about \
+             root and offline mode, are expected: the snapshot is built offline, in a VM of its own",
+        );
+        ui.end_view();
+    }
+    if !a.follow {
+        return Ok(exit::PASS);
+    }
+    let mut follow = || loop {
+        client.logs(&inst.id, next, true, &mut |ev| {
             show(ev.text.trim_end_matches(['\n', '\r']));
-            printed = true;
-            expected |= logscan::has_expected(&ev.text);
-            from = Some(ev.next);
+            next = Some(ev.next);
             Ok(true)
         })?;
-        if !a.follow {
-            notes(&mut ui, printed, expected);
-            return Ok(exit::PASS);
-        }
         out.ctx.check_stopped()?;
         match client.instance(&inst.id) {
             Ok(i) if i.is_live() => {}
@@ -129,7 +114,8 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
             _ => return Ok(exit::PASS),
         }
         std::thread::sleep(out.ctx.poll);
-    }
+    };
+    super::followed(follow())
 }
 
 /// `propel box stop`.
@@ -141,12 +127,14 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
         None => client.instances(true)?.into_iter().filter(is_box).collect(),
     };
     let mut stopped = Vec::new();
-    let mut first_err = None;
+    let mut failed = Failures::default();
     for i in &targets {
-        // One that won't stop doesn't keep the others running.
-        if let Err(e) = client.kill(&i.id) {
-            ui.warning(&format!("Couldn't stop {}: {}", i.handle(), e.message));
-            first_err.get_or_insert(e);
+        let killed = failed
+            .fatal()
+            .map_or_else(|| client.kill(&i.id), |e| Err(e.clone()));
+        if let Err(e) = killed {
+            let what = format!("Couldn't stop {}", i.handle());
+            failed.add(&what, &i.id, i.name.as_deref(), e);
             continue;
         }
         // A --no-cache box's snapshot goes with it.
@@ -159,11 +147,16 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
     if targets.is_empty() {
         ui.status("No boxes are running");
     }
-    if out.json {
-        out.json_out(&json!({ "stopped": stopped }));
-    }
+    let done = json!({ "stopped": stopped });
+    let failed = failed.into_error(&mut ui, stopped.len(), "boxes didn't stop", done.clone());
     ui.end_view();
-    first_err.map_or(Ok(exit::PASS), Err)
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if out.json {
+        out.json_out(&done);
+    }
+    Ok(exit::PASS)
 }
 
 #[cfg(test)]
@@ -207,6 +200,13 @@ mod tests {
         assert_eq!(code, 10);
         assert!(err.contains("nothing matching"), "{err}");
         assert!(err.contains("players online:"), "the lines it printed: {err}");
+        let (code, out, err) = t.run(&["exec", "b1", "list"]);
+        assert_eq!(
+            (code, out.as_str()),
+            (0, "There are 0 of a max of 20 players online:\n"),
+            "its answer is what was asked for"
+        );
+        assert!(!err.contains("players online"), "{err}");
         let (code, out, _) = t.run(&["exec", "b1", "list", "--json"]);
         assert_eq!(code, 0);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -214,6 +214,52 @@ mod tests {
         assert_eq!(t.run(&["exec", "other", "list"]).0, 14);
         assert_eq!(t.run(&["exec", "b1", "list", "--expect", "("]).0, 14);
         assert_eq!(t.run(&["exec", "b1", "list", "--timeout", "x"]).0, 14);
+    }
+
+    #[test]
+    fn a_reset_that_takes_too_long_is_no_failed_check() {
+        let t = TestEnv::new();
+        with_box(&t);
+        let late = Reply::status(408, "timeout", "the clock step took too long");
+        t.engine.script("POST /v1/instances/i-1/reset", late);
+        let (code, _, err) = t.run(&["reset", "b1"]);
+        assert_eq!(code, 11, "{err}");
+        assert!(err.contains("didn't come up in time"), "{err}");
+    }
+
+    #[test]
+    fn boxes_that_do_not_stop_are_named() {
+        let t = TestEnv::new();
+        with_box(&t);
+        // Those that won't stop: the others do, and one object says all of it.
+        let stuck = |message: &str| Reply::status(500, "internal", message);
+        t.engine.add_instance("i-4", "b4", "snp_1");
+        t.engine.add_instance("i-5", "b5", "snp_1");
+        t.engine.script("DELETE /v1/instances/i-4", stuck("stuck"));
+        t.engine.script("DELETE /v1/instances/i-5", stuck("busy"));
+        let (code, out, err) = t.run(&["stop", "--all", "--json"]);
+        assert_eq!((code, out.as_str()), (1, ""));
+        let v: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["message"], "2 of 4 boxes didn't stop");
+        let details = &v["error"]["details"];
+        assert_eq!(details["stopped"].as_array().unwrap().len(), 2);
+        let failed: Vec<_> = details["failed"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            (&failed[0]["id"], &failed[0]["name"]),
+            (&json!("i-4"), &json!("b4"))
+        );
+        assert_eq!(failed[1]["error"]["message"], "busy");
+        with_box(&t);
+        let (_, _, err) = t.run(&["stop", "--all"]);
+        assert!(
+            err.contains("Couldn't stop b4: stuck")
+                && err.contains("Couldn't stop b5: busy")
+                && err.contains("✗  2 of 4 boxes didn't stop"),
+            "{err}"
+        );
+        let (_, _, err) = t.run(&["stop", "b4"]);
+        assert!(err.contains("✗  Couldn't stop b4: stuck"), "{err}");
+        assert_eq!(err.matches("b4").count(), 1, "said once: {err}");
     }
 
     #[test]
@@ -239,7 +285,7 @@ mod tests {
         assert_eq!(code, 0);
         assert!(err.contains("Stopped b1"));
         let left: Vec<_> = t.engine.instances().iter().map(|i| i["name"].clone()).collect();
-        assert_eq!(left, ["other"], "only boxes stop");
+        assert!(left.iter().all(|n| n == "other"), "only boxes stop: {left:?}");
         let (_, _, err) = t.run(&["stop", "--all"]);
         assert!(err.contains("No boxes are running"));
     }
@@ -326,14 +372,17 @@ mod tests {
         let t = TestEnv::new();
         with_box(&t);
         let ctx = t.ctx();
-        let flag = ctx.signal;
-        let h = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            flag.store(2, std::sync::atomic::Ordering::SeqCst);
-        });
+        let h = t.stop_once_said(&ctx, 2, "three");
         let (code, out, _) = t.run_with(&ctx, &["logs", "b1", "--follow", "--tail", "1"]);
         h.join().unwrap();
-        assert_eq!(code, 130);
+        assert_eq!(code, 0, "Ctrl-C is how it ends");
         assert_eq!(out, "three\n");
+        // Nothing to print yet: said before it waits. A SIGTERM isn't its normal end.
+        let ctx = t.ctx();
+        let h = t.stop_once_said(&ctx, 15, "Nothing logged since");
+        let (code, _, err) = t.run_with(&ctx, &["logs", "b2", "--follow"]);
+        h.join().unwrap();
+        assert_eq!(code, 143);
+        assert!(err.contains("Nothing logged since"), "{err}");
     }
 }
