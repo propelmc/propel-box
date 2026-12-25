@@ -118,6 +118,16 @@ path or filename. `scripts/privacy-check.sh` runs in the pre-commit hook and CI'
 types as in `scripts/check-commit-msg.sh`, which the commit-msg hook and CI's `pr-title` job (a
 PR title is its squash commit) run.
 
+**The subject says literally what the commit changes**, and so does a PR's title: a verb first (add,
+remove, fix, rename, reduce), then the command, setting or part that changed, in at most 72
+characters. Someone who doesn't know the reason must still see what was done. The problem behind it,
+what users notice and what was measured go into the body.
+
+| Not | But |
+|---|---|
+| `feat: propel box knows the project it stands in` | `feat: use the current project's recipe and plugin by default` |
+| `feat: save a prepared box and start new servers from it` | `feat: add snapshot command and --from option for saved servers` |
+
 ## Testing Standards
 
 **Aim for 100% coverage on every new module.** Before claiming completion, walk every public
