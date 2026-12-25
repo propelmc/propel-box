@@ -1465,7 +1465,8 @@ fn cached(t: &TestEnv, id: &str, name: &str, day: u32, gib: u64) {
     t.engine.edit_snapshot(
         id,
         &json!({"created_at": format!("2026-11-{day:02}T10:00:00Z"),
-                "artifacts": {"mem": {"tiers": {"disk": {"bytes": gib << 30}}}}}),
+                // The 2 GiB of its memory are in RAM.
+                "bytes": (2 + gib) << 30}),
     );
 }
 

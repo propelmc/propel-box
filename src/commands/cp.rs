@@ -44,7 +44,7 @@
 //! **Output:** what was copied and how long it took; `--json`: `{box, from, to, files, bytes,
 //! warnings}`, `to` being where it ended up. Wrong arguments exit with 14, as does a SRC that isn't
 //! there (`not_found`), what doesn't fit, and a script that failed in the box; one that took too
-//! long with 13, like a box without `debug_exec`; an answer that isn't the script's with 1.
+//! long with 10, a box without `debug_exec` with 13; an answer that isn't the script's with 1.
 
 use super::{Out, find_box};
 use crate::api::{SHELL_ARG, SHELL_CAPTURE, SHELL_LINE, ShellExecRequest, ShellExecResponse, strip_ansi};

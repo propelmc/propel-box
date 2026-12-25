@@ -1316,7 +1316,7 @@ mod tests {
     fn snap(id: &str, mins: i64, gib: u64, usable: bool) -> Snapshot {
         let at = mins_before(mins);
         serde_json::from_value(json!({"id": id, "eligible": usable, "created_at": at,
-            "artifacts": {"mem": {"tiers": {"disk": {"bytes": gib << 30}}}}}))
+            "bytes": gib << 30}))
         .unwrap()
     }
 
