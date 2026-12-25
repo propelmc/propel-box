@@ -64,7 +64,8 @@ or on gVisor, and any with `--no-layers`: use that to see whether a plugin minds
 - **Room:** a build takes about twice the server's memory, or about once and more time when no
   more is free. A running server takes about twice its memory too (its snapshot in memory, plus
   all the server itself may come to write; servers on one snapshot share the first half). So
-  6 GiB of free memory run one 2 GiB server at a time, and two 1 GiB ones side by side. What
+  6 GiB of free memory run one 2 GiB server at a time, and two 1 GiB ones side by side. 1 GiB is
+  enough for a plain Paper server with a player or two; with plugins, give it at least 1280 MiB. What
   doesn't fit waits (`--wait-capacity`); a smaller `--mem` fits more at once. On Windows the memory
   is WSL's (`memory=` in `%UserProfile%\.wslconfig`). A Mac never refuses for memory, it swaps:
   there a build waits only for a free place among the servers, or for disk space, about the
