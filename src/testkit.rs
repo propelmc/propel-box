@@ -1526,6 +1526,7 @@ impl TestEnv {
             stdout: self.out.clone(),
             stderr: self.err.clone(),
             stdout_tty: false,
+            stdin_tty: false,
             stderr_tty: false,
             os: Os::Linux,
             runner: self.runner.clone(),

@@ -94,8 +94,8 @@ makes a new snapshot; `paper@1.21.4#232` stays on that one.
 | `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr |
 
 With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. That needs a
-terminal; without one (in CI, say), `run` wants something to check. The server is always removed at
-the end, also after an error or Ctrl-C.
+terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants something to check.
+The server is always removed at the end, also after an error or Ctrl-C.
 
 **Exit codes:** `0` passed, or you ended the log with Ctrl-C; a `COMMAND`'s own; `10` an `--expect`
 didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable;

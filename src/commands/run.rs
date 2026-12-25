@@ -50,9 +50,9 @@
 //! line that matched), then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
 //! for each extra port, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE`
 //! (unset on a Unix socket) set, whose exit code becomes ours. With neither, the server's log is
-//! followed until Ctrl-C, which is then a normal end (0); without a terminal nobody would press that,
-//! so it is refused before anything starts (14). `start` stops after the plugin check and leaves the
-//! server running.
+//! followed until Ctrl-C, which is then a normal end (0). With a terminal on neither stdin nor stderr
+//! nobody would press that, so it is refused before anything starts (14). `start` stops after the
+//! plugin check and leaves the server running.
 //!
 //! **Extra ports** (`[network] ports` in the recipe; no flag) keep the number the runtime gives
 //! them on this machine, so that several boxes of one recipe run side by side. Each is shown (`run`,
@@ -902,7 +902,7 @@ fn run_and_clean_up(out: &Out<'_>, args: &RunArgs, m: &ArgMatches, report: &mut 
     let follows = steps.is_empty() && args.command.is_empty();
     let players = steps.is_empty() || !args.command.is_empty();
     let plan = Plan::from_args(&args.server, players, &out.ctx.env)?;
-    if follows && !out.ctx.stderr_tty {
+    if follows && !out.ctx.stdin_tty && !out.ctx.stderr_tty {
         return Err(
             Error::invalid("Nothing to check, and no terminal to follow the server's log on")
                 .with_hint("Say what to check (--exec, or -- COMMAND), or use 'propel box start'"),

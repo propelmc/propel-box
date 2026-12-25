@@ -208,6 +208,14 @@ fn a_run_with_nothing_to_check_needs_a_terminal() {
         "{err}"
     );
     assert!(t.engine.seen().is_empty(), "before anything is built");
+    // `run … 2>&1 | tee run.log` in one: Ctrl-C comes from stdin's.
+    ctx.stdin_tty = true;
+    ctx.signal = t.ctx().signal;
+    let h = stop_later(ctx.signal, 2, 300);
+    let (code, _, err) = t.run_with(&ctx, &PAPER);
+    h.join().unwrap();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("Following the server log"), "{err}");
 }
 
 #[test]
