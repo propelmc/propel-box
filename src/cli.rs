@@ -161,7 +161,7 @@ pub struct ServerArgs {
     /// A propel.toml (or its directory) to start from; a SERVER replaces its [server]
     #[arg(long, value_name = "PATH")]
     pub recipe: Option<PathBuf>,
-    /// A server saved with 'propel box snapshot' to start from. A --plugin that it has too replaces it
+    /// A server saved with 'propel box snapshot' to start from. A --plugin jar that it has too replaces that one (not one from Modrinth)
     #[arg(long, value_name = "NAME", conflicts_with = "recipe")]
     pub from: Option<String>,
     /// The project in DIR (default: here): the server of its propel.toml with the plugin it built. Meant anyway in a folder with a propel.toml when SERVER, --recipe and --from are all left out

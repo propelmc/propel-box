@@ -68,7 +68,7 @@ use crate::cli::PruneArgs;
 use crate::client::{Client, PRUNE_GRACE, Removal};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result, code, exit};
-use crate::saved::{Saved, Store};
+use crate::saved::{Over, Saved, Store};
 use crate::ui::Ui;
 use crate::units;
 use serde_json::{Value, json};
@@ -669,6 +669,12 @@ fn prune_named(out: &Out<'_>, names: &[String], yes: bool) -> Result<u8> {
         Some(cache) => named(cache, &names)?,
         None => Vec::new(),
     };
+    // What the question is about, and nothing that comes in its place meanwhile.
+    let over = |s: &Saved| match &store {
+        Some(store) if !yes => Over::Only(store.mark(&s.name)),
+        _ => Over::Any,
+    };
+    let over: Vec<Over> = saved.iter().map(over).collect();
     let said: Vec<String> = saved
         .iter()
         .map(|s| format!("{} ({})", s.name, snapshot::about(s)))
@@ -679,11 +685,15 @@ fn prune_named(out: &Out<'_>, names: &[String], yes: bool) -> Result<u8> {
     }
     let mut tally = Tally::default();
     let mut failed = Failures::default();
-    for s in &saved {
-        match store.as_ref().map_or(Ok(()), |store| store.remove(&s.name)) {
+    for (s, over) in saved.iter().zip(&over) {
+        match store.as_ref().map_or(Ok(()), |store| store.remove(&s.name, over)) {
             Ok(()) => {
-                let size = units::human_bytes(s.bytes);
-                ui.success(&format!("Removed {} ({size})", s.name), None);
+                let size = if s.damaged {
+                    String::new()
+                } else {
+                    format!(" ({})", units::human_bytes(s.bytes))
+                };
+                ui.success(&format!("Removed {}{size}", s.name), None);
                 tally.removed_saved(s);
             }
             Err(e) => failed.add(&format!("Couldn't remove {}", s.name), &s.name, Some(&s.name), e),

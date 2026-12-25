@@ -100,7 +100,7 @@ makes a new snapshot; `paper@1.21.4#232` stays on that one.
 
 With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. That needs a
 terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants something to check.
-The server is always removed at the end, also after an error or Ctrl-C.
+The server is always removed at the end, also after an error, Ctrl-C or a closed terminal.
 
 **Exit codes:** `0` passed, or you ended the log with Ctrl-C; a `COMMAND`'s own; `10` an `--expect`
 didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable;
@@ -226,30 +226,42 @@ propel run --from network --project -- npm test
 propel box start --from network
 ```
 
-- **What is in it:** the worlds, the plugins' jars and their data, the configuration, and how the server
-  was started (version and build, memory, `server.properties`, Java options). It is a folder in
-  Propel's home, `box-saved/network`, with a `propel.toml` that you can read and change.
+- **What is in it:** the worlds, the plugins' (or mods') jars and their data, the configuration,
+  `server.properties` as it is in the box (without the port, which Propel sets), and how the server was
+  started (version and build, memory, Java options). It is a folder in Propel's home,
+  `box-saved/network`, with a `propel.toml` that you can read and change.
 - **What isn't:** what a plugin has only in memory. The worlds are saved first, and the box goes on
   running, but nothing makes a plugin write its data. With `--stop` it does: that ends the server in
   the ordinary way, so that everything is saved and every database closed, and with it the box. Nor is
-  there anything from outside the server (a database elsewhere), the logs, or the recipe's warmup
-  commands. If something else is left out, or a file changed while it was copied, it says so.
+  there anything from outside the server (a database elsewhere), the logs, empty folders, or the
+  recipe's warmup commands. If something else is left out, or a file changed while it was copied, it
+  says so.
+- **`--stop` tries it first:** all is copied once while the server still runs. If it doesn't fit, or no
+  server would start from it, nothing is stopped. If something fails after the stop all the same, the
+  box's files stay for 15 minutes, and the same command goes on from there.
+- **Programs** that a plugin keeps in its folder are saved, but aren't executable on the new server. They
+  are named.
 - **A new jar:** a plugin that you bring (`--plugin`, `--project`) takes the place of the saved one of the
-  same name, and finds its data. One from Modrinth doesn't: its name is only known later.
+  same name (of a Fabric mod: the same id), and finds its data. One from Modrinth doesn't: its name is
+  only known later.
 - **The first start** from it, and the first one with a new jar, builds a snapshot, as with every other
   server; those after it are as quick as ever.
 - **It stays** until you remove it with `propel box prune network`, which asks (`-y`: don't).
   Nothing else removes it, not even `propel box prune --all`. A second `snapshot` of the same name asks,
-  too, and puts the new one in place of the old once it is complete.
+  too, and puts the new one in place of the old once it is complete and a server would start from it.
 - **Look through it before you give it to anybody.** A plugin's configuration can hold a database's
   password, and the worlds have the data of everybody who played there. Only you can read the folder.
   You accepted the EULA for the box, and its recipe says so.
 - **It isn't a backup:** it is on the same disk.
-- **Killed in between** (Ctrl-C is fine), it can leave the box with automatic saving off. The next
+- **Killed in between** (Ctrl-C and a closed terminal are fine), it can leave the box with automatic saving off. The next
   `propel box snapshot` of that box turns it on again, and so does `propel box reset`.
 - **`--json`** prints `{name, box, server, path, files, bytes, saved_at, stopped, warnings}`.
-- **Room:** as with [`cp`](#copying-files), it waits, packed, in the server's `/tmp`. Beside the main
-  world it takes up to 4,000 files. If there are more, the folders with the most are left out.
+  The `details` of an error say with `--stop` what the `server` does (`running`, `stopping`, or
+  `stopped` with `files_kept_s`), and `saving: "off"` if that couldn't be turned on again.
+- **Room:** as with [`cp`](#copying-files), it waits, packed, in the server's `/tmp` (`tmp_mib` under
+  `[vm]` in the recipe, by default 256). Beside the main world a new server gets up to 4,000 files. If
+  there are more, the folders with the most are only kept for you, in `left-out/` beside the saved
+  server's files.
 - It needs `debug_exec`, as `cp` does. Velocity has no world: copy its plugins with `cp`.
 
 ## Other commands

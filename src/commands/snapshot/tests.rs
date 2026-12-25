@@ -10,11 +10,99 @@ fn table(text: &str) -> Table {
 #[test]
 fn a_server_properties_is_read_as_the_server_writes_it() {
     let p = properties("#Minecraft\nlevel-name=my world\nmotd=a\\: b\\=c\nempty=\n!x=y\nnothing\n");
-    assert_eq!(p.len(), 3);
+    assert_eq!(p.len(), 4);
     assert_eq!(
-        (&*p["level-name"], &*p["motd"], &*p["empty"]),
-        ("my world", "a: b=c", "")
+        (&*p["level-name"], &*p["motd"], &*p["empty"], &*p["nothing"]),
+        ("my world", "a: b=c", "", "")
     );
+    // All that Java reads, for one that a person or a plugin wrote.
+    for (text, key, value) in [
+        ("a : b ", "a", "b "),
+        ("  a\tb=c", "a", "b=c"),
+        ("a\\ b=c", "a b", "c"),
+        ("a=b\\\n   c\r\nx=y", "a", "bc"),
+        ("a=b\\\\\nc=d", "a", "b\\"),
+        ("a=\\u00a7c\\ud83d\\ude00\\n\\t\\q\\u12", "a", "§c😀\n\tq12"),
+        ("a=x\\", "a", "x"),
+    ] {
+        let p = properties(text);
+        assert_eq!(p.get(key).map(String::as_str), Some(value), "{text:?}: {p:?}");
+    }
+}
+
+#[test]
+fn the_settings_of_the_box_go_into_the_recipe() {
+    let read = "level-name=my world\nserver-port=25565\nwhite-list=true\nview-distance=5\n\
+                motd=\\u00a7c a\\: b\\nc\\\\d\nresource-pack=https\\://x/y?a\\=b\nlead=\\  x\n";
+    let props = properties(read);
+    let mut said = Vec::new();
+    let t = settings(&props, &mut said);
+    let want = "level-name = \"my world\"\nwhite-list = true\nview-distance = 5\n\
+                motd = '§c a: b\\nc\\\\d'\nresource-pack = \"https://x/y?a=b\"\nlead = '\\  x'\n";
+    assert_eq!(t, table(want));
+    assert!(said.is_empty(), "{said:?}");
+    // The runtime writes them as they are, and the server reads the same.
+    let written: String = t
+        .iter()
+        .map(|(k, v)| match v {
+            toml::Value::String(s) => format!("{k}={s}\n"),
+            v => format!("{k}={v}\n"),
+        })
+        .collect();
+    let mut again = properties(&written);
+    again.insert("server-port".into(), "25565".into());
+    assert_eq!(again, props);
+    // What it can't have is named.
+    let props = properties("server-port=25570\nlevel-name=../x\na\\ b=c\n");
+    assert_eq!(level(&props), "world");
+    assert!(settings(&props, &mut said).is_empty());
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(
+        said.iter()
+            .any(|s| s.contains("server-port=25570 of server.properties"))
+    );
+}
+
+#[test]
+fn a_server_is_pinned_to_what_the_box_runs() {
+    let mut snap = Snapshot::default();
+    let mut of = |kind: &str, build: Option<u64>, server: &str, loaders: &str| {
+        snap.guest.server.kind = kind.into();
+        snap.guest.server.version = "1.21.4".into();
+        snap.guest.server.build = build;
+        let mut t = table(server);
+        let known = pin(&mut t, &snap, loaders);
+        (t["type"].as_str().unwrap().to_owned(), known, t)
+    };
+    let pinned = |(kind, known, _): (String, bool, Table)| (kind, known);
+    let to = |kind: &str, known| (kind.to_owned(), known);
+    assert_eq!(
+        pinned(of("paper", Some(232), "type = \"paper@1.21.4\"", "")),
+        to("paper@1.21.4#232", true)
+    );
+    // Fabric has no build, and the runtime doesn't say its loader: the box has it.
+    let fabric = "type = \"fabric@1.21.4\"";
+    assert_eq!(
+        pinned(of("fabric", None, fabric, "0.16.9")),
+        to("fabric@1.21.4+0.16.9", true)
+    );
+    assert_eq!(pinned(of("fabric", None, fabric, "")), to("fabric@1.21.4", false));
+    let kept = "type = \"fabric@1.21.4+0.16.9\"";
+    assert_eq!(
+        pinned(of("fabric", None, kept, "0.16.9\n0.17.0")),
+        to("fabric@1.21.4+0.16.9", true)
+    );
+    // A jar of one's own comes out of the box; one from the web is fetched again.
+    let (kind, _, jar) = of(
+        "paper",
+        None,
+        "type = \"paper\"\njar = \"/x/mine.jar\"\nsha256 = \"a\"",
+        "",
+    );
+    assert!(!jar.contains_key("sha256"));
+    assert_eq!((&*kind, jar["jar"].as_str()), ("paper", Some("server/paper.jar")));
+    let (kind, _, web) = of("paper", None, "type = \"paper\"\nurl = \"https://x/y.jar\"", "");
+    assert_eq!((&*kind, web["url"].as_str()), ("paper", Some("https://x/y.jar")));
 }
 
 #[test]
@@ -42,37 +130,18 @@ fn what_changed_is_named() {
 
 #[test]
 fn the_recipe_is_the_boxs_with_its_files() {
-    let mut snap = Snapshot::default();
-    snap.guest.server.kind = "paper".into();
-    snap.guest.server.version = "1.21.4".into();
-    snap.guest.server.build = Some(232);
     let files = Files {
         jars: vec!["plugins"],
         others: vec!["ops.json".into()],
     };
-    let base = "[server]\ntype = \"paper@1.21.4\"\neula = true\n[java]\nargs = [\"-Da=b\"]\n\
+    let base = "[server]\ntype = \"paper@1.21.4#232\"\neula = true\n[java]\nargs = [\"-Da=b\"]\n\
                 [snapshot]\nsettle = \"5s\"\nwarmup = [\"lp creategroup a\"]\n";
-    let t = recipe(table(base), "net", &snap, Some("world"), &files);
+    let t = recipe(table(base), "net", Some("world"), &files);
     let want = "name = \"net\"\nplugins = [\"server/plugins\"]\n\
                 [server]\ntype = \"paper@1.21.4#232\"\neula = true\n[java]\nargs = [\"-Da=b\"]\n\
                 [snapshot]\nsettle = \"5s\"\n[world]\npath = \"server/world\"\n\
                 [[files]]\nsrc = \"server/ops.json\"\ndest = \"ops.json\"\n";
     assert_eq!(t, table(want));
-    // A jar of one's own comes out of the box; one from the web is fetched again.
-    let of = |server: &str| {
-        let t = recipe(table(server), "net", &snap, None, &Files::default());
-        t["server"].as_table().unwrap().clone()
-    };
-    let jar = of("[server]\ntype = \"paper\"\njar = \"mine.jar\"\n");
-    assert_eq!(
-        (&jar["type"], &jar["jar"]),
-        (&"paper".into(), &"server/paper.jar".into())
-    );
-    let web = of("[server]\ntype = \"paper\"\nurl = \"https://x/y.jar\"\n");
-    assert_eq!(
-        (&web["type"], &web["url"]),
-        (&"paper".into(), &"https://x/y.jar".into())
-    );
 }
 
 #[test]
@@ -83,14 +152,12 @@ fn a_box_with_an_unknown_recipe_is_asked() {
     snap.guest.server.build = Some(232);
     snap.fingerprint.memory_mib = 3072;
     snap.fingerprint.vcpus = 2;
-    let props = properties("server-port=25565\npvp=false\nview-distance=5\nmotd=hi\n");
     let want = "[server]\ntype = \"paper@1.21.4#232\"\neula = true\n\
-                [server.properties]\npvp = false\nview-distance = 5\nmotd = \"hi\"\n\
                 [vm]\nmemory_mib = 3072\nvcpus = 2\n";
-    assert_eq!(unknown(&snap, &props), table(want));
+    assert_eq!(unknown(&snap), table(want));
     // Without a build it is a jar of one's own.
     snap.guest.server.build = None;
-    let t = unknown(&snap, &props);
+    let t = unknown(&snap);
     assert_eq!(
         (&t["server"]["type"], &t["server"]["jar"]),
         (&"paper".into(), &"paper.jar".into())
@@ -101,7 +168,7 @@ fn a_box_with_an_unknown_recipe_is_asked() {
 fn what_is_beside_the_world() {
     let d = tempfile::tempdir().unwrap();
     let write = |p: &str| {
-        let p = d.path().join(p);
+        let p = d.path().join(SERVER).join(p);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, "x").unwrap();
     };
@@ -120,7 +187,18 @@ fn what_is_beside_the_world() {
     assert_eq!(f.jars, ["plugins"]);
     assert_eq!(f.others, ["ops.json", "plugins/A/lib/c.jar", "worldly/level.dat"]);
     assert!(left.is_empty());
-    // Too many: the folder with the most goes as a whole, also from the disk.
+    // What macOS makes is named, unless it is the world's.
+    for f in ["plugins/._A.jar", "plugins/A/.DS_Store", "world/.DS_Store"] {
+        write(f);
+    }
+    let f = beside(d.path(), "world", &mut left).unwrap();
+    assert_eq!((f.jars.len(), f.others.len()), (1, 3));
+    assert_eq!(
+        left,
+        ["what macOS makes by itself: plugins/._A.jar, plugins/A/.DS_Store"]
+    );
+    left.clear();
+    // Too many: the folder with the most goes as a whole, but isn't lost.
     for i in 0..MAX_FILES {
         write(&format!("plugins/map/tiles/{i}"));
     }
@@ -130,8 +208,9 @@ fn what_is_beside_the_world() {
         left,
         ["plugins/map (4000 files, and at most 4000 fit beside the world)"]
     );
-    assert!(!d.path().join("plugins/map/tiles/0").exists());
-    assert_eq!(size(d.path()).unwrap().files, 6);
+    assert!(!d.path().join("server/plugins/map/tiles/0").exists());
+    assert!(d.path().join("left-out/plugins/map/tiles/0").exists());
+    assert_eq!(size(&d.path().join(SERVER)).unwrap().files, 7);
 }
 
 #[test]
@@ -294,21 +373,26 @@ mod shell {
             (&json!("lab"), &json!("lab")),
             "its own name"
         );
-        assert_eq!((&v["stopped"], &v["files"]), (&json!(false), &json!(7)));
+        assert_eq!((&v["stopped"], &v["files"]), (&json!(false), &json!(8)));
         let said: Vec<&str> = v["warnings"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|w| w.as_str())
             .collect();
-        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(said.len(), 5, "{said:?}");
         assert!(
             said[0].contains("had it open: plugins/Log/db.sqlite. That"),
             "{said:?}"
         );
         assert!(said[1].contains("plugins/link\" (a symlink)"), "{said:?}");
         assert!(said[2].contains("b\" (a recipe can't name it)"), "{said:?}");
-        assert!(said[3].contains("warmup commands"), "{said:?}");
+        assert!(
+            said[3].contains("box-saved/lab/left-out, for yourself"),
+            "{said:?}"
+        );
+        assert!(said[4].contains("warmup commands"), "{said:?}");
+        assert!(store(&t).dir("lab").join("left-out/plugins/a\\b").exists());
         // From a machine that didn't start the box.
         let t = with_box();
         let (code, _, err) = t.run(&["snapshot", "lab"]);
@@ -331,6 +415,20 @@ mod shell {
         t.engine.on_exec("save-off", &["Saving is already turned off"]);
         assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
         assert_eq!(lines(&t), ["save-off", "save-all flush"]);
+        // Whatever goes wrong then, it isn't taken for a killed one's.
+        t.engine.on_exec("save-all flush", &["Unknown command"]);
+        assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 11);
+        t.engine.on_exec("save-all flush", &["Saved the game"]);
+        assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 0);
+        assert!(!lines(&t).contains(&"save-on".to_owned()), "{:?}", lines(&t));
+        // Another line that says "already".
+        let t = with_box();
+        t.engine.on_exec(
+            "save-off",
+            &["Automatic saving is now disabled", "[Shop] Bob is already here"],
+        );
+        assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+        assert_eq!(lines(&t).last().unwrap(), "save-on");
         // Off already, as a killed one of these left it.
         let t = with_box();
         t.engine.on_exec("save-off", &["Saving is already turned off"]);
@@ -373,19 +471,25 @@ mod shell {
 
     /// A JDK whose `jcmd` does as if the server had stopped at once.
     fn with_jdk(t: &TestEnv, said: &str) {
-        let tool = |name: &str, text: &str| {
-            let p = t.path("bin").join(name);
-            write(&p, format!("#!/bin/sh\n{text}\n"));
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        tool("javac", "[ -s Hold.java ]");
-        tool("jar", "[ -s manifest ]");
+        tool(t, "javac", "[ -s Hold.java ]");
+        tool(t, "jar", "[ -s manifest ]");
         tool(
+            t,
             "jcmd",
             &format!("for d; do :; done; : > \"$d/stopped\"; echo '{said}'"),
         );
+    }
+
+    /// A program `name` for the box's scripts, instead of its own.
+    fn tool(t: &TestEnv, name: &str, text: &str) {
+        let p = t.path("bin").join(name);
+        write(&p, format!("#!/bin/sh\nPATH=/usr/bin:/bin\n{text}\n"));
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         t.engine.set_guest_path(&t.path("bin"));
     }
+
+    /// What `tar` says and does in a full box.
+    const FULL: &str = "{ echo 'tar: No space left on device' >&2; exit 2; }";
 
     #[test]
     fn stop_ends_the_server_in_the_ordinary_way_first() {
@@ -402,7 +506,7 @@ mod shell {
             !err.contains("last wrote it") && !err.contains("Copied while"),
             "{err}"
         );
-        assert_eq!(lines(&t), ["stop"]);
+        assert_eq!(lines(&t), ["save-all flush", "stop"]);
         assert!(t.engine.instances().is_empty(), "the box is gone");
         assert!(store(&t).find("net").is_some());
         // Where that can't be done, the server isn't stopped.
@@ -411,28 +515,319 @@ mod shell {
         let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
         assert_eq!(code, 14, "{err}");
         assert!(err.contains("return code: 102"), "{err}");
-        assert!(lines(&t).is_empty() && !err.contains("has stopped"), "{err}");
+        assert!(err.contains("lab goes on running"), "{err}");
+        assert!(!lines(&t).contains(&"stop".into()), "{err}");
     }
 
     #[test]
     fn what_fails_after_a_stop_can_be_tried_again() {
         let t = with_box();
         with_jdk(&t, "return code: 0");
-        let tar = t.path("bin/tar");
-        write(
-            &tar,
-            "#!/bin/sh\necho 'tar: No space left on device' >&2; exit 2\n",
+        // It only gets full once the server has stopped.
+        let stopped = t.engine.guest_tmp("i-1").join("propel-box-hold/stopped");
+        tool(
+            &t,
+            "tar",
+            &format!("[ ! -e {} ] || {FULL}\ntar \"$@\"", stopped.display()),
         );
-        std::fs::set_permissions(&tar, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
         assert_eq!(code, 14, "{err}");
         assert!(err.contains("has stopped, and nothing is saved"), "{err}");
-        assert!(err.contains("run the same command again"), "{err}");
+        assert!(
+            err.contains("stay for another") && err.contains("run the same command again"),
+            "{err}"
+        );
         assert_eq!(t.engine.instances().len(), 1);
-        std::fs::remove_file(tar).unwrap();
+        // The same for a program; and it knows how long ago that was.
+        let ago = SystemTime::now() - Duration::from_secs(300);
+        let ago = ago.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        write(&stopped, ago.to_string());
+        let (code, _, err) = t.run(&["snapshot", "lab", "--stop", "--json"]);
+        assert_eq!(code, 14, "{err}");
+        let v: Value = serde_json::from_str(&err).unwrap();
+        let details = &v["error"]["details"];
+        assert_eq!(details["server"], "stopped");
+        let left = details["files_kept_s"].as_u64().unwrap();
+        assert!((540..=600).contains(&left), "{left}");
+        assert!(
+            v["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("run the same command again"),
+            "{v}"
+        );
+        // Then the archive has another place, too.
+        tool(
+            &t,
+            "tar",
+            &format!("case \"$*\" in */i-1/tmp/*) {FULL};; esac\ntar \"$@\""),
+        );
         let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
         assert_eq!(code, 0, "{err}");
-        assert_eq!(lines(&t), ["stop"], "once");
+        assert_eq!(lines(&t), ["save-all flush", "stop"], "once");
+    }
+
+    #[test]
+    fn nothing_is_stopped_before_it_is_known_to_fit() {
+        let refused = |t: &TestEnv, why: &str| {
+            let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+            assert_eq!(code, 14, "{err}");
+            assert!(err.contains(why), "{err}");
+            assert!(err.contains("lab goes on running: nothing was stopped"), "{err}");
+            assert_eq!(lines(t), ["save-all flush"]);
+            assert_eq!(store(t).tidy(), 0);
+            assert!(store(t).list().is_empty());
+        };
+        // Too little room for the archive.
+        let t = with_box();
+        with_jdk(&t, "return code: 0");
+        tool(&t, "df", "echo 'x 100 100 0 100% /'");
+        refused(&t, "lab has 0 B for that in its /tmp");
+        // Two names that are one to this disk: it needn't be one that tells upper from lower case.
+        let t = with_box();
+        with_jdk(&t, "return code: 0");
+        tool(&t, "tar", "tar \"$@\" ./ops.json");
+        refused(&t, "is there twice");
+        // An answer for programs.
+        let (_, _, err) = t.run(&["snapshot", "lab", "--stop", "--json"]);
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["details"]["server"], "running", "{v}");
+    }
+
+    #[test]
+    fn what_no_recipe_can_have_is_kept_beside() {
+        let t = with_box();
+        with_jdk(&t, "return code: 0");
+        for i in 0..=MAX_FILES {
+            write(
+                t.engine.server_dir("i-1").join(format!("arena/region/{i}.mca")),
+                "x",
+            );
+        }
+        let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(t.engine.instances().is_empty());
+        assert!(err.contains("Left out arena/region (4001 files"), "{err}");
+        let dir = store(&t).dir("lab");
+        assert!(dir.join("left-out/arena/region/1.mca").exists());
+        assert!(!dir.join("server/arena/region/1.mca").exists());
+        assert_eq!(t.run(&["start", "--from", "lab"]).0, 0);
+    }
+
+    #[test]
+    fn a_stop_signal_after_the_stop_says_what_is_happening() {
+        let t = with_box();
+        with_jdk(&t, "return code: 0");
+        // The server takes its time.
+        tool(&t, "jcmd", "echo 'return code: 0'");
+        let ctx = t.ctx();
+        let stop = t.stop_once_said(&ctx, 2, "the server is stopping");
+        let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab", "--stop"]);
+        stop.join().unwrap();
+        assert_eq!(code, 130, "{err}");
+        assert!(
+            err.contains("The server of lab is stopping, and nothing is saved yet"),
+            "{err}"
+        );
+        assert!(
+            err.contains("stay for 15m") && err.contains("run the same command again"),
+            "{err}"
+        );
+        // Again while it is still stopping: that is waited for, and nothing is tried with it.
+        let stopped = t.engine.guest_tmp("i-1").join("propel-box-hold/stopped");
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            write(stopped, "");
+        });
+        let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+        server.join().unwrap();
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(lines(&t), ["save-all flush", "stop"]);
+    }
+
+    #[test]
+    fn saving_that_stays_off_is_said() {
+        let t = with_box();
+        let gone = Reply::status(503, "instance_not_ready", "gone");
+        // save-off, save-all flush and the scripts pass.
+        for _ in 0..6 {
+            t.engine.script_once(EXEC, Reply::pass());
+        }
+        t.engine.script_once(EXEC, gone);
+        let (_, _, err) = t.run(&["snapshot", "lab"]);
+        assert!(err.contains("Automatic saving of lab is still off"), "{err}");
+        assert!(err.contains("'propel box exec lab save-on' turns it on"), "{err}");
+        let mark = t.engine.guest_tmp("i-1").join("propel-box-save-off");
+        assert!(mark.exists(), "for the next one to turn it on");
+        t.engine.on_exec("save-off", &["Saving is already turned off"]);
+        assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 0);
+        assert_eq!(lines(&t).last().unwrap(), "save-on");
+        assert!(!mark.exists());
+    }
+
+    #[test]
+    fn what_the_server_was_set_to_is_saved() {
+        let t = with_box();
+        store(&t).keep_recipe(
+            "box-paper-1",
+            "[server]\ntype = \"paper@1.21.4\"\neula = true\n[server.properties]\npvp = true\n",
+        );
+        write(
+            t.engine.server_dir("i-1").join("server.properties"),
+            "level-name=world\nwhite-list=true\npvp=false\nserver-port=25565\n",
+        );
+        assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+        let text = std::fs::read_to_string(store(&t).recipe("lab")).unwrap();
+        let want = "level-name = \"world\"\nwhite-list = true\npvp = false\n";
+        assert_eq!(table(&text)["server"]["properties"], table(want).into());
+    }
+
+    #[test]
+    fn a_fabric_server_starts_again_with_another_jar_of_a_mod() {
+        let t = with_box();
+        t.engine.edit_snapshot(
+            "snp_1",
+            &json!({"guest": {"server": {"type": "fabric", "version": "1.21.4", "build": 0}}}),
+        );
+        let server = t.engine.server_dir("i-1");
+        std::fs::remove_dir_all(server.join("plugins")).unwrap();
+        std::fs::create_dir_all(server.join("mods")).unwrap();
+        write(
+            server.join("libraries/net/fabricmc/fabric-loader/0.16.9/a.jar"),
+            "x",
+        );
+        let jar = |at: &str| {
+            let to = t.path(at);
+            let id = r#"{"id": "mymod", "version": "1"}"#;
+            crate::plugins::tests::jar(&to, &[("fabric.mod.json", id), ("a/B.class", at)]);
+            to
+        };
+        std::fs::copy(jar("mymod-1.0.jar"), server.join("mods/mymod-1.0.jar")).unwrap();
+        let (code, _, err) = t.run(&["snapshot", "lab", "--name", "net"]);
+        assert_eq!(code, 0, "{err}");
+        let recipe = std::fs::read_to_string(store(&t).recipe("net")).unwrap();
+        assert!(recipe.contains("\"fabric@1.21.4+0.16.9\""), "{recipe}");
+        let new = jar("mymod-1.1.jar").display().to_string();
+        let (code, _, err) = t.run(&["start", "--from", "net", "--plugin", &new]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            err.contains("server/mods/mymod-1.0.jar in net is left out"),
+            "{err}"
+        );
+        let sent = t.engine.seen_of("POST /v1/snapshots").pop().unwrap().body;
+        assert!(sent.to_string().contains("mymod-1.1.jar"), "{sent}");
+        assert!(!sent.to_string().contains("mymod-1.0.jar"), "{sent}");
+    }
+
+    #[test]
+    fn a_server_jar_of_ones_own_is_saved_too() {
+        let t = with_box();
+        t.engine
+            .edit_snapshot("snp_1", &json!({"guest": {"server": {"build": 0}}}));
+        let mine = t.path("mine.jar");
+        crate::plugins::tests::jar(&mine, &[("a/B.class", "")]);
+        let sha = crate::inputs::sha256_file(&mine).unwrap().0;
+        store(&t).keep_recipe(
+            "box-paper-1",
+            &format!(
+                "[server]\ntype = \"paper\"\neula = true\njar = {:?}\nsha256 = {sha:?}\n",
+                mine.display().to_string()
+            ),
+        );
+        let saved = || std::fs::read(store(&t).dir("lab").join("server/paper.jar")).unwrap();
+        assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+        assert_eq!(saved(), b"paper.jar", "the box's");
+        // The runtime patched it, so the box has only what came of it.
+        std::fs::remove_file(t.engine.server_dir("i-1").join("paper.jar")).unwrap();
+        assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 0);
+        assert_eq!(saved(), std::fs::read(&mine).unwrap());
+        write(&mine, "another");
+        let (code, _, err) = t.run(&["snapshot", "lab", "-y"]);
+        assert_eq!(code, 14, "{err}");
+        assert!(err.contains("isn't in the box any more"), "{err}");
+        assert!(err.contains("Put it back to "), "{err}");
+    }
+
+    #[test]
+    fn one_that_can_not_be_read_is_not_replaced_unasked() {
+        let t = with_box();
+        assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+        write(store(&t).dir("lab").join("saved.json"), "{");
+        write(store(&t).dir("lab").join("precious"), "x");
+        let (code, _, err) = t.run(&["snapshot", "lab"]);
+        assert_eq!(code, 14, "{err}");
+        assert!(
+            err.contains("lab is there already (what it is can't be read)"),
+            "{err}"
+        );
+        assert!(store(&t).dir("lab").join("precious").exists());
+        assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 0);
+        assert!(!store(&t).dir("lab").join("precious").exists());
+    }
+
+    #[test]
+    fn programs_stay_programs_and_are_named() {
+        let t = with_box();
+        let f = t.engine.server_dir("i-1").join("plugins/Tunnel/agent");
+        write(&f, "#!/bin/sh\n");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, _, err) = t.run(&["snapshot", "lab"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            err.contains("Not executable on a new server") && err.contains("plugins/Tunnel/agent"),
+            "{err}"
+        );
+        let saved = store(&t).dir("lab").join("server/plugins/Tunnel/agent");
+        let mode = std::fs::metadata(saved).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// [`HOLD`] and the scripts around it with a real JDK, on a JVM of our own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_jvm_waits_for_its_files() {
+        use std::process::{Command, Stdio};
+        let has = |tool: &str| Command::new(tool).arg("--help").output().is_ok();
+        if !["java", "javac", "jar", "jcmd"].into_iter().all(has) {
+            assert!(std::env::var_os("CI").is_none(), "no JDK");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let held = d.path().join("held").display().to_string();
+        write(
+            d.path().join("Main.java"),
+            "class Main { public static void main(String[] a) throws Exception { System.in.read(); System.exit(0); } }",
+        );
+        let mut jvm = Command::new("java")
+            .args(["-Xmx64m", "Main.java"])
+            .current_dir(d.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Only that one: this machine may have others.
+        let arm = ARM.replace("/proc/[0-9]*", &format!("/proc/{}", jvm.id()));
+        assert_ne!(arm, ARM);
+        let sh = |script: &str, args: &[&str]| {
+            let r = Command::new("sh")
+                .args(["-c", script, "sh"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            String::from_utf8(r.stdout).unwrap()
+        };
+        sh(&arm, &[&held, HOLD]);
+        // Once is enough.
+        sh(&arm, &[&held, "no Java"]);
+        assert_eq!(sh(WAIT, &[&held, "1"]), "", "it runs");
+        drop(jvm.stdin.take());
+        let ago: u64 = sh(WAIT, &[&held, "300"]).trim().parse().unwrap();
+        assert!(ago < 30, "{ago}");
+        std::thread::sleep(Duration::from_millis(500));
+        let ended = jvm.try_wait().unwrap();
+        jvm.kill().unwrap();
+        jvm.wait().unwrap();
+        assert!(ended.is_none(), "{ended:?}");
     }
 
     #[test]
@@ -640,18 +1035,16 @@ mod shell {
     #[test]
     fn a_file_that_changed_is_a_warning() {
         let t = with_box();
-        let tar = t.path("bin/tar");
-        write(
-            &tar,
-            "#!/bin/sh\n/usr/bin/tar \"$@\" || /bin/tar \"$@\"\necho 'tar: ./ops.json: file changed as we read it' >&2\nexit 1\n",
+        tool(
+            &t,
+            "tar",
+            "tar \"$@\"\necho 'tar: ./ops.json: file changed as we read it' >&2\nexit 1",
         );
-        std::fs::set_permissions(&tar, std::fs::Permissions::from_mode(0o755)).unwrap();
-        t.engine.set_guest_path(&t.path("bin"));
         let (code, _, err) = t.run(&["snapshot", "lab"]);
         assert_eq!(code, 0, "{err}");
         assert!(err.contains("maybe not whole: ops.json"), "{err}");
         // An answer that isn't the script's.
-        write(&tar, "#!/bin/sh\nexit 0\n");
+        tool(&t, "tar", "exit 0");
         assert_ne!(t.run(&["snapshot", "lab", "-y"]).0, 0);
         assert!(store(&t).find("lab").is_some(), "the old one stays");
         let wrong = json!({"status": 0, "stdout": "x", "stderr": ""});

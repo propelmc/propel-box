@@ -91,13 +91,14 @@ use crate::ctx::Env;
 use crate::error::{Error, Result, code, exit};
 use crate::project::{self, Project};
 use crate::recipe::{self, Built, Layers, Spec};
-use crate::saved::{Saved, Store};
+use crate::saved::{Lock, Saved, Store};
 use crate::ui::{self, Ui};
 use crate::{engine, inputs, logscan, plugins, signals, units};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Log lines shown under a failure.
@@ -109,6 +110,8 @@ pub struct Plan {
     pub layers: Layers,
     /// The saved server whose recipe those have (`--from`).
     pub from: Option<Saved>,
+    /// Held until its files were read: none of them is replaced meanwhile.
+    pub reading: Option<Arc<Lock>>,
     /// Whose recipe and plugin those have.
     pub project: Option<Project>,
     pub meta: Option<Value>,
@@ -182,17 +185,27 @@ impl Plan {
         };
         let mut recipe = s.recipe.clone();
         let mut own = Vec::new();
+        let mut reading = None;
         let from = match &s.from {
             Some(name) => {
                 let store = Store::of(ctx)?;
-                let from = store.get(name)?;
+                let from;
+                (from, reading) = store.get(name)?;
                 recipe = Some(store.recipe(name));
                 // It has the plugins that were in the box: what is brought now is meant instead.
                 let jars = s
                     .plugins
                     .iter()
                     .filter_map(|p| recipe::jars(Path::new(p), "", None).ok());
-                own.extend(jars.flatten().filter_map(|(jar, _)| plugins::name(&jar)));
+                let software = recipe::software(&Layers {
+                    spec: spec.clone(),
+                    recipe: recipe.clone(),
+                    ..Layers::default()
+                })?;
+                own.extend(
+                    jars.flatten()
+                        .filter_map(|(jar, _)| recipe::called(&jar, &software)),
+                );
                 Some(from)
             }
             None => None,
@@ -216,6 +229,7 @@ impl Plan {
         Ok(Plan {
             layers,
             from,
+            reading: reading.map(Arc::new),
             project,
             meta,
             name: s.name.clone(),
@@ -331,6 +345,7 @@ impl<'c> Session<'c> {
         }
         self.built = Some(built);
         self.upload(ui)?;
+        self.plan.reading = None;
         if let Some(n) = &self.built.as_ref().expect("built").bake_note {
             ui.status(n);
         }

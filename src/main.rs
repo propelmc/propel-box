@@ -1,4 +1,4 @@
-//! The `propel-box` binary: installs the SIGINT/SIGTERM handlers (`signals.rs`), runs
+//! The `propel-box` binary: installs the signal handlers (`signals.rs`), runs
 //! [`propel_box::run`] on the real machine and exits with its code.
 
 use std::process::ExitCode;

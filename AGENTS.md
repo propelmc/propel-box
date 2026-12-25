@@ -69,8 +69,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **The EULA is never implied** (`recipe.rs`): `--eula` or the recipe's own `eula = true`.
 - **A plugin's doubt keeps the bake** (`plugins.rs`): `bake = false` only when every plugin is a
   local jar declaring no `libraries:` or `loader:`.
-- **Cleanup always runs** (`commands/run.rs`): an error, a failed check, SIGINT or SIGTERM kill
-  the box (named before its spawn is sent) unless `--keep-on-fail`; a `--no-cache` or broken
+- **Cleanup always runs** (`commands/run.rs`): an error, a failed check, SIGINT, SIGTERM or SIGHUP
+  kill the box (named before its spawn is sent) unless `--keep-on-fail`; a `--no-cache` or broken
   snapshot goes too. Propel Box only touches `box-` snapshots and its own instances: those whose
   `owner` is `box` or, where the runtime doesn't record owners, made from a `box-` snapshot
   (`commands::is_box`).
@@ -95,9 +95,10 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   recipe and the jar that nobody named are printed with path and age, and a choice that isn't clear
   is an error with the names. Propel Box builds nothing.
 - **A saved server goes only by its name** (`saved.rs`, `commands/snapshot.rs`): it can't be made again.
-  `prune NAME` asks; no other `prune` and no budget takes one. A new one is written completely before
-  it takes the place of an old one, and only this user can read it. The box it is of goes on as it
-  was: saving is on again after every error.
+  `prune NAME` asks; no other `prune` and no budget takes one. A new one is written completely, and
+  its recipe built, before it takes the place of the one the user was asked about, and only this user
+  can read it. No server is stopped before a trial copy of it worked. What isn't in it is said. The box
+  goes on as it was: saving is on again after every error, or that is said, too.
 - **Others' servers are shown, never touched** (`commands/cache.rs::others`): `ls` says what else
   takes room and how to end it.
 

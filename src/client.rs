@@ -247,6 +247,14 @@ impl<'c> Client<'c> {
         self.pace.set(Pace::Calm);
     }
 
+    /// Does `f` as after [`Client::calm`], and goes on as before.
+    pub fn calmly<T>(&self, f: impl FnOnce() -> T) -> T {
+        let was = self.pace.replace(Pace::Calm);
+        let done = f();
+        self.pace.set(was);
+        done
+    }
+
     /// From now on a stop signal cuts requests short again, and none may stay silent longer than
     /// [`BRISK_IDLE`]: for retention, which neither a stop nor a hung runtime may hold up.
     pub fn brisk(&self) {

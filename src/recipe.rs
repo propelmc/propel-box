@@ -119,6 +119,11 @@ fn valid_version(v: &str) -> bool {
     !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+/// Whether the engine takes `b` as a server's build.
+fn is_build(b: &str) -> bool {
+    b.bytes().all(|c| c.is_ascii_digit()) && b.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
 /// A server spec, `<software>@<version>[#<build>|+<loader>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec {
@@ -149,12 +154,7 @@ impl Spec {
         // The engine's `parse_server_type`: `#` first, then `+`.
         let (version, build, loader) = match rest.split_once('#') {
             Some((v, b)) => {
-                let n = b
-                    .bytes()
-                    .all(|c| c.is_ascii_digit())
-                    .then(|| b.parse::<u32>().ok())
-                    .flatten();
-                if !n.is_some_and(|n| n > 0) {
+                if !is_build(b) {
                     return Err(bad(format!("{s:?}: the build after '#' must be a number ≥ 1")));
                 }
                 (v, Some(b), None)
@@ -208,8 +208,8 @@ impl Spec {
 pub struct Layers {
     pub spec: Option<Spec>,
     pub recipe: Option<PathBuf>,
-    /// Plugins, by name, whose jar is among `plugins`: the recipe's of that name is left out. The
-    /// project's own one, and with `--from` whatever the command line brings.
+    /// Plugins, by name (Fabric's mods by id: [`called`]), whose jar is among `plugins`: the recipe's of
+    /// that name is left out. The project's own one, and with `--from` whatever the command line brings.
     pub own: Vec<String>,
     /// The entries of [`Built::published`] that turned out to be one of them.
     pub own_published: Vec<(serde_json::Value, String)>,
@@ -234,7 +234,7 @@ pub struct Built {
     /// `propel.toml` text.
     pub toml: String,
     /// Of that, what `propel box snapshot` can't read off the box: all but its files, and without what
-    /// Propel Box decided about the build.
+    /// Propel Box decided about the build. A server jar of one's own is there by its whole path here.
     pub kept: String,
     pub inputs: Vec<Input>,
     /// The snapshot name.
@@ -398,7 +398,7 @@ fn normalize_dest(p: &str) -> Option<String> {
 }
 
 /// Whether a normalized destination is one the engine writes itself, or under one.
-fn written_by_propel(dest: &str) -> bool {
+pub fn written_by_propel(dest: &str) -> bool {
     dest == SERVER_JAR
         || PROPEL_WRITES
             .iter()
@@ -650,16 +650,28 @@ pub fn software(l: &Layers) -> Result<String> {
         .ok_or_else(|| recipe_invalid("server.type: missing"))
 }
 
-/// Takes the plugins called `own` out of the recipe's list, as dev does with the project's: there is
-/// a jar of each already. What is gone, and the jars to skip in a directory that has others too.
+/// What the plugin in `jar` is called on a server that is `software`: there by its name, on Fabric by its
+/// id. One jar may be both.
+pub fn called(jar: &Path, software: &str) -> Option<String> {
+    if software == "fabric" {
+        plugins::mod_id(jar)
+    } else {
+        plugins::name(jar)
+    }
+}
+
+/// Takes the plugins ([`called`]) `own` out of the recipe's list, as dev does with the project's: there
+/// is a jar of each already. What is gone, and the jars to skip in a directory that has others too.
 fn leave_out(
     t: &mut Table,
     dir: &Path,
+    software: &str,
     own: &[String],
     published: &[(serde_json::Value, String)],
 ) -> (Vec<(String, String)>, BTreeSet<PathBuf>) {
     let (mut gone, mut skip) = (Vec::new(), BTreeSet::new());
-    let Some(list) = t.get_mut("plugins").and_then(Value::as_array_mut) else {
+    let key = if software == "fabric" { "mods" } else { "plugins" };
+    let Some(list) = t.get_mut(key).and_then(Value::as_array_mut) else {
         return (gone, skip);
     };
     list.retain(|p| {
@@ -681,7 +693,7 @@ fn leave_out(
         };
         let (of, mut mine) = (all.len(), 0);
         for (jar, name) in all {
-            let Some(own) = plugins::name(&jar).filter(|n| own.contains(n)) else {
+            let Some(own) = called(&jar, software).filter(|n| own.contains(n)) else {
                 continue;
             };
             let entry = if full.is_dir() {
@@ -752,7 +764,9 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
             }
             let mut skip = BTreeSet::new();
             if !l.own.is_empty() {
-                (left_out, skip) = leave_out(&mut t, &dir, &l.own, &l.own_published);
+                let kind = t.get("server").and_then(|s| s.get("type")?.as_str());
+                let kind = kind.map(software_of).unwrap_or_default();
+                (left_out, skip) = leave_out(&mut t, &dir, &kind, &l.own, &l.own_published);
                 let plugins = t.get("plugins").and_then(Value::as_array);
                 published.extend(plugins.into_iter().flatten().filter_map(published_plugin));
             }
@@ -779,6 +793,13 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         .and_then(Value::as_str)
         .ok_or_else(|| recipe_invalid("server.type: missing"))?
         .to_owned();
+    if let Some((_, b)) = server_type.split_once('#')
+        && !is_build(b)
+    {
+        return Err(recipe_invalid(format!(
+            "server.type: {server_type:?}: the build after '#' must be a number ≥ 1"
+        )));
+    }
     let software = software_of(&server_type);
     let proxy = software == "velocity";
 
@@ -904,6 +925,11 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     let write = |t: &Table| toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")));
     let mut kept = t.clone();
     kept.retain(|k, _| !["name", "plugins", "mods", "files", "world"].contains(&k));
+    if let Some(jar) = inputs.iter().find(|i| i.slot == Slot::ServerJar) {
+        let server = table(&mut kept, "server")?;
+        server.insert("jar".into(), jar.path.display().to_string().into());
+        server.insert("sha256".into(), jar.sha256.clone().into());
+    }
     let kept = write(&kept)?;
 
     let mut bake_note = None;

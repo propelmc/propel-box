@@ -547,13 +547,15 @@ pub fn http_date(t: std::time::SystemTime) -> String {
 }
 
 fn snapshot(id: &str, name: &str, kind: &str, version: &str) -> Value {
+    // As the engine says that there is none.
+    let build = if kind == "fabric" { 0 } else { 100 };
     json!({
         "id": id, "name": name, "state": "ready", "eligible": true, "cached": false,
         "created_at": "2026-12-01T10:00:00Z", "expires_at": "2099-01-01T00:00:00Z",
         "max_age_s": 86400, "bytes": (2u64 << 30) + (1 << 30), "hot_state": "present",
         "artifacts": {"vmstate": {"bytes": 0},
                       "mem": {"bytes": 2u64 << 30, "tiers": {"disk": {"bytes": 1u64 << 30}}}},
-        "guest": {"server": {"type": kind, "version": version, "build": 100}},
+        "guest": {"server": {"type": kind, "version": version, "build": build}},
         "fingerprint": {"memory_mib": 2048, "vcpus": 4},
         "stats": {"boot_to_ready_ms": 2000.0},
     })
@@ -1059,6 +1061,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
         .unwrap_or("paper")
         .to_owned();
     let (kind, version) = ty.split_once('@').unwrap_or((&ty, ""));
+    let own_jar = recipe
+        .get("server")
+        .is_some_and(|s| s.get("jar").or(s.get("url")).is_some());
     let ports: Vec<u16> = recipe
         .get("network")
         .and_then(|n| n.get("ports")?.as_array())
@@ -1085,6 +1090,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
         let id = format!("snp_{:016x}", s.next);
         let mut v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
         v["created_at"] = json!(rfc3339(s.now()));
+        if own_jar {
+            v["guest"]["server"]["build"] = json!(0);
+        }
         s.snapshots.push(v.clone());
         s.refs.insert(id.clone(), digests);
         s.ports.insert(id.clone(), ports);
@@ -1304,7 +1312,7 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
 }
 
 /// The command a shell-shaped `exec` runs: here, in the instance's stand-in for the guest
-/// ([`FakeEngine::server_dir`]), with `/tmp/…` arguments moved into its own.
+/// ([`FakeEngine::server_dir`]), with `/tmp/…` and `/run/…` arguments moved into its own.
 fn shell_command(
     s: &mut State,
     id: &str,
@@ -1336,9 +1344,12 @@ fn shell_command(
     }
     let guest = guest_dir(&s.guests, inst["id"].as_str().unwrap_or(""));
     let mut c = std::process::Command::new(argv[0]);
-    c.args(argv[1..].iter().map(|a| match a.strip_prefix("/tmp/") {
-        Some(rest) => guest.join("tmp").join(rest).display().to_string(),
-        None => (*a).to_owned(),
+    c.args(argv[1..].iter().map(|a| {
+        if a.starts_with("/tmp/") || a.starts_with("/run/") {
+            format!("{}{a}", guest.display())
+        } else {
+            (*a).to_owned()
+        }
     }));
     c.current_dir(guest.join("server"))
         .stdin(std::process::Stdio::null());
@@ -1374,10 +1385,11 @@ fn run_shell(mut c: std::process::Command) -> Reply {
     )
 }
 
-/// The stand-in for instance `id`'s guest under `guests`: `server/` and `tmp/`, made when missing.
+/// The stand-in for instance `id`'s guest under `guests`: `server/`, `tmp/` and `run/`, made when
+/// missing.
 fn guest_dir(guests: &std::path::Path, id: &str) -> PathBuf {
     let d = guests.join(id);
-    for sub in ["server", "tmp"] {
+    for sub in ["server", "tmp", "run"] {
         std::fs::create_dir_all(d.join(sub)).expect("guest directory");
     }
     d

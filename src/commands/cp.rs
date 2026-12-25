@@ -189,6 +189,7 @@ pub fn cp(out: &Out<'_>, a: &CpArgs) -> Result<u8> {
         client: &client,
         id: &inst.id,
         name: inst.handle(),
+        job: "Copying",
         spinner: ui.spin_only(&format!("Copying {way} {}", inst.handle())),
     };
     let copied = match &job {
@@ -465,6 +466,8 @@ pub(super) struct Guest<'a> {
     pub(super) client: &'a Client<'a>,
     pub(super) id: &'a str,
     pub(super) name: &'a str,
+    /// What it is asked for, for messages: `Copying`.
+    pub(super) job: &'static str,
     pub(super) spinner: Spinner,
 }
 
@@ -488,7 +491,10 @@ impl Guest<'_> {
             .map_err(|e| match e.code.as_str() {
                 code::ENV_UNSUPPORTED => Error::new(
                     code::ENV_UNSUPPORTED,
-                    "Copying needs a box with debug_exec, and this one was built with 'debug_exec = false'",
+                    format!(
+                        "{} needs a box with debug_exec, and this one was built with 'debug_exec = false'",
+                        self.job
+                    ),
                 )
                 .with_hint("Take that out of [snapshot] in its recipe, and start the box again"),
                 code::TIMEOUT => Error::new(
@@ -768,17 +774,22 @@ pub(super) fn failed(what: &str, r: &ShellExecResponse) -> Error {
     for l in &said[said.len().saturating_sub(5)..] {
         e = e.with_detail(l.chars().take(300).collect::<String>());
     }
-    if r.stderr.contains("No space left on device") {
+    if full(r) {
         e = e.with_hint(MORE_ROOM);
     }
     e
 }
 
+/// Whether a script failed because the box is full.
+pub(super) fn full(r: &ShellExecResponse) -> bool {
+    r.stderr.contains("No space left on device")
+}
+
 const MORE_ROOM: &str = "Copy less at once, or give the box more: tmp_mib (what is copied, packed; \
                          default 256) and run_mib (what its server writes; default 768) under [vm] in its recipe";
 
-/// The folder in the guest's `/tmp` that an archive waits in; removed when dropped, whatever
-/// happened, with what was unpacked beside its place.
+/// The folder in the guest (in `/tmp`, but for [`Stage::at`]) that an archive waits in; removed when
+/// dropped, whatever happened, with what was unpacked beside its place.
 pub(super) struct Stage<'g, 'a> {
     guest: &'g Guest<'a>,
     pub(super) dir: String,
@@ -787,10 +798,17 @@ pub(super) struct Stage<'g, 'a> {
 
 impl<'g, 'a> Stage<'g, 'a> {
     pub(super) fn new(guest: &'g Guest<'a>, beside: Option<String>) -> Stage<'g, 'a> {
+        let mut stage = Stage::at(guest, "/tmp");
+        stage.beside = beside;
+        stage
+    }
+
+    /// One in the guest's folder `place`.
+    pub(super) fn at(guest: &'g Guest<'a>, place: &str) -> Stage<'g, 'a> {
         Stage {
             guest,
-            dir: format!("/tmp/propel-box-cp-{}", tree::unique()),
-            beside,
+            dir: format!("{place}/propel-box-cp-{}", tree::unique()),
+            beside: None,
         }
     }
 
@@ -812,8 +830,8 @@ impl<'g, 'a> Stage<'g, 'a> {
 
 /// The bytes free in a box, where its `df` says it.
 pub(super) struct Free {
-    /// In `/tmp`.
-    tmp: Option<u64>,
+    /// Where the archive waits.
+    pub(super) tmp: Option<u64>,
     /// In the server directory.
     server: Option<u64>,
 }
@@ -845,9 +863,8 @@ impl Free {
 impl Drop for Stage<'_, '_> {
     fn drop(&mut self) {
         // After a stop signal too, which would cut an ordinary request short.
-        self.guest.client.calm();
         let args = std::iter::once(self.dir.clone()).chain(self.beside.clone());
-        let _ = self.guest.run("clean up", CLEAN, args, STEP);
+        let _ = (self.guest.client).calmly(|| self.guest.run("clean up", CLEAN, args, STEP));
     }
 }
 
