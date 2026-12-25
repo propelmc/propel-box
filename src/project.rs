@@ -9,45 +9,53 @@
 //! above it, but an error names it. In a build of several projects it is the one with the plugin;
 //! where only the folder above has a `propel.toml`, `--recipe propel.toml --project paper` takes both.
 //!
-//! **Which jar** ([`pick`]): plugin jars are those in `build/libs` (Maven: `target`) with a descriptor
-//! whose main class is in them, which leaves sources out. Of a plain jar and the one with everything in
-//! it (`-all`, `-shaded`; Maven's `original-…`), the latter. `build/propel/metadata.json`, which
-//! `propel dev`'s builds write, names the jar, whether or not that was built: it counts unless a
-//! newer jar of another version says that it is from before. Anything that isn't clear is an error with the
-//! names: an old plugin is never taken without a word. A `--plugin` that is the same plugin (by its
-//! name) goes before the project's.
+//! **Which jar** ([`pick`]): the one that `build/propel/metadata.json` names, which `propel dev`'s
+//! builds write, else the one plugin in `build/libs` (Maven: `target`). Of a plain jar and the one
+//! with everything in it (`-all`, `-shaded`; Maven's `original-…`), the latter.
 //!
-//! **Old jars:** a source file or build script newer than the jar is a warning, no error. Gradle
-//! leaves a jar alone when nothing in it changes, so it can't be sure. Propel Box builds nothing.
+//! **An old plugin is never taken for a new one.** The jar that was picked is compared with all
+//! others there, and with the sources and scripts of the whole build ([`newer`]):
+//! - One of the same plugin that was built after a change that the picked one doesn't have, or that has
+//!   another version and isn't older: nobody can tell which is meant, an error with the names.
+//! - A broken one ([`plugins::describe`]) that is newer is an error, too. The build made it, so it is
+//!   what is to be tried, and no server would load it.
+//! - Else a newer source is a warning. Gradle leaves a jar alone when nothing in it changes, so it
+//!   can't be sure. Propel Box builds nothing.
+//!
+//! A `--plugin` that is the project's plugin (by its name) goes before all of this.
 //!
 //! A folder with a `propel.toml` that nothing builds has no plugin; it is its recipe alone.
 
 use crate::ctx::Os;
 use crate::error::{Error, Result};
 use crate::plugins::{self, Descriptor};
-use crate::recipe::{self, Layers};
+use crate::recipe::{self, Layers, RECIPE};
 use crate::ui::Ui;
 use crate::units;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const RECIPE: &str = "propel.toml";
 const METADATA: &str = "build/propel/metadata.json";
-const GRADLE: &[&str] = &[
-    "build.gradle.kts",
-    "build.gradle",
-    "settings.gradle.kts",
-    "settings.gradle",
-];
+const SETTINGS: &[&str] = &["settings.gradle.kts", "settings.gradle"];
+const SCRIPTS: &[&str] = &["build.gradle.kts", "build.gradle"];
 const MAVEN: &str = "pom.xml";
+/// What a build adds to the names of jars that aren't to be run.
+const NOT_ALL: &[&str] = &["-sources", "-javadoc", "-tests"];
 
-/// A plugin jar.
+/// A plugin jar, or one that should be: then `is` says why no server would load it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Jar {
+struct Jar<T = Descriptor> {
     path: PathBuf,
     built: SystemTime,
-    descriptor: Descriptor,
+    is: T,
+}
+
+/// The jars where a build puts them, but those of sources and libraries.
+#[derive(Debug, Default)]
+struct Jars {
+    plugins: Vec<Jar>,
+    broken: Vec<Jar<String>>,
 }
 
 /// What a project gives to a server.
@@ -66,7 +74,6 @@ pub struct Project {
 
 /// The project in `dir` (the current folder: empty), put into `layers`.
 pub fn find(dir: &Path, layers: &mut Layers, os: Os) -> Result<Project> {
-    let shown = |p: &Path| p.display().to_string();
     if !here(dir).is_dir() {
         let e = Error::not_found(format!("--project {}: no such folder", dir.display()));
         // `--project paper@1.21.4`: the option took what was meant as the server.
@@ -90,17 +97,19 @@ pub fn find(dir: &Path, layers: &mut Layers, os: Os) -> Result<Project> {
         return Err(e.with_hint(match above(dir) {
             // One project of a build whose recipe is at the top, or just a folder in a project.
             Some(p) if is_built(dir) => {
-                let option = format!("--project {}", shown(dir));
-                let recipe = shown(&p.join(RECIPE));
-                format!("Take the one above it: --recipe {recipe} {}", option.trim_end())
+                let recipe = typed(&p.join(RECIPE), os);
+                let option = if dir.as_os_str().is_empty() {
+                    "--project".to_owned()
+                } else {
+                    format!("--project {}", typed(dir, os))
+                };
+                format!("Take the one above it: --recipe {recipe} {option}")
             }
-            Some(p) => format!("The project is above it: --project {}", shown(&p)),
+            Some(p) => format!("The project is above it: --project {}", typed(&p, os)),
             None => "'propel dev init' writes one, or name a server (paper@1.21.4)".to_owned(),
         }));
     }
-    if let Some(r) = &recipe {
-        layers.recipe = Some(r.clone());
-    }
+    let from = layers.recipe.get_or_insert(own).clone();
     let mut project = Project {
         dir: dir.to_path_buf(),
         recipe,
@@ -109,35 +118,38 @@ pub fn find(dir: &Path, layers: &mut Layers, os: Os) -> Result<Project> {
         changed: None,
         build: build_command(dir, os),
     };
-    if !["build/libs", "target"].iter().any(|d| dir.join(d).is_dir()) && !is_built(dir) {
+    let Some(libs) = libs(dir) else {
         return Ok(project);
-    }
+    };
     let software = recipe::software(layers)?;
-    if !matches!(software.as_str(), "paper" | "purpur" | "folia") {
+    let typed_recipe = typed(&from, os);
+    if !recipe::is_paper(&software) {
         return Err(Error::invalid(format!(
             "Propel Box finds the built plugins of Paper projects, and this one's server is {software}"
         ))
-        .with_hint("Name the jar: --recipe propel.toml --plugin JAR"));
+        .with_hint(format!("Name the jar: --recipe {typed_recipe} --plugin JAR")));
     }
 
-    let given = given(&layers.plugins);
-    let jars = plugin_jars(&libs(dir));
-    let same = |name: &str| given.iter().find(|(_, n)| n == name).map(|(p, _)| p.clone());
+    let look = Look {
+        dir,
+        jars: jars(&libs),
+        libs,
+        recipe: typed_recipe,
+        build: &project.build,
+        os,
+    };
     // Before anything about the project's own can be unclear.
-    if let Some((jar, p)) = jars.iter().find_map(|j| same(&j.descriptor.name).map(|p| (j, p))) {
-        layers.own = Some(jar.descriptor.name.clone());
+    if let Some(name) = look.name()
+        && let Some(p) = given(&layers.plugins, &name)
+    {
+        layers.own = Some(name);
         project.instead = Some(p);
         return Ok(project);
     }
-    let jar = pick(dir, jars, &project.build)?;
-    if let Some(p) = same(&jar.descriptor.name) {
-        layers.own = Some(jar.descriptor.name);
-        project.instead = Some(p);
-        return Ok(project);
-    }
-    layers.own = Some(jar.descriptor.name.clone());
-    layers.plugins.insert(0, shown(&jar.path));
-    project.changed = newer_source(dir, jar.built);
+    let (jar, changed) = look.pick()?;
+    layers.own = Some(jar.is.name.clone());
+    layers.plugins.insert(0, jar.path.display().to_string());
+    project.changed = changed;
     project.plugin = Some(jar);
     Ok(project)
 }
@@ -178,7 +190,7 @@ impl Project {
             "dir": here(&self.dir),
             "recipe": self.recipe,
             "plugin": self.plugin.as_ref().map(|j| json!({
-                "path": j.path, "name": j.descriptor.name, "version": j.descriptor.version,
+                "path": j.path, "name": j.is.name, "version": j.is.version,
                 "age_s": age(j.built).as_secs(),
             })),
             "changed_since": self.changed,
@@ -195,6 +207,18 @@ fn here(dir: &Path) -> &Path {
     }
 }
 
+/// `path` as it is typed after an option.
+pub fn typed(path: &Path, os: Os) -> String {
+    let p = here(path).display().to_string();
+    let plain = |c: char| c.is_alphanumeric() || "/\\._-+:".contains(c);
+    match os {
+        Os::Windows if !p.chars().all(plain) => format!("\"{p}\""),
+        Os::Windows => p,
+        _ if !p.chars().all(|c| plain(c) && c != '\\') => format!("'{}'", p.replace('\'', "'\\''")),
+        _ => p,
+    }
+}
+
 /// `rel`, written with `/`, in `dir`: in this system's way, as it is shown.
 fn under(dir: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(dir.to_path_buf(), |p, part| p.join(part))
@@ -205,40 +229,66 @@ fn age(t: SystemTime) -> Duration {
     Duration::from_secs(t.elapsed().unwrap_or_default().as_secs())
 }
 
+fn has(dir: &Path, files: &[&str]) -> bool {
+    files.iter().any(|f| dir.join(f).is_file())
+}
+
 /// Whether Gradle or Maven builds `dir`.
 fn is_built(dir: &Path) -> bool {
-    GRADLE.iter().any(|f| dir.join(f).is_file()) || dir.join(MAVEN).is_file()
+    has(dir, SCRIPTS) || has(dir, SETTINGS) || has(dir, &[MAVEN])
 }
 
 fn is_maven(dir: &Path) -> bool {
-    dir.join(MAVEN).is_file() && !GRADLE.iter().any(|f| dir.join(f).is_file())
+    has(dir, &[MAVEN]) && !has(dir, SCRIPTS) && !has(dir, SETTINGS)
 }
 
-/// Where `dir`'s build puts its jars.
-fn libs(dir: &Path) -> PathBuf {
-    under(dir, if is_maven(dir) { "target" } else { "build/libs" })
+/// Where `dir`'s build puts its jars, if it has one. A project whose build is all said at the top
+/// has no script, and `target` is also what other tools call their folder.
+fn libs(dir: &Path) -> Option<PathBuf> {
+    let (gradle, target) = (under(dir, "build/libs"), dir.join("target"));
+    if is_maven(dir) {
+        Some(target)
+    } else if is_built(dir) || gradle.is_dir() {
+        Some(gradle)
+    } else {
+        (!jars(&target).plugins.is_empty()).then_some(target)
+    }
+}
+
+/// `dir` and every folder above it, as they are reached from here.
+fn upwards(dir: &Path) -> Vec<PathBuf> {
+    let depth = here(dir).canonicalize().map_or(1, |d| d.ancestors().count());
+    let up = |p: &PathBuf| {
+        Some(match p.components().next_back() {
+            Some(Component::Normal(_)) if !p.is_symlink() => p.parent()?.to_path_buf(),
+            _ => p.join(".."),
+        })
+    };
+    std::iter::successors(Some(dir.to_path_buf()), up)
+        .take(depth)
+        .collect()
 }
 
 /// The folder above `dir` that has a `propel.toml`.
 pub fn above(dir: &Path) -> Option<PathBuf> {
-    let dir = here(dir).canonicalize().ok()?;
-    let found = dir.ancestors().skip(1).find(|d| d.join(RECIPE).is_file())?;
-    Some(found.to_path_buf())
+    upwards(dir)
+        .into_iter()
+        .skip(1)
+        .find(|d| d.join(RECIPE).is_file())
 }
 
 /// What builds `dir`'s plugin, quoted: `'./gradlew build' in paper`.
 fn build_command(dir: &Path, os: Os) -> String {
     let (wrapper, tool, task) = if is_maven(dir) {
         ("mvnw", "mvn", "package")
-    } else {
+    } else if is_built(dir) || under(dir, "build/libs").is_dir() {
         ("gradlew", "gradle", "build")
+    } else {
+        return "what builds it".to_owned();
     };
     // A build of several projects has it at the top.
-    let up = here(dir).canonicalize().ok().and_then(|d| {
-        let n = d.ancestors().position(|d| d.join(wrapper).is_file())?;
-        Some("../".repeat(n))
-    });
-    let program = match up {
+    let up = upwards(dir).iter().position(|d| d.join(wrapper).is_file());
+    let program = match up.map(|n| "../".repeat(n)) {
         Some(up) if os == Os::Windows => format!(".\\{}{wrapper}", up.replace('/', "\\")),
         Some(up) if up.is_empty() => format!("./{wrapper}"),
         Some(up) => format!("{up}{wrapper}"),
@@ -251,98 +301,172 @@ fn build_command(dir: &Path, os: Os) -> String {
     }
 }
 
-/// The local jars that `--plugin` names, with their plugins' names.
-fn given(plugins: &[String]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for p in plugins {
-        for (jar, _) in recipe::jars(Path::new(p), "--plugin", None).unwrap_or_default() {
-            if let Some(d) = plugins::describe(&jar) {
-                out.push((p.clone(), d.name));
-            }
+/// The `--plugin` that is a jar of the plugin `name`, or has one in it.
+fn given(plugins: &[String], name: &str) -> Option<String> {
+    let is = |p: &&String| {
+        let jars = recipe::jars(Path::new(p), "--plugin", None).unwrap_or_default();
+        jars.iter().any(|(jar, _)| plugins::is(jar, name))
+    };
+    plugins.iter().find(is).cloned()
+}
+
+/// The jars in `libs`, by name.
+fn jars(libs: &Path) -> Jars {
+    let mut out = Jars::default();
+    for (path, _) in recipe::jars(libs, "", None).unwrap_or_default() {
+        let Ok(built) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        match plugins::describe(&path) {
+            Ok(Some(is)) => out.plugins.push(Jar { path, built, is }),
+            Ok(None) => {}
+            // These have the descriptor, but none of the code. That is no mistake.
+            Err(_) if NOT_ALL.iter().any(|e| stem(&path).ends_with(e)) => {}
+            Err(is) => out.broken.push(Jar { path, built, is }),
         }
     }
     out
 }
 
-/// The plugin jars in `libs`, by name, without those that another one has all of.
-fn plugin_jars(libs: &Path) -> Vec<Jar> {
-    let found: Vec<Jar> = recipe::jars(libs, "", None)
+fn stem(path: &Path) -> String {
+    path.file_stem()
         .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(path, _)| jar(path))
-        .collect();
-    let stem = |j: &Jar| {
-        j.path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    };
-    let stems: Vec<String> = found.iter().map(stem).collect();
-    let has = |s: String| stems.contains(&s);
-    found
-        .into_iter()
-        .filter(|j| {
-            let s = stem(j);
-            let whole = has(format!("{s}-all")) || has(format!("{s}-shaded"));
-            let original = s.strip_prefix("original-").is_some_and(|s| has(s.to_owned()));
-            !whole && !original
-        })
-        .collect()
+        .to_string_lossy()
+        .into_owned()
 }
 
-fn jar(path: PathBuf) -> Option<Jar> {
-    let descriptor = plugins::describe(&path)?;
-    let built = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    Some(Jar {
-        path,
-        built,
-        descriptor,
-    })
+/// Whether the jar `whole` has all of `part` and more, by their names.
+fn is_part(part: &Path, whole: &Path) -> bool {
+    let (part, whole) = (stem(part), stem(whole));
+    ["-all", "-shaded"]
+        .iter()
+        .any(|e| whole.strip_suffix(e) == Some(&part))
+        || part.strip_prefix("original-") == Some(&whole)
 }
 
-/// The one of `jars` that is `dir`'s plugin (module doc).
-fn pick(dir: &Path, mut jars: Vec<Jar>, build: &str) -> Result<Jar> {
-    if let Some((said, since)) = metadata(dir) {
-        match jar(said.clone()) {
-            Some(j) => {
-                let version = &j.descriptor.version;
-                if !jars
-                    .iter()
-                    .any(|o| o.built > j.built && o.descriptor.version != *version)
-                {
-                    return Ok(j);
+/// `jars` without those that another one of them has all of.
+fn whole<'a>(jars: &[&'a Jar]) -> Vec<&'a Jar> {
+    let part = |j: &Jar| jars.iter().any(|o| is_part(&j.path, &o.path));
+    jars.iter().copied().filter(|j| !part(j)).collect()
+}
+
+/// What there is to pick a project's plugin from.
+struct Look<'a> {
+    dir: &'a Path,
+    libs: PathBuf,
+    jars: Jars,
+    /// The recipe and the build command, for hints.
+    recipe: String,
+    build: &'a str,
+    os: Os,
+}
+
+impl Look<'_> {
+    /// What the project's plugin is called, if that is clear before one jar is picked.
+    fn name(&self) -> Option<String> {
+        if let Some((said, _)) = metadata(self.dir)
+            && let Ok(Some(d)) = plugins::describe(&said)
+        {
+            return Some(d.name);
+        }
+        let first = &self.jars.plugins.first()?.is.name;
+        let one = self.jars.plugins.iter().all(|j| j.is.name == *first);
+        one.then(|| first.clone())
+    }
+
+    /// The project's plugin, and the newest source that it doesn't have (module doc).
+    fn pick(&self) -> Result<(Jar, Option<PathBuf>)> {
+        let jar = match metadata(self.dir) {
+            Some((path, _)) if path.is_file() => {
+                let built = std::fs::metadata(&path).and_then(|m| m.modified());
+                let built = built.map_err(|e| Error::io(path.display(), &e))?;
+                match plugins::describe(&path) {
+                    Ok(Some(is)) => Jar { path, built, is },
+                    Ok(None) => return Err(self.broken(&path, "it has no plugin.yml")),
+                    Err(why) => return Err(self.broken(&path, &why)),
                 }
-            }
-            None if said.is_file() => {
-                return Err(Error::invalid(format!(
-                    "{} has no plugin.yml that names a plugin and its main class",
-                    said.display()
-                ))
-                .with_hint("Name the jar: --recipe propel.toml --plugin JAR"));
             }
             // Named, but not built since: an older one isn't it.
-            None => {
-                jars.retain(|j| j.built > since);
-                if jars.is_empty() {
-                    return Err(not_built(dir, &format!("{} isn't there", said.display()), build));
-                }
-            }
+            named => self.only(named.as_ref())?,
+        };
+        let newer = newer(&top(self.dir), jar.built);
+        // Since when a jar has a change that this one doesn't.
+        let since = newer.first().map(|(t, _)| *t);
+        let has_more = |built: SystemTime| since.is_some_and(|t| built >= t);
+        if let Some(b) = (self.jars.broken.iter())
+            .find(|b| has_more(b.built) || (b.built > jar.built && !is_part(&b.path, &jar.path)))
+        {
+            return Err(self.broken(&b.path, &b.is));
+        }
+        let rivals = self.jars.plugins.iter().filter(|o| {
+            o.path != jar.path
+                && o.is.name == jar.is.name
+                && (has_more(o.built) || (o.is.version != jar.is.version && o.built >= jar.built))
+        });
+        let mut all: Vec<&Jar> = rivals.collect();
+        if !all.is_empty() {
+            all = whole(&all);
+            all.insert(0, &jar);
+            return Err(self.which(&all));
+        }
+        Ok((jar, newer.into_iter().next_back().map(|(_, p)| p)))
+    }
+
+    /// The one plugin in the build's folder, built after what the metadata `named` if it did.
+    fn only(&self, named: Option<&(PathBuf, SystemTime)>) -> Result<Jar> {
+        let after = |t: SystemTime| named.is_none_or(|(_, since)| t > *since);
+        let all: Vec<&Jar> = (self.jars.plugins.iter()).filter(|j| after(j.built)).collect();
+        let found = whole(&all);
+        match (&found[..], self.jars.broken.iter().find(|b| after(b.built))) {
+            ([jar], _) => Ok((*jar).clone()),
+            ([], Some(b)) => Err(self.broken(&b.path, &b.is)),
+            ([], None) => Err(self.not_built(&match named {
+                Some((said, _)) => format!("{} isn't there", said.display()),
+                None => format!("no plugin jar in {}", self.libs.display()),
+            })),
+            _ => Err(self.which(&found)),
         }
     }
-    match jars.len() {
-        0 => {
-            let why = format!("no plugin jar in {}", libs(dir).display());
-            Err(not_built(dir, &why, build))
-        }
-        1 => Ok(jars.remove(0)),
-        _ => {
-            let names: Vec<String> = jars.iter().map(|j| j.path.display().to_string()).collect();
-            Err(
-                Error::invalid(format!("Which is this project's plugin: {}?", names.join(", ")))
-                    .with_hint("Delete the old ones, or name one with --plugin"),
-            )
-        }
+
+    fn by_hand(&self) -> String {
+        format!("--recipe {} --plugin JAR", self.recipe)
+    }
+
+    fn which(&self, jars: &[&Jar]) -> Error {
+        let names: Vec<String> = jars.iter().map(|j| j.path.display().to_string()).collect();
+        let e = Error::invalid(format!("Which is this project's plugin: {}?", names.join(", ")));
+        e.with_hint(match self.name() {
+            Some(_) => "Delete the old ones, or name one with --plugin".to_owned(),
+            None => format!("Name it: {}", self.by_hand()),
+        })
+    }
+
+    fn broken(&self, jar: &Path, why: &str) -> Error {
+        let e = Error::invalid(format!("No server can load {}: {why}", jar.display()));
+        e.with_hint(format!(
+            "Put it right and run {}, or name another: {}",
+            self.build,
+            self.by_hand()
+        ))
+    }
+
+    fn not_built(&self, why: &str) -> Error {
+        let e = Error::not_found(format!("This project's plugin isn't built: {why}"));
+        let below = below(self.dir);
+        let Some(first) = below.first() else {
+            return e.with_hint(format!(
+                "Run {}, or name the jar if it is elsewhere: {}",
+                self.build,
+                self.by_hand()
+            ));
+        };
+        let names: Vec<String> = below.iter().map(|d| d.display().to_string()).collect();
+        e.with_hint(format!(
+            "There is one in {}: --recipe {} --project {}",
+            names.join(", "),
+            self.recipe,
+            typed(first, self.os),
+        ))
     }
 }
 
@@ -354,64 +478,75 @@ fn metadata(dir: &Path) -> Option<(PathBuf, SystemTime)> {
     Some((under(dir, v.get("jarPath")?.as_str()?), since))
 }
 
-fn not_built(dir: &Path, why: &str, build: &str) -> Error {
-    let e = Error::not_found(format!("This project's plugin isn't built: {why}"));
-    let below = below(dir);
-    let Some(first) = below.first() else {
-        return e.with_hint(format!(
-            "Run {build}, or take the server alone with --recipe {}",
-            dir.join(RECIPE).display()
-        ));
-    };
-    e.with_hint(format!(
-        "There is one in {}: --recipe {} --project {first}",
-        below.join(", "),
-        dir.join(RECIPE).display(),
-    ))
-}
-
 /// The folders in `dir` that have a built plugin: other projects of the same build.
-fn below(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(here(dir))
+fn below(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(here(dir))
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| dir.join(e.file_name()))
-        .filter(|d| !plugin_jars(&libs(d)).is_empty())
-        .map(|d| d.display().to_string())
+        .filter(|d| libs(d).is_some_and(|l| !jars(&l).plugins.is_empty()))
         .collect();
     out.sort();
     out
 }
 
-/// The newest of `dir`'s sources and build scripts, if it is newer than `built`. Tests aren't in a jar.
-fn newer_source(dir: &Path, built: SystemTime) -> Option<PathBuf> {
-    let mut todo = vec![dir.join("src")];
-    todo.extend(GRADLE.iter().chain(&[MAVEN]).map(|f| dir.join(f)));
-    let tests = dir.join("src/test");
-    let mut newest = None;
-    while let Some(p) = todo.pop() {
-        // Of a link itself, so none leads in circles.
-        let Ok(m) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if m.is_dir() && p != tests {
-            todo.extend(
-                std::fs::read_dir(&p)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path()),
-            );
-        } else if m.is_file()
-            && let Ok(t) = m.modified()
-            && t > built
-            && newest.as_ref().is_none_or(|(n, _)| t > *n)
-        {
-            newest = Some((t, p));
+/// The top of the build that `dir` is in: other projects of it can be in the plugin's jar.
+fn top(dir: &Path) -> PathBuf {
+    let mut up = upwards(dir).into_iter();
+    let found = if is_maven(dir) {
+        up.rfind(|d| has(d, &[MAVEN]))
+    } else {
+        up.find(|d| has(d, SETTINGS))
+    };
+    found.unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// What a jar of the build in `top` is made of and that changed after `built`, the oldest first: the
+/// `src` of every project but its tests, and whatever says how to build it.
+fn newer(top: &Path, built: SystemTime) -> Vec<(SystemTime, PathBuf)> {
+    let mut found = Vec::new();
+    let mut todo = vec![(top.to_path_buf(), false)];
+    while let Some((dir, in_src)) = todo.pop() {
+        for e in std::fs::read_dir(here(&dir)).into_iter().flatten().flatten() {
+            let (path, name) = (dir.join(e.file_name()), e.file_name());
+            let name = name.to_string_lossy();
+            let Ok(kind) = e.file_type() else { continue };
+            // Hidden: tools' own, and editors' unsaved files.
+            if name.starts_with('.') {
+                continue;
+            }
+            // Of links only a `src` is followed, so none leads in circles.
+            let src = !in_src && name == "src" && path.is_dir();
+            if kind.is_dir() || src {
+                let skipped = match &*name {
+                    "node_modules" => true,
+                    "build" | "target" => !in_src,
+                    "test" => in_src && dir.ends_with("src"),
+                    _ => false,
+                };
+                if !skipped {
+                    todo.push((path, in_src || src));
+                }
+            } else if kind.is_file()
+                && (in_src || is_script(&dir, &name))
+                && let Ok(t) = e.metadata().and_then(|m| m.modified())
+                && t > built
+            {
+                found.push((t, path));
+            }
         }
     }
-    newest.map(|(_, p)| p)
+    found.sort();
+    found
+}
+
+/// Whether the file `name` in `dir` says how to build something.
+fn is_script(dir: &Path, name: &str) -> bool {
+    [MAVEN, "gradle.properties"].contains(&name)
+        || name.ends_with(".gradle")
+        || name.ends_with(".gradle.kts")
+        || (name.ends_with(".toml") && dir.ends_with("gradle"))
 }
 
 #[cfg(test)]
@@ -572,10 +707,10 @@ mod tests {
         };
         // In a folder below: none is taken, but named.
         ctx.dir = dir.join("src/main");
-        let top = dir.canonicalize().unwrap().display().to_string();
+        let top = dir.display().to_string();
         let err = start(&ctx, &["start"]);
         assert!(
-            err.contains("Name a server") && err.contains(&format!("run it in {top}")),
+            err.contains("Name a server") && err.contains(&format!("the project above: --project {top}\n")),
             "{err}"
         );
         let err = start(&ctx, &["start", "--project"]);
@@ -641,8 +776,33 @@ mod tests {
         let err = start();
         assert!(err.contains("shop-1.1.jar isn't there"), "{err}");
         // One that is no plugin.
-        put(&dir.join("build/libs/shop-1.1.jar"), "x", 60);
-        assert!(start().contains("no plugin.yml that names a plugin"));
+        zip(&dir.join("build/libs/shop-1.1.jar"), &[("a", "")]);
+        let err = start();
+        assert!(
+            err.contains("No server can load") && err.contains("shop-1.1.jar: it has no plugin.yml"),
+            "{err}"
+        );
+    }
+
+    /// Which jar it is with `--plugin`s `more`, and what it lacks; both by the file's name.
+    fn found(dir: &Path, more: &[&Path]) -> Result<(String, Option<String>)> {
+        let more: Vec<String> = more.iter().map(|p| p.display().to_string()).collect();
+        let mut l = Layers {
+            plugins: more.clone(),
+            ..Layers::default()
+        };
+        let p = find(dir, &mut l, Os::Linux)?;
+        assert_eq!(l.own.as_deref(), Some("Shop"));
+        assert_eq!(l.plugins.len(), more.len() + usize::from(p.plugin.is_some()));
+        let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_owned();
+        let jar = p
+            .plugin
+            .map_or_else(|| PathBuf::from(p.instead.unwrap()), |j| j.path);
+        Ok((name(&jar), p.changed.as_deref().map(name)))
+    }
+
+    fn which(dir: &Path) -> String {
+        found(dir, &[]).unwrap().0
     }
 
     #[test]
@@ -650,55 +810,220 @@ mod tests {
         let t = TestEnv::new();
         let (_, dir) = project(&t);
         let libs = dir.join("build/libs");
-        let find = |more: &[&str]| {
-            let mut l = Layers {
-                plugins: more.iter().map(|s| (*s).to_owned()).collect(),
-                ..Layers::default()
-            };
-            let p = find(&dir, &mut l, Os::Linux)?;
-            assert_eq!(l.own.as_deref(), Some("Shop"));
-            assert_eq!(l.plugins.len(), 1.max(more.len()));
-            let j = p
-                .plugin
-                .map(|j| j.path.file_name().unwrap().to_str().unwrap().to_owned());
-            Ok::<_, Error>(j.or(p.instead).unwrap())
-        };
         // Sources have the descriptor too, but no main class; and a library.
-        zip(
-            &libs.join("shop-1.0-sources.jar"),
-            &[
-                ("plugin.yml", "name: Shop\nmain: a.b.Main\n"),
-                ("a/b/Main.java", ""),
-            ],
-        );
+        for kind in ["sources", "javadoc", "tests"] {
+            zip(
+                &libs.join(format!("shop-1.0-{kind}.jar")),
+                &[("plugin.yml", "name: Shop\nmain: a.b.Main\n")],
+            );
+        }
         zip(&libs.join("shop-api-1.0.jar"), &[("a/Api.class", "")]);
-        assert_eq!(find(&[]).unwrap(), "shop-1.0.jar");
+        assert_eq!(which(&dir), "shop-1.0.jar");
         // Shadow's, although the plain one is newer.
+        for whole in ["shop-1.0-shaded.jar", "shop-1.0-all.jar"] {
+            plugin(&libs.join(whole), "Shop", "1.0", 250);
+            assert_eq!(which(&dir), whole);
+            std::fs::remove_file(libs.join(whole)).unwrap();
+        }
         plugin(&libs.join("shop-1.0-all.jar"), "Shop", "1.0", 250);
-        assert_eq!(find(&[]).unwrap(), "shop-1.0-all.jar");
         // The one that the build named.
+        let named = r#"{"jarPath": "build/libs/shop-1.0.jar"}"#;
+        put(&dir.join(METADATA), named, 230);
+        assert_eq!(which(&dir), "shop-1.0.jar");
+        // Not after a newer version was built without dev: then it isn't clear. Nor when both
+        // have the same time, as from an archive.
+        let new = libs.join("shop-1.1.jar");
+        plugin(&new, "Shop", "1.1", 10);
+        let same = std::fs::metadata(libs.join("shop-1.0.jar"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        for time in [None, Some(same)] {
+            if let Some(time) = time {
+                let f = std::fs::File::options().append(true).open(&new).unwrap();
+                f.set_modified(time).unwrap();
+            }
+            let e = found(&dir, &[]).unwrap_err();
+            assert_eq!(e.exit_code(), 14);
+            assert!(
+                e.message.contains("shop-1.0.jar, ") && e.message.contains("shop-1.1.jar?"),
+                "{e}"
+            );
+        }
+        // As the hint says, --plugin decides, whatever its file is called.
+        let elsewhere = t.dir.path().join("mine.jar");
+        plugin(&elsewhere, "Shop", "2", 0);
+        assert_eq!(found(&dir, &[&new]).unwrap().0, "shop-1.1.jar");
+        assert_eq!(found(&dir, &[&elsewhere]).unwrap().0, "mine.jar");
+        // The named one is gone and a plain one was built since: the old one with all in it isn't it.
+        put(&dir.join(METADATA), r#"{"jarPath": "build/libs/gone.jar"}"#, 230);
+        plugin(&libs.join("shop-1.0.jar"), "Shop", "1.0", 1);
+        std::fs::remove_file(&new).unwrap();
+        assert_eq!(which(&dir), "shop-1.0.jar");
+        plugin(&libs.join("shop-1.0.jar"), "Shop", "1.0", 240);
+        put(&dir.join(METADATA), named, 230);
+        // An older version is just that.
+        plugin(&new, "Shop", "0.9", 300);
+        assert_eq!(which(&dir), "shop-1.0.jar");
+    }
+
+    #[test]
+    fn a_jar_with_a_change_that_the_picked_one_lacks() {
+        let t = TestEnv::new();
+        let (_, dir) = project(&t);
+        let libs = dir.join("build/libs");
+        let source = dir.join("src/main/java/a/b/Main.java");
+        // The build names it differently now, with the same version: what dev built last is old.
         put(
             &dir.join(METADATA),
             r#"{"jarPath": "build/libs/shop-1.0.jar"}"#,
             230,
         );
-        assert_eq!(find(&[]).unwrap(), "shop-1.0.jar");
-        // Not after a newer version was built without dev: then it isn't clear.
+        let renamed = libs.join("shop-paper-1.0.jar");
+        plugin(&renamed, "Shop", "1.0", 100);
+        plugin(&libs.join("original-shop-paper-1.0.jar"), "Shop", "1.0", 100);
+        assert_eq!(which(&dir), "shop-1.0.jar", "nothing changed in between");
+        aged(&source, 200);
+        let e = found(&dir, &[]).unwrap_err();
+        assert!(e.message.contains("shop-1.0.jar, ") && e.message.contains("shop-paper-1.0.jar?"));
+        assert!(!e.message.contains("original"), "{e}");
+        // Also when more has changed since.
+        put(&dir.join("src/main/java/a/b/New.java"), "", 5);
+        assert!(found(&dir, &[]).is_err());
+        assert_eq!(found(&dir, &[&renamed]).unwrap().0, "shop-paper-1.0.jar");
+        // Another plugin's jar is no answer to that.
+        std::fs::remove_file(libs.join("original-shop-paper-1.0.jar")).unwrap();
+        plugin(&renamed, "ShopTest", "1.0", 100);
+        let old = ("shop-1.0.jar".to_owned(), Some("New.java".to_owned()));
+        assert_eq!(found(&dir, &[]).unwrap(), old);
+
+        // Without Shadow by now, or built by 'gradle jar': its old jar isn't the plugin.
+        std::fs::remove_dir_all(dir.join("build")).unwrap();
+        plugin(&libs.join("shop-1.0-all.jar"), "Shop", "1.0", 90000);
+        plugin(&libs.join("shop-1.0.jar"), "Shop", "1.0", 1);
+        let e = found(&dir, &[]).unwrap_err();
+        assert!(e.message.contains("shop-1.0-all.jar, "), "{e}");
+    }
+
+    #[test]
+    fn a_broken_jar_is_not_passed_over() {
+        let t = TestEnv::new();
+        let (_, dir) = project(&t);
+        let libs = dir.join("build/libs");
         let new = libs.join("shop-1.1.jar");
-        plugin(&new, "Shop", "1.1", 10);
-        let e = find(&[]).unwrap_err();
-        assert_eq!(e.exit_code(), 14);
-        assert!(
-            e.message.contains("shop-1.0-all.jar, ") && e.message.contains("shop-1.1.jar"),
-            "{e}"
+        let broken = |path: &Path, ago| {
+            zip(
+                path,
+                &[("plugin.yml", "name: Shop\nversion: 1.1\nmain: a.b.Mian\n")],
+            );
+            aged(path, ago);
+        };
+        let said = |why: &str| {
+            let e = found(&dir, &[]).unwrap_err();
+            assert_eq!(e.exit_code(), 14);
+            let at = format!("No server can load {}: {why}", new.display());
+            assert!(e.message.contains(&at), "{e}");
+            let hint = e.hint.unwrap_or_default();
+            let toml = dir.join("propel.toml");
+            let name = format!("--recipe {} --plugin JAR", toml.display());
+            assert!(
+                hint.contains("'./gradlew build'") && hint.contains(&name),
+                "{hint}"
+            );
+        };
+        broken(&new, 10);
+        said("its main class a.b.Mian isn't in it");
+        // One that is still being written.
+        put(&new, "PK", 10);
+        said("it is not a jar");
+        // The one that dev's build names.
+        put(
+            &dir.join(METADATA),
+            r#"{"jarPath": "build/libs/shop-1.1.jar"}"#,
+            5,
         );
-        // As the hint says, --plugin decides, whatever its file is called.
-        let elsewhere = t.dir.path().join("mine.jar");
-        plugin(&elsewhere, "Shop", "2", 0);
-        for p in [&new, &elsewhere] {
-            let p = p.to_str().unwrap();
-            assert_eq!(find(&[p]).unwrap(), p);
+        said("it is not a jar");
+        aged(&new, 9000);
+        said("it is not a jar");
+        std::fs::remove_file(dir.join(METADATA)).unwrap();
+        // From before, it is nobody's.
+        broken(&new, 9000);
+        assert_eq!(which(&dir), "shop-1.0.jar");
+        // The only one.
+        std::fs::remove_file(libs.join("shop-1.0.jar")).unwrap();
+        said("its main class");
+        // A plain jar whose classes are in another project's: Shadow's has them all.
+        std::fs::remove_file(&new).unwrap();
+        plugin(&libs.join("shop-1.0-all.jar"), "Shop", "1.0", 240);
+        broken(&libs.join("shop-1.0.jar"), 239);
+        assert_eq!(which(&dir), "shop-1.0-all.jar");
+    }
+
+    #[test]
+    fn a_change_anywhere_in_the_build() {
+        let t = TestEnv::new();
+        let (_, dir) = project(&t);
+        put(&dir.join("settings.gradle.kts"), "", 7200);
+        let paper = dir.join("paper");
+        plugin(&paper.join("build/libs/shop.jar"), "Shop", "1.0", 240);
+        put(&paper.join("propel.toml"), TOML, 0);
+        put(&dir.join("core/src/build/C.java"), "", 7200);
+        for (file, counts) in [
+            ("core/src/main/java/a/C.java", true),
+            ("core/src/main/java/a/build/target/C.java", true),
+            ("modules/deep/src/main/resources/x.txt", true),
+            ("buildSrc/src/main/kotlin/x.gradle.kts", true),
+            ("build.gradle.kts", true),
+            ("paper/build.gradle", true),
+            ("settings.gradle.kts", true),
+            ("gradle.properties", true),
+            ("gradle/libs.versions.toml", true),
+            // Not in a jar.
+            ("core/src/test/java/a/T.java", false),
+            ("core/build/generated/src/main/java/G.java", false),
+            ("web/node_modules/x/src/index.js", false),
+            ("core/src/main/java/a/.C.java.swp", false),
+            (".gradle/src/x", false),
+            ("run/config/paper.toml", false),
+            ("README.md", false),
+        ] {
+            put(&dir.join(file), "", 10);
+            let name = Path::new(file).file_name().unwrap().to_str().unwrap();
+            for project in [&dir, &paper] {
+                let changed = found(project, &[]).unwrap().1;
+                assert_eq!(changed.as_deref(), counts.then_some(name), "{file}");
+            }
+            aged(&dir.join(file), 7200);
         }
+        // Maven's, up to the topmost.
+        for f in ["settings.gradle.kts", "build.gradle.kts", "paper/build.gradle"] {
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        plugin(&paper.join("target/shop.jar"), "Shop", "1.0", 240);
+        put(&paper.join("pom.xml"), "", 7200);
+        put(&dir.join("pom.xml"), "", 10);
+        assert_eq!(found(&paper, &[]).unwrap().1.as_deref(), Some("pom.xml"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sources_through_a_link() {
+        let t = TestEnv::new();
+        let (_, dir) = project(&t);
+        let shared = t.dir.path().join("shared");
+        put(&shared.join("main/java/New.java"), "", 5);
+        std::fs::remove_dir_all(dir.join("src")).unwrap();
+        std::os::unix::fs::symlink(&shared, dir.join("src")).unwrap();
+        std::os::unix::fs::symlink(&dir, shared.join("circle")).unwrap();
+        put(&dir.join("notes.txt"), "", 1);
+        assert_eq!(found(&dir, &[]).unwrap().1.as_deref(), Some("New.java"));
+        // A project reached through one is in the build where it really is.
+        put(&dir.join("settings.gradle"), "", 1);
+        std::fs::create_dir(dir.join("paper")).unwrap();
+        let link = t.dir.path().join("link");
+        std::os::unix::fs::symlink(dir.join("paper"), &link).unwrap();
+        assert_eq!(top(&link), link.join(".."));
+        assert_eq!(top(&dir.join("paper")), dir);
     }
 
     #[test]
@@ -714,6 +1039,27 @@ mod tests {
             "{err}"
         );
         assert!(!asked(&t).contains("shop-1.0.jar"), "{}", asked(&t));
+
+        // Another plugin that the build makes is one more, when it is known which is the project's.
+        let tests = dir.join("build/libs/shop-1.0-test.jar");
+        plugin(&tests, "ShopTest", "1.0", 230);
+        let meta = dir.join(METADATA);
+        put(&meta, r#"{"jarPath": "build/libs/shop-1.0.jar"}"#, 230);
+        let args = ["start", "--plugin", tests.to_str().unwrap()];
+        let (code, _, err) = t.run_with(&ctx, &args);
+        assert_eq!(code, 0, "{err}");
+        let both = asked(&t);
+        assert!(
+            both.contains("shop-1.0.jar") && both.contains("shop-1.0-test.jar"),
+            "{both}"
+        );
+        assert_eq!(found(&dir, &[&mine]).unwrap().0, "shop.jar");
+        // When it isn't, --plugin can't say it either; the hint is what works.
+        std::fs::remove_file(meta).unwrap();
+        let (code, _, err) = t.run_with(&ctx, &args);
+        let toml = dir.join("propel.toml");
+        let hint = format!("Name it: --recipe {} --plugin JAR", toml.display());
+        assert!(code == 14 && err.contains(&hint), "{err}");
     }
 
     #[test]
@@ -789,6 +1135,46 @@ mod tests {
             body.contains("eco.jar") && !body.contains("shop-0.9.jar"),
             "{body}"
         );
+        // A published version of it, which only the runtime can look into: once, for a new build.
+        let jar = |name: &str| {
+            let p = dir.join("published.jar");
+            plugin(&p, name, "0.9", 0);
+            std::fs::read(p).unwrap()
+        };
+        let url = json!({"url": "https://example.org/s.jar", "sha256": "ab"});
+        t.engine.publish(&json!("modrinth:shop@0.9"), jar("Shop"));
+        t.engine
+            .publish(&json!("modrinth:luckperms@5.5.71"), jar("LuckPerms"));
+        t.engine.publish(&url, jar("Shop"));
+        toml(
+            r#"["modrinth:shop@0.9", "modrinth:luckperms@5.5.71",
+                {source = "url", url = "https://example.org/s.jar", sha256 = "ab"}]"#,
+        );
+        let (code, _, err) = t.run_with(&ctx, &["start"]);
+        assert_eq!(code, 0, "{err}");
+        for p in ["modrinth:shop@0.9", "https://example.org/s.jar"] {
+            assert!(
+                err.contains(&format!("{p} in the recipe is this project's own")),
+                "{err}"
+            );
+        }
+        let recipe = asked(&t);
+        assert!(
+            !recipe.contains("shop@") && !recipe.contains("example.org") && recipe.contains("luckperms"),
+            "{recipe}"
+        );
+        toml(r#"["modrinth:luckperms@5.5.71", "libs"]"#);
+        let looks = || t.engine.seen_of("POST /v1/plugins/resolve").len();
+        let before = looks();
+        for _ in 0..2 {
+            assert_eq!(t.run_with(&ctx, &["start"]).0, 0);
+        }
+        assert_eq!(looks(), before + 1);
+        // What it can't find is the build's to say.
+        toml(r#"["modrinth:nope@1"]"#);
+        assert_eq!(t.run_with(&ctx, &["start"]).0, 0);
+        assert!(asked(&t).contains("nope@1"));
+        toml(r#"["old/shop.jar"]"#);
         // With --recipe alone nothing is anybody's own.
         let file = dir.join("propel.toml");
         assert_eq!(
@@ -806,6 +1192,16 @@ mod tests {
         let (code, _, err) = t.run_with(&ctx, &["start"]);
         assert_eq!(code, 0, "{err}");
         assert!(err.contains("Plugin  none: there is no Gradle or Maven"), "{err}");
+        // `target` is also what others call their folder, but a plugin in it counts.
+        put(&ctx.dir.join("target/debug/x"), "", 0);
+        assert!(t.run_with(&ctx, &["start"]).2.contains("Plugin  none"));
+        plugin(&ctx.dir.join("target/shop.jar"), "Shop", "1.0", 60);
+        put(&ctx.dir.join("src/lib.rs"), "", 0);
+        let (code, _, err) = t.run_with(&ctx, &["start"]);
+        assert_eq!(code, 0, "{err}");
+        let jar = under(&ctx.dir, "target/shop.jar");
+        assert!(err.contains(&format!("Plugin  {}", jar.display())), "{err}");
+        assert!(err.contains("Run what builds it if you haven't since"), "{err}");
         // A mod's or a proxy plugin's project isn't one of ours to find the jar in.
         put(&ctx.dir.join("build.gradle"), "", 0);
         put(
@@ -822,11 +1218,51 @@ mod tests {
     }
 
     #[test]
+    fn hints_can_be_typed() {
+        let p = Path::new;
+        assert_eq!(typed(p(""), Os::Linux), ".");
+        assert_eq!(typed(p("a/b-1_0.jar"), Os::Linux), "a/b-1_0.jar");
+        assert_eq!(typed(p("my plugin's"), Os::MacOs), r"'my plugin'\''s'");
+        assert_eq!(typed(p(r"..\paper"), Os::Windows), r"..\paper");
+        assert_eq!(typed(p(r"C:\my plugin"), Os::Windows), r#""C:\my plugin""#);
+
+        let t = TestEnv::new();
+        let mut ctx = t.ctx();
+        ctx.dir = ctx.dir.join("my plugin");
+        put(&ctx.dir.join("propel.toml"), TOML, 0);
+        put(&ctx.dir.join("build.gradle"), "", 0);
+        let toml = ctx.dir.join("propel.toml");
+        let (_, _, err) = t.run_with(&ctx, &["start"]);
+        let hint = format!(
+            "Run 'gradle build' in {}, or name the jar if it is elsewhere: --recipe '{}' --plugin JAR\n",
+            ctx.dir.display(),
+            toml.display()
+        );
+        assert!(err.contains(&hint), "{err}");
+        plugin(&ctx.dir.join("on paper/build/libs/x.jar"), "Shop", "1.0", 0);
+        let (_, _, err) = t.run_with(&ctx, &["start"]);
+        let hint = format!(
+            "--recipe '{}' --project '{}'\n",
+            toml.display(),
+            ctx.dir.join("on paper").display()
+        );
+        assert!(err.contains(&hint), "{err}");
+        ctx.dir = ctx.dir.join("on paper");
+        let (_, _, err) = t.run_with(&ctx, &["start"]);
+        assert!(
+            err.contains(&format!("--project '{}'\n", toml.parent().unwrap().display())),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn what_builds_it() {
         let d = tempfile::tempdir().unwrap();
         let paper = d.path().join("paper");
         std::fs::create_dir_all(&paper).unwrap();
         let at = format!(" in {}", paper.display());
+        assert_eq!(build_command(&paper, Os::Linux), "what builds it");
+        put(&paper.join("build.gradle"), "", 0);
         assert_eq!(build_command(&paper, Os::Linux), format!("'gradle build'{at}"));
         put(&d.path().join("gradlew"), "", 0);
         assert_eq!(
@@ -837,6 +1273,7 @@ mod tests {
             build_command(&paper, Os::Windows),
             format!("'.\\..\\gradlew build'{at}")
         );
+        std::fs::remove_file(paper.join("build.gradle")).unwrap();
         put(&paper.join("pom.xml"), "", 0);
         put(&paper.join("mvnw"), "", 0);
         assert_eq!(build_command(&paper, Os::MacOs), format!("'./mvnw package'{at}"));

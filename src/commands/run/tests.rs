@@ -608,7 +608,8 @@ fn start_leaves_it_running() {
 fn interactive_follows_the_log_until_stopped() {
     let t = TestEnv::new();
     let ctx = on_a_terminal(&t);
-    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
+    // The log's last line: one that Ctrl-C comes before isn't printed.
+    let h = t.stop_once_said(&ctx, 2, "INFO]: restored");
     let (code, _, err) = t.run_with(&ctx, &PAPER);
     h.join().unwrap();
     assert_eq!(code, 0, "Ctrl-C is how it ends: {err}");

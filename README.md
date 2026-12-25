@@ -117,17 +117,19 @@ take its server and the plugin that the project built, and say which:
 ```
 
 Propel Box doesn't build the plugin: do that before, in CI in the step before
-(`./gradlew build && propel run --exec "myplugin status" --expect "ready"`). If a source file is newer
-than the jar, it says so and goes on.
+(`./gradlew build && propel run --exec "myplugin status" --expect "ready"`). If a source or build file
+is newer than the jar, anywhere in the build, it says so and goes on.
 
 - **Which jar:** the one that `propel dev`'s last build named, else the one plugin jar in `build/libs`
   (Maven: `target`). One with everything in it (`-all`, `-shaded`) goes before the plain one. If
-  there is none, or if it isn't clear which, that is an error; no older one is taken instead.
+  there is none, if a newer one is broken, or if it isn't clear which, that is an error; no older one
+  is taken instead.
 - **Another server:** `propel run purpur@1.21.4 --project` runs the plugin on that one, with the rest of
   the recipe. Without `--project`, a `SERVER` is a clean server. `--recipe PATH --project` takes that
   recipe and the project's plugin.
 - **More plugins:** `--plugin` adds to the project's. If it is the same plugin (by its name), it takes
-  the place of the project's, and so does the project's for one in the recipe.
+  the place of the project's, and so does the project's for one in the recipe (a jar, or a published
+  version).
 - **Several projects in one build:** name the one with the plugin,
   `propel run --recipe propel.toml --project paper`, or `--project paper` if it has its own `propel.toml`.
 - **Only the folder itself counts.** Below it, a command names the project above but doesn't take it.

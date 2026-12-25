@@ -81,13 +81,13 @@
 use super::{Out, cache, instance_json, is_box};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
-use crate::client::{Client, Removal};
+use crate::client::{Client, RESOLVE, Removal};
 use crate::ctx::Env;
 use crate::error::{Error, Result, code, exit};
 use crate::project::{self, Project};
 use crate::recipe::{self, Built, Layers, Spec};
 use crate::ui::{self, Ui};
-use crate::{engine, inputs, logscan, signals, units};
+use crate::{engine, inputs, logscan, plugins, signals, units};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -136,8 +136,8 @@ impl Plan {
             }
             // Told nothing, it is the project here.
             None if spec.is_none() && s.recipe.is_none() => {
-                if !ctx.dir.join("propel.toml").is_file() {
-                    return Err(nothing_named(&ctx.dir));
+                if !ctx.dir.join(recipe::RECIPE).is_file() {
+                    return Err(nothing_named(&ctx.dir, ctx.os));
                 }
                 Some(ctx.dir.clone())
             }
@@ -176,6 +176,7 @@ impl Plan {
             spec,
             recipe: s.recipe.clone(),
             own: None,
+            own_published: Vec::new(),
             eula: s.eula,
             plugins: s.plugins.clone(),
             files,
@@ -203,12 +204,12 @@ impl Plan {
 }
 
 /// Neither a server nor a recipe, and no project in `dir`.
-fn nothing_named(dir: &Path) -> Error {
+fn nothing_named(dir: &Path, os: crate::ctx::Os) -> Error {
     let e = Error::invalid("Name a server (paper@1.21.4) or a recipe (--recipe propel.toml)");
     match project::above(dir) {
         Some(p) => e.with_hint(format!(
-            "Or run it in {}, where the project's propel.toml is",
-            p.display()
+            "Or take the project above: --project {}",
+            project::typed(&p, os)
         )),
         None => e.with_hint("In a folder with a propel.toml it is that project's"),
     }
@@ -270,6 +271,9 @@ impl<'c> Session<'c> {
         for d in &built.replaced {
             ui.status(&format!("--file replaces the recipe's {d}"));
         }
+        self.summary["server"] = json!({ "label": built.label, "type": built.software });
+        self.client = Some(self.out.connect(ui)?);
+        let built = self.without_published(built, ui)?;
         for p in &built.left_out {
             ui.status(&format!(
                 "{p} in the recipe is this project's own plugin: left out, as it is there already"
@@ -280,8 +284,6 @@ impl<'c> Session<'c> {
                 ui.detail(l);
             }
         }
-        self.summary["server"] = json!({ "label": built.label, "type": built.software });
-        self.client = Some(self.out.connect(ui)?);
         let client = self.client();
         for (wanted, need) in [
             (!built.inputs.is_empty(), crate::client::LOCAL_INPUTS),
@@ -362,20 +364,49 @@ impl<'c> Session<'c> {
         self.check_plugins(ui).map_err(gone)
     }
 
+    /// `built`, without the project's own plugin where the recipe names a published version of it.
+    /// What those plugins are called only their jars say, and only the runtime can fetch them. Not
+    /// asked when it has the snapshot, as this was looked at then. If it can't say, the build does.
+    fn without_published(&mut self, built: Built, ui: &mut Ui) -> Result<Built> {
+        let Some(own) = &self.plan.layers.own else {
+            return Ok(built);
+        };
+        if built.published.is_empty() || !self.client().has(RESOLVE)? || self.has_snapshot(&built.name) {
+            return Ok(built);
+        }
+        let sp = ui.spin("Looking at the recipe's plugins");
+        let jars = self.client().published(&api::ResolvePluginsRequest {
+            server_type: &built.software,
+            plugins: &built.published,
+            lock: built.lock.as_deref(),
+        });
+        sp.finish();
+        let is_own = |jar: Vec<u8>| matches!(plugins::describe_in(std::io::Cursor::new(jar)), Ok(Some(d)) if d.name == *own);
+        let of = built.published.iter().zip(jars.unwrap_or_default());
+        let found: Vec<Value> = of.filter_map(|(p, jar)| is_own(jar).then(|| p.clone())).collect();
+        if found.is_empty() {
+            return Ok(built);
+        }
+        self.plan.layers.own_published = found;
+        recipe::build(&self.plan.layers, &self.out.ctx.temp)
+    }
+
+    /// Whether the runtime has a snapshot called `name`. When it can't say, its next answer does.
+    fn has_snapshot(&self, name: &str) -> bool {
+        let snaps = self.client().snapshots().unwrap_or_default();
+        snaps
+            .iter()
+            .any(|s| s.usable() && s.name.as_deref() == Some(name))
+    }
+
     /// Whether all there is of this server is the snapshot that `run --exec` made, without a player
-    /// joining. For a note only: when the runtime can't say, its next answer does.
+    /// joining. For a note only.
     fn only_lacks_join(&self) -> bool {
         let built = self.built.as_ref().expect("built");
         let Some(other) = &built.without_join else {
             return false;
         };
-        let snaps = self.client().snapshots().unwrap_or_default();
-        let has = |name: &str| {
-            snaps
-                .iter()
-                .any(|s| s.usable() && s.name.as_deref() == Some(name))
-        };
-        has(other) && !has(&built.name)
+        self.has_snapshot(other) && !self.has_snapshot(&built.name)
     }
 
     /// `Server  paper@1.21.4#232 · 2.0 GiB, 4 CPUs · snapshot from 3h12m ago`.

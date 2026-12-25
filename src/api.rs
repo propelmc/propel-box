@@ -42,6 +42,26 @@ pub struct CreateSnapshotRequest {
     pub fail_on_log: Vec<String>,
 }
 
+/// `POST /v1/plugins/resolve`: plugins from elsewhere, as jars in the store.
+#[derive(Debug, Serialize)]
+pub struct ResolvePluginsRequest<'a> {
+    pub server_type: &'a str,
+    pub plugins: &'a [serde_json::Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock: Option<&'a str>,
+}
+
+/// Its answer, in the request's order.
+#[derive(Debug, Deserialize)]
+pub struct ResolvedPlugins {
+    pub plugins: Vec<ResolvedPlugin>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolvedPlugin {
+    pub sha256: String,
+}
+
 /// A recipe's local inputs, uploaded as blobs (`UploadedInputs`): array indexes (as JSON object
 /// keys) to digests (bare hex).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
