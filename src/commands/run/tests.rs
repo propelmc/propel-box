@@ -270,6 +270,17 @@ fn a_plugin_failure_is_exit_12_and_removes_the_snapshot() {
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("plugin problem(s)"));
 
+    // Two jars of one plugin: there is nothing to fix in it.
+    let two = TestEnv::new();
+    two.engine.set_boot_log(
+        "[12:00:01 ERROR]: [ModernPluginLoadingStrategy] Ambiguous plugin name 'Shop' for files 'plugins/a.jar' and 'plugins/b.jar' in 'plugins'\n",
+    );
+    let (code, _, err) = two.run(&args(&["--exec", "list"]));
+    assert!(
+        code == 12 && err.contains("Leave out one of the two jars"),
+        "{err}"
+    );
+
     // A cached snapshot is never removed: this run didn't build it.
     assert_eq!(t.run(&["stop", "look"]).0, 0);
     let deletes = t.engine.seen_of("DELETE /v1/snapshots").len();

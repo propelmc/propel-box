@@ -366,7 +366,9 @@ impl<'c> Session<'c> {
 
     /// `built`, without the project's own plugin where the recipe names a published version of it.
     /// What those plugins are called only their jars say, and only the runtime can fetch them. Not
-    /// asked when it has the snapshot, as this was looked at then. If it can't say, the build does.
+    /// asked when it has a snapshot with all of them, as this was looked at then. One without the own
+    /// plugin says nothing: it may be from before the recipe had the plugin that it lacks. If the
+    /// runtime can't say, the build does.
     fn without_published(&mut self, built: Built, ui: &mut Ui) -> Result<Built> {
         let Some(own) = &self.plan.layers.own else {
             return Ok(built);
@@ -931,7 +933,10 @@ fn plugin_failure(message: &str, found: Vec<String>, log: &str, auto_no_bake: bo
     let mut log = logscan::without_expected(log);
     let at = log.iter().position(|l| Some(l) == found.first());
     log.drain(..at.unwrap_or(0));
-    let hint = if auto_no_bake && logscan::wanted_network(&log) {
+    let twice = found.iter().any(|l| l.contains(logscan::AMBIGUOUS));
+    let hint = if twice {
+        "Leave out one of the two jars, or pass --allow-plugin-errors to go on with either"
+    } else if auto_no_bake && logscan::wanted_network(&log) {
         "Fix the plugin, pass --bake if it downloads what it needs at its first start (this \
          snapshot was built offline), or pass --allow-plugin-errors to go on without it"
     } else {

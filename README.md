@@ -117,8 +117,9 @@ take its server and the plugin that the project built, and say which:
 ```
 
 Propel Box doesn't build the plugin: do that before, in CI in the step before
-(`./gradlew build && propel run --exec "myplugin status" --expect "ready"`). If a source or build file
-is newer than the jar, anywhere in the build, it says so and goes on.
+(`./gradlew build && propel run --exec "myplugin status" --expect "ready"`). If a build file, or a file
+under a `src` in any project of the build, is newer than the jar, it says so and goes on. It can't see
+that a file was deleted.
 
 - **Which jar:** the one that `propel dev`'s last build named, else the one plugin jar in `build/libs`
   (Maven: `target`). One with everything in it (`-all`, `-shaded`) goes before the plain one. If

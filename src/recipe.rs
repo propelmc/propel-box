@@ -70,10 +70,10 @@ use toml::{Table, Value};
 /// The servers a spec may name.
 pub const SOFTWARE: &[&str] = &["paper", "purpur", "folia", "fabric", "velocity"];
 
-/// How to accept the EULA, in the words every Propel tool uses.
 /// What a recipe is called.
 pub const RECIPE: &str = "propel.toml";
 
+/// How to accept the EULA, in the words every Propel tool uses.
 const EULA: &str = "Accept it (https://aka.ms/MinecraftEULA) with --eula, or with eula = true in propel.toml";
 
 /// The prefix of every snapshot Propel Box builds.
