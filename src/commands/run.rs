@@ -506,15 +506,11 @@ impl<'c> Session<'c> {
     /// How the plugins got into the new snapshot ([`how_built`]).
     fn show_how_built(&self, ui: &mut Ui, layering: &Value) {
         let verbose = self.out.verbose > 0;
-        // Whoever wants a bake asked for a start, and a saved server has the `help.yml` that is read only then.
+        // Whoever wants a bake asked for a start.
         let recipe = &self.built.as_ref().expect("built").toml;
         let bakes = in_snapshot(recipe, "bake") == Some(true.into());
-        let expected = [
-            bakes.then_some("needs_bake"),
-            self.plan.from.as_ref().map(|_| "server_files"),
-        ];
-        let expected: Vec<&str> = expected.into_iter().flatten().collect();
-        let line = how_built::line(layering, &expected).unwrap_or_default();
+        let expected = bakes.then_some("needs_bake");
+        let line = how_built::line(layering, expected).unwrap_or_default();
         if !line.is_empty() {
             ui.status(&line);
         }

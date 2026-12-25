@@ -1214,16 +1214,44 @@ mod shell {
     }
 
     #[test]
+    fn what_a_new_server_writes_the_same_is_not_in_the_recipe() {
+        let t = with_box();
+        let server = t.engine.server_dir("i-1");
+        let recipe = || std::fs::read_to_string(store(&t).recipe("lab")).unwrap();
+        for f in [
+            "help.yml",
+            "permissions.yml",
+            "plugins/Shop/help.yml",
+            "commands.yml",
+        ] {
+            write(server.join(f), "");
+        }
+        assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+        assert!(!recipe().contains("\"help.yml") && !recipe().contains("\"permissions.yml"));
+        assert!(recipe().contains("\"plugins/Shop/help.yml") && recipe().contains("\"commands.yml"));
+        assert!(
+            store(&t).dir("lab").join("server/help.yml").exists(),
+            "still there to look at"
+        );
+        // Whatever somebody has put there goes along, and the line says what that costs.
+        write(server.join("help.yml"), "# my notes\n");
+        write(server.join("permissions.yml"), "\n");
+        assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 0);
+        assert!(recipe().contains("dest = \"help.yml") && recipe().contains("dest = \"permissions.yml"));
+        let why = "the server reads help.yml once, as its plugins run";
+        t.engine
+            .set_layering(json!({"used": false, "reason": "server_files", "detail": why}));
+        let (code, _, err) = t.run(&["start", "--from", "lab"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains(&format!("Built as a whole: {why}")), "{err}");
+    }
+
+    #[test]
     fn a_new_server_starts_from_it() {
         let t = with_box();
         assert_eq!(t.run(&["snapshot", "lab", "--name", "net"]).0, 0);
-        // It has the server's own `help.yml`, for which it is always built whole. Nobody can help that.
-        let why = "the server reads help.yml once";
-        t.engine
-            .set_layering(json!({"used": false, "reason": "server_files", "detail": why}));
         let (code, out, err) = t.run(&["start", "--from", "net", "--json"]);
         assert_eq!(code, 0, "{err}");
-        assert!(!err.contains(why), "{err}");
         assert!(
             err.contains("From") && err.contains("net (saved ") && err.contains(" ago from lab"),
             "{err}"

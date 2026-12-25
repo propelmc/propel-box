@@ -51,7 +51,7 @@ use crate::error::{Error, Result, code, exit};
 use crate::recipe::{self, Layers, MAX_FILES, RECIPE, SERVER_JAR};
 use crate::saved::{self, LEFT_OUT, Over, SERVER, Saved, Store};
 use crate::tree::{self, Sum};
-use crate::units;
+use crate::{inputs, units};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1034,6 +1034,9 @@ fn beside(dir: &Path, level: &str, left: &mut Vec<String>) -> Result<Files> {
             aside(dir, &rel)?;
             continue;
         }
+        if written_again(dir, &rel)? {
+            continue;
+        }
         let jars = ["plugins", "mods"].into_iter().find(|k| {
             let name = dest.strip_prefix(k).and_then(|r| r.strip_prefix('/'));
             name.is_some_and(|n| !n.contains('/') && recipe::is_jar_name(n))
@@ -1067,6 +1070,29 @@ fn beside(dir: &Path, level: &str, left: &mut Vec<String>) -> Result<Files> {
     out.others = rest.iter().map(|r| tree::slashed(r)).collect();
     Ok(out)
 }
+
+/// Whether `rel` in `dir`'s server is one that only a server wrote: the recipe leaves it out, as a new server
+/// writes its own at the start. With one of these in it a changed plugin can't be loaded alone, as the
+/// server reads them only once. Byte for byte, so what somebody has put there always goes along, be it a
+/// comment. Whichever version wrote it: none of them has a setting in it, and the version may be another now.
+fn written_again(dir: &Path, rel: &Path) -> Result<bool> {
+    let known: &[&str] = match rel.to_str() {
+        Some("permissions.yml") => &[EMPTY],
+        Some("help.yml") => &HELP,
+        _ => return Ok(false),
+    };
+    let (sha256, _) = inputs::sha256_file(&dir.join(SERVER).join(rel))?;
+    Ok(known.contains(&sha256.as_str()))
+}
+
+const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// What the newest builds of Paper and Purpur 1.20.1 to 1.21.4, 1.21.5 to 1.21.8, and 1.21.10 and 1.21.11
+/// write. Paper 26.3 writes neither file. One that isn't here is only slower to build with.
+const HELP: [&str; 3] = [
+    EMPTY,
+    "8a2ea7057ed40d0c6fb42c62c1d0bfdaa28fc07abb22be70e25f146f72ed2f55",
+    "cbf20f5a7b16475ad3c584c98937015d1e71d9d4a8a7f1c3bb96a26a39087a5d",
+];
 
 /// Moves `rel` from `dir`'s server to what is left out of the recipe.
 fn aside(dir: &Path, rel: &Path) -> Result<()> {
