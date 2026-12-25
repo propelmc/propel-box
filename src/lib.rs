@@ -21,6 +21,7 @@ pub mod http;
 pub mod inputs;
 pub mod logscan;
 pub mod plugins;
+pub mod project;
 pub mod recipe;
 pub mod signals;
 #[cfg(any(test, feature = "testkit"))]

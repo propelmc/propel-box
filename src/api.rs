@@ -42,6 +42,26 @@ pub struct CreateSnapshotRequest {
     pub fail_on_log: Vec<String>,
 }
 
+/// `POST /v1/plugins/resolve`: plugins from elsewhere, as jars in the store.
+#[derive(Debug, Serialize)]
+pub struct ResolvePluginsRequest<'a> {
+    pub server_type: &'a str,
+    pub plugins: &'a [serde_json::Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock: Option<&'a str>,
+}
+
+/// Its answer, in the request's order.
+#[derive(Debug, Deserialize)]
+pub struct ResolvedPlugins {
+    pub plugins: Vec<ResolvedPlugin>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolvedPlugin {
+    pub sha256: String,
+}
+
 /// A recipe's local inputs, uploaded as blobs (`UploadedInputs`): array indexes (as JSON object
 /// keys) to digests (bare hex).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -228,27 +248,16 @@ impl Snapshot {
                 || r.iter().all(IneligibleReason::permanent))
     }
 
-    /// The disk its removal frees: its disk tier (compressed memory) and vmstate; without a
-    /// written disk tier (memory-only, one still being compressed, or a manifest without
-    /// `artifacts`), `bytes` less a present hot file. Images aren't counted: snapshots of one
+    /// The disk its removal frees, as `propel` counts it too. `bytes` also has the copy of its memory
+    /// that waits in RAM (on a Mac that is a file on the disk). Images aren't counted: snapshots of one
     /// recipe share them, and only the runtime's sweep frees them.
     pub fn disk_bytes(&self) -> u64 {
-        let a = &self.artifacts;
-        if let Some(d) = a
-            .mem
-            .tiers
-            .disk
-            .as_ref()
-            .filter(|d| d.state.as_deref() != Some("pending"))
-        {
-            return d.bytes.saturating_add(a.vmstate.bytes);
-        }
-        let hot = if self.hot_state.as_deref() == Some("present") {
-            a.mem.bytes
-        } else {
-            0
-        };
-        self.bytes.unwrap_or(0).saturating_sub(hot)
+        let mem = &self.artifacts.mem;
+        let in_ram = self.hot_state.as_deref() == Some("present")
+            && mem.tiers.hot.as_ref().is_none_or(|h| h.kind != "disk");
+        self.bytes
+            .unwrap_or(0)
+            .saturating_sub(if in_ram { mem.bytes } else { 0 })
     }
 }
 
@@ -256,7 +265,6 @@ impl Snapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Artifacts {
-    pub vmstate: FileSize,
     pub mem: MemArtifact,
 }
 
@@ -271,24 +279,16 @@ pub struct MemArtifact {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MemTiers {
-    /// Absent for a memory-only snapshot.
-    pub disk: Option<DiskTier>,
+    /// The copy that servers start from.
+    pub hot: Option<HotTier>,
 }
 
-/// `artifacts.mem.tiers.disk`.
+/// `artifacts.mem.tiers.hot`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-pub struct DiskTier {
-    pub bytes: u64,
-    /// `pending` while it is written in the background, `ready` after.
-    pub state: Option<String>,
-}
-
-/// Anything with a size.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct FileSize {
-    pub bytes: u64,
+pub struct HotTier {
+    /// `disk` on a Mac, else some kind of RAM.
+    pub kind: String,
 }
 
 /// Why a snapshot isn't restorable here (`docs/api-v1.md` "IneligibleReason").
@@ -589,19 +589,16 @@ mod tests {
 
     #[test]
     fn disk_bytes_leave_out_ram() {
-        let snap = |v: serde_json::Value| serde_json::from_value::<Snapshot>(v).unwrap();
-        let s = snap(
-            serde_json::json!({"id": "a", "bytes": 3000, "artifacts": {"vmstate": {"bytes": 7},
-            "mem": {"bytes": 2000, "tiers": {"disk": {"bytes": 600}}}}}),
-        );
-        assert_eq!(s.disk_bytes(), 607);
-        let memory_only = serde_json::json!({"id": "b", "bytes": 2100, "hot_state": "present",
-            "artifacts": {"mem": {"bytes": 2000, "tiers": {"hot": {"kind": "tmpfs"}}}}});
-        assert_eq!(snap(memory_only.clone()).disk_bytes(), 100);
-        let mut evicted = memory_only;
-        evicted["hot_state"] = "missing".into();
-        assert_eq!(snap(evicted).disk_bytes(), 2100);
-        assert_eq!(snap(serde_json::json!({"id": "c"})).disk_bytes(), 0);
+        let bytes = |hot_state: &str, kind: &str| {
+            let v = serde_json::json!({"id": "a", "bytes": 2700, "hot_state": hot_state, "artifacts":
+                {"mem": {"bytes": 2000, "tiers": {"hot": {"kind": kind}, "disk": {"bytes": 600}}}}});
+            serde_json::from_value::<Snapshot>(v).unwrap().disk_bytes()
+        };
+        assert_eq!(bytes("present", "hugetlbfs"), 700);
+        assert_eq!(bytes("present", "disk"), 2700, "a Mac's is on the disk");
+        assert_eq!(bytes("missing", "hugetlbfs"), 2700, "not in `bytes`");
+        let bare: Snapshot = serde_json::from_value(serde_json::json!({"id": "c"})).unwrap();
+        assert_eq!(bare.disk_bytes(), 0);
     }
 
     #[test]

@@ -63,11 +63,15 @@ use crate::inputs::{self, Input, Slot};
 use crate::plugins::{self, Verdict};
 use crate::{tree, world};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use toml::{Table, Value};
 
 /// The servers a spec may name.
 pub const SOFTWARE: &[&str] = &["paper", "purpur", "folia", "fabric", "velocity"];
+
+/// What a recipe is called.
+pub const RECIPE: &str = "propel.toml";
 
 /// How to accept the EULA, in the words every Propel tool uses.
 const EULA: &str = "Accept it (https://aka.ms/MinecraftEULA) with --eula, or with eula = true in propel.toml";
@@ -204,6 +208,10 @@ impl Spec {
 pub struct Layers {
     pub spec: Option<Spec>,
     pub recipe: Option<PathBuf>,
+    /// The project's own plugin, by name: it is among `plugins`, so the recipe's is left out.
+    pub own: Option<String>,
+    /// The entries of [`Built::published`] that turned out to be that plugin.
+    pub own_published: Vec<serde_json::Value>,
     pub eula: bool,
     /// Host paths (a jar or a directory of jars), or `modrinth:<project>@<version>`.
     pub plugins: Vec<String>,
@@ -247,6 +255,11 @@ pub struct Built {
     pub without_join: Option<String>,
     /// Where the recipe would have put a file that a `--file` puts there now.
     pub replaced: Vec<String>,
+    /// What the recipe says of the project's own plugin ([`Layers::own`]), left out.
+    pub left_out: Vec<String>,
+    /// The recipe's plugins that only the runtime can fetch, as it takes them. One of them may be the
+    /// project's own, so there are none without [`Layers::own`].
+    pub published: Vec<serde_json::Value>,
     /// Kept until the world is uploaded.
     _world: Option<world::Packed>,
 }
@@ -311,7 +324,7 @@ fn is_jar_name(name: &str) -> bool {
 
 /// A path plugin's jars: the file, or every `*.jar` directly in the directory (sorted, hidden
 /// skipped), each with its name.
-fn jars(path: &Path, what: &str, inside: Option<&Path>) -> Result<Vec<(PathBuf, String)>> {
+pub fn jars(path: &Path, what: &str, inside: Option<&Path>) -> Result<Vec<(PathBuf, String)>> {
     let meta =
         std::fs::metadata(path).map_err(|e| Error::invalid(format!("{what} {}: {e}", path.display())))?;
     let name_of = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
@@ -571,7 +584,7 @@ fn slug(s: &str) -> String {
 /// Reads the base recipe: a `propel.toml`, or a directory holding one.
 fn load(path: &Path) -> Result<(Table, PathBuf, PathBuf)> {
     let file = if path.is_dir() {
-        path.join("propel.toml")
+        path.join(RECIPE)
     } else {
         path.to_path_buf()
     };
@@ -615,11 +628,86 @@ fn forget_if_missing(t: &mut Table) {
     }
 }
 
+/// Whether `software` takes Paper's plugins.
+pub fn is_paper(software: &str) -> bool {
+    matches!(software, "paper" | "purpur" | "folia")
+}
+
+/// The software of the server that `l` names, by its spec or else its recipe.
+pub fn software(l: &Layers) -> Result<String> {
+    if let Some(s) = &l.spec {
+        return Ok(s.software.clone());
+    }
+    let t = l.recipe.as_deref().map(load).transpose()?;
+    let kind = t
+        .as_ref()
+        .and_then(|(t, ..)| t.get("server")?.get("type")?.as_str());
+    kind.map(software_of)
+        .ok_or_else(|| recipe_invalid("server.type: missing"))
+}
+
+/// Takes the plugin called `own` out of the recipe's list, as dev does: the project's built one is
+/// there already. The jars that are gone, and the jars to skip in a directory that has others too.
+fn leave_out(
+    t: &mut Table,
+    dir: &Path,
+    own: &str,
+    published: &[serde_json::Value],
+) -> (Vec<String>, BTreeSet<PathBuf>) {
+    let (mut gone, mut skip) = (Vec::new(), BTreeSet::new());
+    let Some(list) = t.get_mut("plugins").and_then(Value::as_array_mut) else {
+        return (gone, skip);
+    };
+    list.retain(|p| {
+        // A path that isn't there is `base_inputs`' to refuse.
+        let Some(rel) = plugin_path(p) else {
+            let own = published_plugin(p).filter(|p| published.contains(p));
+            gone.extend(
+                own.as_ref()
+                    .map(|p| p["url"].as_str().or(p.as_str()).unwrap_or_default().to_owned()),
+            );
+            return own.is_none();
+        };
+        let Ok(full) = confine(dir, rel, "") else {
+            return true;
+        };
+        let Ok(all) = jars(&full, "", None) else {
+            return true;
+        };
+        let (mine, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(jar, _)| plugins::is(jar, own));
+        if mine.is_empty() {
+            return true;
+        }
+        if full.is_dir() {
+            let rel = rel.trim_end_matches('/');
+            gone.extend(mine.iter().map(|(_, name)| format!("{rel}/{name}")));
+        } else {
+            gone.push(rel.to_owned());
+        }
+        skip.extend(mine.into_iter().map(|(jar, _)| jar));
+        !others.is_empty()
+    });
+    (gone, skip)
+}
+
 /// The path of a `path` plugin entry (a shorthand string or a `source = "path"` table).
 fn plugin_path(v: &Value) -> Option<&str> {
     match v {
         Value::String(s) => (!is_remote(s)).then_some(s.as_str()),
         Value::Table(t) if t.get("source").and_then(Value::as_str) == Some("path") => t.get("path")?.as_str(),
+        _ => None,
+    }
+}
+
+/// A plugin entry that names where it is published, as `POST /v1/plugins/resolve` takes it.
+fn published_plugin(v: &Value) -> Option<serde_json::Value> {
+    let Value::Table(t) = v else {
+        return v.as_str().filter(|s| is_remote(s)).map(Into::into);
+    };
+    let of = |k: &str| t.get(k).and_then(Value::as_str);
+    match of("source")? {
+        "modrinth" => Some(format!("modrinth:{}@{}", of("project")?, of("version")?).into()),
+        "url" => Some(serde_json::json!({"url": of("url")?, "sha256": of("sha256")?})),
         _ => None,
     }
 }
@@ -632,6 +720,8 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     let cli_dests = check_files(&files)?;
     let mut inputs = Vec::new();
     let mut replaced = Vec::new();
+    let mut left_out = Vec::new();
+    let mut published = Vec::new();
     let (mut t, base_name, lock, origin, base_dir) = match &l.recipe {
         Some(p) => {
             let (mut t, dir, file) = load(p)?;
@@ -652,7 +742,13 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
                     kept
                 });
             }
-            base_inputs(&t, &dir, &mut inputs)?;
+            let mut skip = BTreeSet::new();
+            if let Some(own) = &l.own {
+                (left_out, skip) = leave_out(&mut t, &dir, own, &l.own_published);
+                let plugins = t.get("plugins").and_then(Value::as_array);
+                published.extend(plugins.into_iter().flatten().filter_map(published_plugin));
+            }
+            base_inputs(&t, &dir, &skip, &mut inputs)?;
             forget_if_missing(&mut t);
             let name = t.get("name").and_then(Value::as_str).map(str::to_owned);
             let lock = std::fs::read_to_string(dir.join("propel.lock")).ok();
@@ -865,6 +961,8 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         auto_no_join,
         without_join,
         replaced,
+        left_out,
+        published,
         _world: packed,
     })
 }
@@ -907,7 +1005,7 @@ fn plain(t: &Table, inputs: &[Input]) -> bool {
 /// Whether the recipe can skip the bake: a Paper-family server whose plugins are all local jars
 /// that download nothing at start. `Err`: why not, worth saying.
 fn single_boot(t: &Table, software: &str, inputs: &[Input]) -> std::result::Result<bool, String> {
-    if !matches!(software, "paper" | "purpur" | "folia") {
+    if !is_paper(software) {
         return Ok(false);
     }
     let list = t
@@ -956,8 +1054,8 @@ fn single_boot(t: &Table, software: &str, inputs: &[Input]) -> std::result::Resu
     Ok(true)
 }
 
-/// The base recipe's local inputs, confined to its directory.
-fn base_inputs(t: &Table, dir: &Path, out: &mut Vec<Input>) -> Result<()> {
+/// The base recipe's local inputs, confined to its directory, without the plugin jars in `skip`.
+fn base_inputs(t: &Table, dir: &Path, skip: &BTreeSet<PathBuf>, out: &mut Vec<Input>) -> Result<()> {
     let base = dir
         .canonicalize()
         .map_err(|e| recipe_invalid(format!("the recipe's directory {}: {e}", dir.display())))?;
@@ -978,6 +1076,9 @@ fn base_inputs(t: &Table, dir: &Path, out: &mut Vec<Input>) -> Result<()> {
                 .map(str::to_owned);
             let single = full.is_file();
             for (path, name) in jars(&full, &what, Some(&base))? {
+                if skip.contains(&path) {
+                    continue;
+                }
                 let name = match &written {
                     Some(w) if single && is_jar_name(w) => w.clone(),
                     _ if single => {

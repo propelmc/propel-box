@@ -141,6 +141,9 @@ pub struct ServerArgs {
     /// A propel.toml (or its directory) to start from; a SERVER replaces its [server]
     #[arg(long, value_name = "PATH")]
     pub recipe: Option<PathBuf>,
+    /// The project in DIR (default: here): the server of its propel.toml with the plugin it built. Meant anyway in a folder with a propel.toml when neither SERVER nor --recipe is given
+    #[arg(long, value_name = "DIR", num_args = 0..=1)]
+    pub project: Option<Option<PathBuf>>,
     /// Accept the Minecraft EULA (https://aka.ms/MinecraftEULA)
     #[arg(long)]
     pub eula: bool,

@@ -102,6 +102,11 @@ pub const FAIL_ON_LOG: &str = "snapshots.fail_on_log";
 /// other work.
 pub const PRUNE_GRACE: &str = "snapshots.prune_grace";
 
+/// Plugins from elsewhere as jars ([`Client::published`]).
+pub const RESOLVE: &str = "plugins.resolve";
+
+/// The biggest plugin jar read whole.
+const JAR_LIMIT: u64 = 512 << 20;
 /// The biggest JSON answer read whole.
 const JSON_LIMIT: u64 = 64 << 20;
 
@@ -509,6 +514,23 @@ impl<'c> Client<'c> {
             r.bytes(JSON_LIMIT).map_err(|f| self.failure(f))?;
             Ok(())
         })
+    }
+
+    /// The jars of plugins that the runtime fetches, in their order.
+    pub fn published(&self, req: &api::ResolvePluginsRequest<'_>) -> Result<Vec<Vec<u8>>> {
+        let body = serde_json::to_vec(req).map_err(|e| Error::internal(format!("encode request: {e}")))?;
+        let target = "/v1/plugins/resolve";
+        let post = Request::new("POST", target)
+            .header("Content-Type", "application/json")
+            .body(Body::Bytes(&body))
+            // It says nothing while it downloads.
+            .idle(BUILD_IDLE);
+        let found: api::ResolvedPlugins = self.decode(self.send(&post)?, "POST", target)?;
+        let jar = |p: &api::ResolvedPlugin| {
+            let r = self.send(&Request::new("GET", format!("/v1/blobs/{}", p.sha256)))?;
+            r.bytes(JAR_LIMIT).map_err(|f| self.failure(f))
+        };
+        found.plugins.iter().map(jar).collect()
     }
 
     /// Builds a snapshot (or finds it cached), streaming each phase's messages to `progress`

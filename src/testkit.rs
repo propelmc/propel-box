@@ -216,6 +216,8 @@ struct State {
     /// Each blob and when it last changed (an upload, a `HEAD`), on the runtime's clock.
     blobs: BTreeMap<String, (Vec<u8>, std::time::SystemTime)>,
     blob_posts: usize,
+    /// What it can fetch from elsewhere, by how a request names it.
+    published: BTreeMap<String, Vec<u8>>,
     /// The blobs each snapshot was built from.
     refs: BTreeMap<String, Vec<String>>,
     /// Server images of removed snapshots: path, bytes, when they were made.
@@ -401,6 +403,11 @@ impl FakeEngine {
     /// The next `n` builds find every upload swept by another run's prune just before.
     pub fn lose_uploads(&self, n: usize) {
         self.st().lose_uploads = n;
+    }
+
+    /// The plugin that a recipe calls `entry` is this `jar`.
+    pub fn publish(&self, entry: &Value, jar: Vec<u8>) {
+        self.st().published.insert(entry.to_string(), jar);
     }
 
     /// Whether blob `sha256` (bare hex) is stored.
@@ -609,6 +616,22 @@ fn find<'a>(list: &'a mut [Value], key: &str) -> Option<&'a mut Value> {
     list.iter_mut().find(|v| v["id"] == key || v["name"] == key)
 }
 
+/// `POST /v1/plugins/resolve`.
+fn resolve(s: &mut State, req: &Value) -> Reply {
+    use sha2::Digest;
+    let mut out = Vec::new();
+    for p in req["plugins"].as_array().into_iter().flatten() {
+        let Some(jar) = s.published.get(&p.to_string()).cloned() else {
+            return Reply::status(422, "recipe_invalid", &format!("no such project or version: {p}"));
+        };
+        let sha = hex::encode(sha2::Sha256::digest(&jar));
+        out.push(json!({"filename": "p.jar", "sha256": format!("sha256:{sha}"), "bytes": jar.len()}));
+        let now = s.now();
+        s.blobs.insert(sha, (jar, now));
+    }
+    Reply::json(200, &json!({ "plugins": out }))
+}
+
 fn not_found(kind: &str, id: &str) -> Reply {
     Reply::error(
         404,
@@ -796,6 +819,14 @@ fn route(st: &Arc<Mutex<State>>, method: &str, target: &str, body: &[u8], sha: O
                 Reply::raw(404, "")
             }
         }
+        ("GET", ["v1", "blobs", d]) => match s.blobs.get(d.trim_start_matches("sha256:")) {
+            Some((bytes, _)) => Reply {
+                body: bytes.clone(),
+                ..Reply::raw(200, "")
+            },
+            None => not_found("blob", d),
+        },
+        ("POST", ["v1", "plugins", "resolve"]) => resolve(&mut s, &parsed),
         ("POST", ["v1", "blobs"]) => {
             use sha2::Digest;
             let want = sha.unwrap_or("").trim_start_matches("sha256:").to_owned();
@@ -1523,6 +1554,7 @@ impl TestEnv {
         let signal: &'static AtomicI32 = Box::leak(Box::new(AtomicI32::new(0)));
         Ctx {
             env: Env::from_pairs([("PROPEL_ENGINE", "/opt/propel/bin/propel-engine"), ("PATH", "")]),
+            dir: self.dir.path().join("work"),
             stdout: self.out.clone(),
             stderr: self.err.clone(),
             stdout_tty: false,

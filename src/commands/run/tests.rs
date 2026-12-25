@@ -270,6 +270,17 @@ fn a_plugin_failure_is_exit_12_and_removes_the_snapshot() {
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("plugin problem(s)"));
 
+    // Two jars of one plugin: there is nothing to fix in it.
+    let two = TestEnv::new();
+    two.engine.set_boot_log(
+        "[12:00:01 ERROR]: [ModernPluginLoadingStrategy] Ambiguous plugin name 'Shop' for files 'plugins/a.jar' and 'plugins/b.jar' in 'plugins'\n",
+    );
+    let (code, _, err) = two.run(&args(&["--exec", "list"]));
+    assert!(
+        code == 12 && err.contains("Leave out one of the two jars"),
+        "{err}"
+    );
+
     // A cached snapshot is never removed: this run didn't build it.
     assert_eq!(t.run(&["stop", "look"]).0, 0);
     let deletes = t.engine.seen_of("DELETE /v1/snapshots").len();
@@ -608,7 +619,8 @@ fn start_leaves_it_running() {
 fn interactive_follows_the_log_until_stopped() {
     let t = TestEnv::new();
     let ctx = on_a_terminal(&t);
-    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
+    // The log's last line: one that Ctrl-C comes before isn't printed.
+    let h = t.stop_once_said(&ctx, 2, "INFO]: restored");
     let (code, _, err) = t.run_with(&ctx, &PAPER);
     h.join().unwrap();
     assert_eq!(code, 0, "Ctrl-C is how it ends: {err}");
@@ -1465,7 +1477,8 @@ fn cached(t: &TestEnv, id: &str, name: &str, day: u32, gib: u64) {
     t.engine.edit_snapshot(
         id,
         &json!({"created_at": format!("2026-11-{day:02}T10:00:00Z"),
-                "artifacts": {"mem": {"tiers": {"disk": {"bytes": gib << 30}}}}}),
+                // The 2 GiB of its memory are in RAM.
+                "bytes": (2 + gib) << 30}),
     );
 }
 

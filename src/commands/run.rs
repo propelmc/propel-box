@@ -81,15 +81,17 @@
 use super::{Out, cache, instance_json, is_box};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
-use crate::client::{Client, Removal};
+use crate::client::{Client, RESOLVE, Removal};
 use crate::ctx::Env;
 use crate::error::{Error, Result, code, exit};
+use crate::project::{self, Project};
 use crate::recipe::{self, Built, Layers, Spec};
 use crate::ui::{self, Ui};
-use crate::{engine, inputs, logscan, signals, units};
+use crate::{engine, inputs, logscan, plugins, signals, units};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Log lines shown under a failure.
@@ -99,6 +101,8 @@ const TAIL: usize = 15;
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub layers: Layers,
+    /// Whose recipe and plugin those have.
+    pub project: Option<Project>,
     pub meta: Option<Value>,
     pub name: Option<String>,
     pub wait_capacity: Duration,
@@ -112,8 +116,9 @@ pub struct Plan {
 
 impl Plan {
     /// `players`: whether something will log in (else no warmup join).
-    pub fn from_args(s: &ServerArgs, players: bool, env: &Env) -> Result<Plan> {
-        let cache_max = env
+    pub fn from_args(s: &ServerArgs, players: bool, ctx: &crate::ctx::Ctx) -> Result<Plan> {
+        let cache_max = ctx
+            .env
             .non_empty("PROPEL_BOX_CACHE_MAX")
             .map(|v| {
                 units::parse_bytes(v)
@@ -122,15 +127,26 @@ impl Plan {
             .transpose()?
             .unwrap_or(cache::CACHE_MAX);
         let spec = s.server.as_deref().map(Spec::parse).transpose()?;
-        if spec.is_none() && s.recipe.is_none() {
-            return Err(Error::invalid(
-                "Name a server (paper@1.21.4) or a recipe (--recipe propel.toml)",
-            ));
-        }
+        let dir = match &s.project {
+            Some(d) => {
+                // `.` is where it is already.
+                let parts = d.iter().flat_map(|d| d.components());
+                let parts = parts.filter(|c| *c != Component::CurDir);
+                Some(parts.fold(ctx.dir.clone(), |dir, c| dir.join(c)))
+            }
+            // Told nothing, it is the project here.
+            None if spec.is_none() && s.recipe.is_none() => {
+                if !ctx.dir.join(recipe::RECIPE).is_file() {
+                    return Err(nothing_named(&ctx.dir, ctx.os));
+                }
+                Some(ctx.dir.clone())
+            }
+            None => None,
+        };
         let files = s
             .files
             .iter()
-            .map(|f| cli::pair(f, "--file").map(|(d, p)| (d, std::path::PathBuf::from(p))))
+            .map(|f| cli::pair(f, "--file").map(|(d, p)| (d, PathBuf::from(p))))
             .collect::<Result<Vec<_>>>()?;
         let props = s
             .props
@@ -156,20 +172,25 @@ impl Plan {
             (_, true) => Some(false),
             _ => None,
         };
+        let mut layers = Layers {
+            spec,
+            recipe: s.recipe.clone(),
+            own: None,
+            own_published: Vec::new(),
+            eula: s.eula,
+            plugins: s.plugins.clone(),
+            files,
+            props,
+            world: s.world.clone(),
+            mem_mib: s.mem.as_deref().map(units::parse_mib).transpose()?,
+            bake,
+            players,
+            no_cache: s.no_cache,
+        };
+        let project = dir.map(|d| project::find(&d, &mut layers, ctx.os)).transpose()?;
         Ok(Plan {
-            layers: Layers {
-                spec,
-                recipe: s.recipe.clone(),
-                eula: s.eula,
-                plugins: s.plugins.clone(),
-                files,
-                props,
-                world: s.world.clone(),
-                mem_mib: s.mem.as_deref().map(units::parse_mib).transpose()?,
-                bake,
-                players,
-                no_cache: s.no_cache,
-            },
+            layers,
+            project,
             meta,
             name: s.name.clone(),
             wait_capacity: units::parse_duration(&s.wait_capacity)?,
@@ -179,6 +200,18 @@ impl Plan {
             snapshot_clock: s.snapshot_clock,
             cache_max,
         })
+    }
+}
+
+/// Neither a server nor a recipe, and no project in `dir`.
+fn nothing_named(dir: &Path, os: crate::ctx::Os) -> Error {
+    let e = Error::invalid("Name a server (paper@1.21.4) or a recipe (--recipe propel.toml)");
+    match project::above(dir) {
+        Some(p) => e.with_hint(format!(
+            "Or take the project above: --project {}",
+            project::typed(&p, os)
+        )),
+        None => e.with_hint("In a folder with a propel.toml it is that project's"),
     }
 }
 
@@ -227,6 +260,10 @@ impl<'c> Session<'c> {
     /// Recipe → runtime → uploads → snapshot → server → plugin check.
     fn up(&mut self, ui: &mut Ui) -> Result<()> {
         let ctx = self.out.ctx;
+        if let Some(p) = &self.plan.project {
+            p.show(ui);
+            self.summary["project"] = p.json();
+        }
         let sp = ui.spin("Preparing the recipe");
         let built = recipe::build(&self.plan.layers, &ctx.temp);
         sp.finish();
@@ -234,13 +271,19 @@ impl<'c> Session<'c> {
         for d in &built.replaced {
             ui.status(&format!("--file replaces the recipe's {d}"));
         }
+        self.summary["server"] = json!({ "label": built.label, "type": built.software });
+        self.client = Some(self.out.connect(ui)?);
+        let built = self.without_published(built, ui)?;
+        for p in &built.left_out {
+            ui.status(&format!(
+                "{p} in the recipe is this project's own plugin: left out, as it is there already"
+            ));
+        }
         if self.out.verbose > 0 {
             for l in built.toml.lines() {
                 ui.detail(l);
             }
         }
-        self.summary["server"] = json!({ "label": built.label, "type": built.software });
-        self.client = Some(self.out.connect(ui)?);
         let client = self.client();
         for (wanted, need) in [
             (!built.inputs.is_empty(), crate::client::LOCAL_INPUTS),
@@ -321,20 +364,51 @@ impl<'c> Session<'c> {
         self.check_plugins(ui).map_err(gone)
     }
 
+    /// `built`, without the project's own plugin where the recipe names a published version of it.
+    /// What those plugins are called only their jars say, and only the runtime can fetch them. Not
+    /// asked when it has a snapshot with all of them, as this was looked at then. One without the own
+    /// plugin says nothing: it may be from before the recipe had the plugin that it lacks. If the
+    /// runtime can't say, the build does.
+    fn without_published(&mut self, built: Built, ui: &mut Ui) -> Result<Built> {
+        let Some(own) = &self.plan.layers.own else {
+            return Ok(built);
+        };
+        if built.published.is_empty() || !self.client().has(RESOLVE)? || self.has_snapshot(&built.name) {
+            return Ok(built);
+        }
+        let sp = ui.spin("Looking at the recipe's plugins");
+        let jars = self.client().published(&api::ResolvePluginsRequest {
+            server_type: &built.software,
+            plugins: &built.published,
+            lock: built.lock.as_deref(),
+        });
+        sp.finish();
+        let is_own = |jar: Vec<u8>| matches!(plugins::describe_in(std::io::Cursor::new(jar)), Ok(Some(d)) if d.name == *own);
+        let of = built.published.iter().zip(jars.unwrap_or_default());
+        let found: Vec<Value> = of.filter_map(|(p, jar)| is_own(jar).then(|| p.clone())).collect();
+        if found.is_empty() {
+            return Ok(built);
+        }
+        self.plan.layers.own_published = found;
+        recipe::build(&self.plan.layers, &self.out.ctx.temp)
+    }
+
+    /// Whether the runtime has a snapshot called `name`. When it can't say, its next answer does.
+    fn has_snapshot(&self, name: &str) -> bool {
+        let snaps = self.client().snapshots().unwrap_or_default();
+        snaps
+            .iter()
+            .any(|s| s.usable() && s.name.as_deref() == Some(name))
+    }
+
     /// Whether all there is of this server is the snapshot that `run --exec` made, without a player
-    /// joining. For a note only: when the runtime can't say, its next answer does.
+    /// joining. For a note only.
     fn only_lacks_join(&self) -> bool {
         let built = self.built.as_ref().expect("built");
         let Some(other) = &built.without_join else {
             return false;
         };
-        let snaps = self.client().snapshots().unwrap_or_default();
-        let has = |name: &str| {
-            snaps
-                .iter()
-                .any(|s| s.usable() && s.name.as_deref() == Some(name))
-        };
-        has(other) && !has(&built.name)
+        self.has_snapshot(other) && !self.has_snapshot(&built.name)
     }
 
     /// `Server  paper@1.21.4#232 · 2.0 GiB, 4 CPUs · snapshot from 3h12m ago`.
@@ -859,7 +933,10 @@ fn plugin_failure(message: &str, found: Vec<String>, log: &str, auto_no_bake: bo
     let mut log = logscan::without_expected(log);
     let at = log.iter().position(|l| Some(l) == found.first());
     log.drain(..at.unwrap_or(0));
-    let hint = if auto_no_bake && logscan::wanted_network(&log) {
+    let twice = found.iter().any(|l| l.contains(logscan::AMBIGUOUS));
+    let hint = if twice {
+        "Leave out one of the two jars, or pass --allow-plugin-errors to go on with either"
+    } else if auto_no_bake && logscan::wanted_network(&log) {
         "Fix the plugin, pass --bake if it downloads what it needs at its first start (this \
          snapshot was built offline), or pass --allow-plugin-errors to go on without it"
     } else {
@@ -921,7 +998,7 @@ fn run_and_clean_up(out: &Out<'_>, args: &RunArgs, m: &ArgMatches, report: &mut 
     let steps = cli::steps(m, args)?;
     let follows = steps.is_empty() && args.command.is_empty();
     let players = steps.is_empty() || !args.command.is_empty();
-    let plan = Plan::from_args(&args.server, players, &out.ctx.env)?;
+    let plan = Plan::from_args(&args.server, players, out.ctx)?;
     if follows && !out.ctx.stdin_tty && !out.ctx.stderr_tty {
         return Err(
             Error::invalid("Nothing to check, and no terminal to follow the server's log on")
@@ -1096,7 +1173,7 @@ fn show_ports(ui: &mut Ui, inst: &Instance) {
 
 /// The command's program. On Windows `Command` finds only `.exe` files on `PATH`, and `npm`,
 /// `npx` or `gradlew` are `.cmd`/`.bat`: a bare name is looked up with `PATHEXT`, as a shell would.
-fn program(ctx: &crate::ctx::Ctx, name: &str) -> std::path::PathBuf {
+fn program(ctx: &crate::ctx::Ctx, name: &str) -> PathBuf {
     let p = std::path::Path::new(name);
     if ctx.os != crate::ctx::Os::Windows || p.extension().is_some() || p.components().count() != 1 {
         return p.into();
@@ -1243,7 +1320,7 @@ fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> R
 
 /// `propel box start`.
 pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
-    let plan = Plan::from_args(&args.server, true, &out.ctx.env)?;
+    let plan = Plan::from_args(&args.server, true, out.ctx)?;
     let mut ui = out.progress();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);

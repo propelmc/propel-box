@@ -242,6 +242,8 @@ impl Runner for ProcessRunner {
 #[derive(Clone)]
 pub struct Ctx {
     pub env: Env,
+    /// Where a project is looked for: empty, the current folder.
+    pub dir: PathBuf,
     /// Where scripts read: matched `--expect` lines, `--json` objects, logs.
     pub stdout: Sink,
     /// Where people read: progress, headers, errors.
@@ -273,6 +275,7 @@ impl Ctx {
         let stderr: Sink = Arc::new(std::sync::Mutex::new(std::io::stderr()));
         Ctx {
             env: Env::from_process(),
+            dir: PathBuf::new(),
             stdout,
             stderr,
             stdin_tty: std::io::stdin().is_terminal(),

@@ -37,6 +37,9 @@ pub const PATTERNS: &[&str] = &[
     "InvalidDescriptionException",
     "Failed to initialize plugin",
     "Cannot load plugin",
+    // Two jars of one plugin, only one of which runs. (With a backtick in place of the quote it is also
+    // said of a name that another plugin `provides`, and there both do.)
+    AMBIGUOUS,
     // Velocity (`VelocityPluginManager`, `VelocityServer`).
     "Unable to load plugin",
     "Can't create plugin",
@@ -46,6 +49,8 @@ pub const PATTERNS: &[&str] = &[
     "Mod resolution failed",
     "Could not execute entrypoint stage",
 ];
+
+pub const AMBIGUOUS: &str = "Ambiguous plugin name '";
 
 /// What every server logs in Propel, or any new one, that is no problem.
 pub const EXPECTED: &[&str] = &[
@@ -228,6 +233,7 @@ mod tests {
             "[12:00:01 ERROR]: Error loading plugin: Broken.jar",
             "[12:00:01 ERROR]: Error preparing plugin context: Broken.jar",
             "[12:00:01 WARN]: Could not load 'plugins/Broken.jar' in folder 'plugins'",
+            "[12:00:01 ERROR]: [ModernPluginLoadingStrategy] Ambiguous plugin name 'Shop' for files 'plugins/a.jar' and 'plugins/b.jar' in 'plugins'",
             "org.bukkit.plugin.UnknownDependencyException: Unknown/missing dependency plugins: [Vault]",
             "Caused by: org.bukkit.plugin.InvalidDescriptionException: Invalid plugin.yml",
             // Velocity.
@@ -248,6 +254,8 @@ mod tests {
             // A plugin's own chatter, a player's chat: INFO never counts.
             "[12:00:01 INFO]: [Shop] Could not load 'prices.yml', using defaults",
             "[12:00:01 INFO]: <Steve> Cannot load plugin, is it up to date?",
+            "[12:00:01 WARN]: [Shop] No translation 'de' for files in lang/",
+            "[12:00:01 WARN]: Ambiguous plugin name `Vault'. It is also provided by `Treasury'",
             "[12:00:01] [Server thread/INFO]: Unable to load plugin data for Steve",
             "[12:00:01 DEBUG]: Error loading plugin cache",
             // Look-alikes that are no failure.

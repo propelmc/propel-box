@@ -12,11 +12,14 @@
 //! one larger than [`LIMIT`], flow-style YAML (`{name: …}`), or none at all. An uncertain jar never
 //! risks a broken snapshot, it only costs one boot.
 
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 
 /// Largest descriptor read.
 pub const LIMIT: u64 = 1 << 20;
+
+/// Where a plugin says what it is; Paper reads the first that is there.
+const DESCRIPTORS: &[&str] = &["paper-plugin.yml", "plugin.yml"];
 
 /// The descriptor keys that make Paper fetch or run something as a plugin first starts.
 const KEYS: &[&str] = &["libraries", "loader", "bootstrapper"];
@@ -31,6 +34,96 @@ pub enum Verdict {
     Unknown(String),
 }
 
+/// Which plugin a jar is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Descriptor {
+    /// As the server calls it: with `_` for each space.
+    pub name: String,
+    pub version: Option<String>,
+}
+
+/// A jar that should be a plugin, but none that can be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Broken {
+    pub why: String,
+    /// Which one it should be, if it says so.
+    pub is: Option<Descriptor>,
+}
+
+/// The plugin that `jar` is. `None`: it is none, as it has no descriptor or, like a jar of sources, no
+/// classes.
+pub fn describe(jar: &Path) -> Result<Option<Descriptor>, Broken> {
+    let unread = |e: std::io::Error| Broken {
+        why: e.to_string(),
+        is: None,
+    };
+    describe_in(std::fs::File::open(jar).map_err(unread)?)
+}
+
+/// [`describe`] for a jar's bytes.
+pub fn describe_in(jar: impl Read + Seek) -> Result<Option<Descriptor>, Broken> {
+    let broken = |why: String, is| Broken { why, is };
+    let mut z = zip::ZipArchive::new(jar).map_err(|e| broken(format!("it is not a jar ({e})"), None))?;
+    let Some(name) = DESCRIPTORS.iter().find(|n| z.index_for_name(n).is_some()) else {
+        return Ok(None);
+    };
+    if !z.file_names().any(|n| n.is_ok_and(|n| n.ends_with(".class"))) {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    let read = (z.by_name(name).map_err(|e| e.to_string()))
+        .and_then(|f| f.take(LIMIT).read_to_string(&mut text).map_err(|e| e.to_string()));
+    read.map_err(|e| broken(format!("its {name} can't be read ({e})"), None))?;
+    if is_flow(&text) {
+        let why = format!("its {name} is in flow style ({{…}}), and only one key a line can be read");
+        return Err(broken(why, None));
+    }
+    let value = |key| {
+        let (_, v) = keys(&text).find(|(k, _)| *k == key)?;
+        let v = v.trim_matches(['"', '\'']);
+        (!v.is_empty()).then(|| v.to_owned())
+    };
+    let plugin = value("name").ok_or_else(|| broken(format!("its {name} has no name"), None))?;
+    let is = Descriptor {
+        name: plugin.replace(' ', "_"),
+        version: value("version"),
+    };
+    let Some(main) = value("main") else {
+        return Err(broken(format!("its {name} names no main class"), Some(is)));
+    };
+    if z.index_for_name(&format!("{}.class", main.replace('.', "/")))
+        .is_none()
+    {
+        return Err(broken(format!("its main class {main} isn't in it"), Some(is)));
+    }
+    Ok(Some(is))
+}
+
+/// Whether `jar` is the plugin `name`.
+pub fn is(jar: &Path, name: &str) -> bool {
+    matches!(describe(jar), Ok(Some(d)) if d.name == name)
+}
+
+/// Whether a descriptor is written as `{name: …}`, which [`keys`] can't read.
+fn is_flow(yaml: &str) -> bool {
+    let first = yaml
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#') && *l != "---");
+    first.is_some_and(|l| l.starts_with('{'))
+}
+
+/// A descriptor's top-level keys, each with what is on its line but a comment.
+fn keys(yaml: &str) -> impl Iterator<Item = (&str, &str)> {
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
+    let top = yaml.lines().filter(|l| !l.starts_with([' ', '\t', '#', '-']));
+    top.filter_map(|l| l.split_once(':')).map(|(k, v)| {
+        let v = v.split(" #").next().unwrap_or_default();
+        (k.trim_end().trim_matches(['"', '\'']), v.trim())
+    })
+}
+
 /// Reads `jar`'s `paper-plugin.yml` (else `plugin.yml`).
 pub fn inspect(jar: &Path) -> Verdict {
     let f = match std::fs::File::open(jar) {
@@ -42,7 +135,7 @@ pub fn inspect(jar: &Path) -> Verdict {
         Err(e) => return Verdict::Unknown(format!("not a jar: {e}")),
     };
     let mut found = false;
-    for name in ["paper-plugin.yml", "plugin.yml"] {
+    for name in DESCRIPTORS {
         let entry = match z.by_name(name) {
             Ok(e) => e,
             Err(zip::result::ZipError::FileNotFound) => continue,
@@ -75,28 +168,14 @@ pub fn inspect(jar: &Path) -> Verdict {
 /// The top-level key of a plugin descriptor that makes Paper fetch or run something at start.
 /// `Err`: the descriptor isn't in the block style this reads.
 fn downloads(yaml: &str) -> Result<Option<&'static str>, &'static str> {
-    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
-    let first = yaml
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#') && *l != "---");
-    if first.is_some_and(|l| l.starts_with('{')) {
+    if is_flow(yaml) {
         return Err("is flow-style YAML");
     }
-    for line in yaml.lines() {
-        // A top-level key starts at column 0.
-        if line.starts_with([' ', '\t', '#', '-']) {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let key = key.trim_end().trim_matches(['"', '\'']);
+    for (key, value) in keys(yaml) {
         let Some(k) = KEYS.iter().find(|k| **k == key) else {
             continue;
         };
         // `libraries: []` (or `~`, `null`) declares nothing; anything else may.
-        let value = value.split(" #").next().unwrap_or_default().trim();
         if *k == "libraries" && matches!(value, "[]" | "~" | "null") {
             continue;
         }
@@ -119,6 +198,52 @@ pub(crate) mod tests {
             z.write_all(text.as_bytes()).unwrap();
         }
         z.finish().unwrap();
+    }
+
+    #[test]
+    fn which_plugin_a_jar_is() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.jar");
+        let class = ("a/B.class", "");
+        jar(
+            &p,
+            &[
+                ("plugin.yml", "name: Old\nmain: a.B\n"),
+                (
+                    "paper-plugin.yml",
+                    "\u{feff}'name': \"My Shop\" # it\nx:\n  main: no\nmain: a.B\nversion: '1.0'\n",
+                ),
+                class,
+            ],
+        );
+        // Paper's own descriptor goes first, and the server writes `_` for a space.
+        let is = Descriptor {
+            name: "My_Shop".into(),
+            version: Some("1.0".into()),
+        };
+        assert_eq!(describe(&p), Ok(Some(is)));
+        jar(&p, &[class]);
+        assert_eq!(describe(&p), Ok(None));
+        // Sources, whatever they are called.
+        jar(&p, &[("plugin.yml", "name: A\nmain: a.B\n"), ("a/B.java", "")]);
+        assert_eq!(describe(&p), Ok(None));
+        for (yml, why, name) in [
+            ("main: a.B\n", "no name", None),
+            ("name: A\n", "names no main class", Some("A")),
+            (
+                "name: A\nmain: a.C\n",
+                "its main class a.C isn't in it",
+                Some("A"),
+            ),
+            ("# it\n{name: A, main: a.B}\n", "in flow style ({…})", None),
+        ] {
+            jar(&p, &[("plugin.yml", yml), class]);
+            let b = describe(&p).unwrap_err();
+            assert!(b.why.contains(why), "{yml}: {b:?}");
+            assert_eq!(b.is.map(|d| d.name).as_deref(), name, "{yml}");
+        }
+        std::fs::write(&p, b"PK").unwrap();
+        assert!(describe(&p).unwrap_err().why.contains("not a jar"));
     }
 
     #[test]
