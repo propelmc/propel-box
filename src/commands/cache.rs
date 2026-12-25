@@ -23,8 +23,10 @@
 //!   so a rebuild loop keeps its latest N and a server matrix keeps N of each);
 //! - `--all`: every one;
 //! - `NAME…`: just those (by name or id), refusing one that isn't a box snapshot or is in use
-//!   before removing any; a refusal partway still reports what went (under `--json` in the error's
-//!   `details`), then exits with its code.
+//!   before removing any.
+//!
+//! One that can't be removed doesn't keep the others: the error says how many are left, and under
+//! `--json` its `details` have what went and what didn't (`removed`, `failed`).
 //!
 //! A busy store is waited for once ([`Client::remove_snapshot`]): after that the rest are kept
 //! (`store busy`) and the sweep is skipped. Otherwise, except after `NAME…`, the sweep (below)
@@ -59,7 +61,7 @@
 //! sweep frees besides is counted apart: `swept_bytes` in `prune --json` (`freed_bytes` is both)
 //! and `run --json`, and in the one status line.
 
-use super::{Out, is_box, is_dev_server};
+use super::{Failures, Out, is_box, is_dev_server};
 use crate::api::{Instance, Snapshot};
 use crate::cli::PruneArgs;
 use crate::client::{Client, PRUNE_GRACE, Removal};
@@ -224,10 +226,10 @@ impl Cache {
         Ok(Cache::new(snaps, instances, date.as_deref()))
     }
 
-    /// The memory of `i`'s snapshot, and so its own; 0 when that isn't known.
-    fn memory_mib(&self, i: &Instance) -> u64 {
-        let snap = self.snaps.iter().find(|s| s.id == i.snapshot);
-        snap.map_or(0, |s| s.fingerprint.memory_mib)
+    /// The memory of `i`'s snapshot, and so its own, if that is known.
+    fn memory_mib(&self, i: &Instance) -> Option<u64> {
+        let snap = self.snaps.iter().find(|s| s.id == i.snapshot)?;
+        Some(snap.fingerprint.memory_mib).filter(|mib| *mib > 0)
     }
 
     /// The box snapshots and the instances, exited ones left out: only a live one holds a
@@ -256,13 +258,13 @@ impl Cache {
 }
 
 /// The lines that say which servers run besides the boxes, as they take the same room, and what
-/// ends those of `propel dev`.
+/// ends them.
 fn others(cache: &Cache, others: &[&Instance]) -> Vec<String> {
     let (dev, rest): (Vec<&Instance>, Vec<&Instance>) = others.iter().partition(|i| is_dev_server(i));
     let line = |servers: &[&Instance], whose: &str, more: &str| {
         let n = servers.len();
         let s = if n == 1 { "" } else { "s" };
-        let mib: u64 = servers.iter().map(|i| cache.memory_mib(i)).sum();
+        let mib: u64 = servers.iter().filter_map(|i| cache.memory_mib(i)).sum();
         let memory = if mib == 0 {
             String::new()
         } else {
@@ -273,7 +275,14 @@ fn others(cache: &Cache, others: &[&Instance]) -> Vec<String> {
     let names: Vec<&str> = rest.iter().map(|i| i.handle()).collect();
     [
         line(&dev, "'propel dev'", ". Ctrl-C in the session's terminal ends it"),
-        line(&rest, "other tools", &format!(": {}", names.join(", "))),
+        line(
+            &rest,
+            "other tools",
+            &format!(
+                ": {}. Each is stopped by the tool that started it",
+                names.join(", ")
+            ),
+        ),
     ]
     .into_iter()
     .flatten()
@@ -507,6 +516,15 @@ impl Tally {
         ui.end_view();
     }
 
+    /// The error of a `prune` that couldn't remove everything it was to.
+    fn failures(&self, out: &Out<'_>, ui: &mut Ui, failed: Failures) -> Result<()> {
+        let what = "box snapshots weren't removed";
+        match failed.into_error(ui, self.removed.len(), what, json!({})) {
+            Some(e) => Err(self.cut_short(out, ui, e)),
+            None => Ok(()),
+        }
+    }
+
     /// `prune` ended by `e` partway: what went still says so, in the error's `details` where only one
     /// object may be printed.
     fn cut_short(&self, out: &Out<'_>, ui: &mut Ui, e: Error) -> Error {
@@ -590,23 +608,28 @@ fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
         }
     }
     let mut tally = Tally::default();
+    let mut failed = Failures::default();
     for s in targets {
-        let refusal = match client.remove_snapshot(&s.id, false) {
+        let r = failed
+            .fatal()
+            .map_or_else(|| client.remove_snapshot(&s.id, false), |e| Err(e.clone()));
+        match r {
             Ok(Removal::Removed) => {
                 ui.success(&format!("Removed {}", s.handle()), None);
                 tally.removed(s, Reason::Named);
-                continue;
             }
-            Ok(Removal::Gone) => {
-                tally.kept(s, Some(GONE));
-                continue;
-            }
-            Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => e,
-        };
-        return Err(tally.cut_short(out, &mut ui, refusal));
+            Ok(Removal::Gone) => tally.kept(s, Some(GONE)),
+            Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => not_removed(&mut failed, s, e),
+        }
     }
+    tally.failures(out, &mut ui, failed)?;
     tally.report(out, &mut ui);
     Ok(exit::PASS)
+}
+
+fn not_removed(failed: &mut Failures, s: &Snapshot, e: Error) {
+    let what = format!("Couldn't remove {}", s.handle());
+    failed.add(&what, &s.id, s.name.as_deref(), e);
 }
 
 /// The server a box snapshot is of: its name without the trailing `-<tag>`.
@@ -624,6 +647,7 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
     let client = out.connect(&mut ui)?;
     let cache = Cache::of_boxes(&client)?;
     let mut tally = Tally::default();
+    let mut failed = Failures::default();
     // The store stayed busy once: the rest are kept, and the sweep skipped.
     let mut busy = false;
     // Usable snapshots kept so far, per server.
@@ -657,7 +681,10 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
             tally.kept(s, Some(IN_USE));
             continue;
         }
-        match client.remove_snapshot(&s.id, false) {
+        let removal = failed
+            .fatal()
+            .map_or_else(|| client.remove_snapshot(&s.id, false), |e| Err(e.clone()));
+        match removal {
             Ok(Removal::Removed) => {
                 ui.success(&format!("Removed {}", s.handle()), None);
                 tally.removed(s, r);
@@ -668,9 +695,10 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
                 busy = true;
                 tally.kept(s, Some(STORE_BUSY));
             }
-            Err(e) => return Err(tally.cut_short(out, &mut ui, e)),
+            Err(e) => not_removed(&mut failed, s, e),
         }
     }
+    tally.failures(out, &mut ui, failed)?;
     // With no grace: asked for, the disk comes back now.
     if busy {
         tally.warnings.push(SWEEP_BUSY.to_owned());
@@ -853,7 +881,7 @@ mod tests {
         let (code, out, err) = t.run(&["ls"]);
         assert_eq!(code, 0);
         assert!(
-            err.contains("Also running: 1 server of other tools (2.0 GiB): other\n"),
+            err.contains("Also running: 1 server of other tools (2.0 GiB): other. Each is stopped by the tool that started it\n"),
             "{err}"
         );
         assert!(out.starts_with("BOX "), "{out}");
@@ -916,7 +944,7 @@ mod tests {
             "{err}"
         );
         assert!(
-            err.contains("Also running: 1 server of other tools: lobby\n"),
+            err.contains("Also running: 1 server of other tools: lobby. "),
             "{err}"
         );
         let (_, out, _) = t.run(&["ls", "--json"]);
@@ -927,6 +955,12 @@ mod tests {
             others[1],
             json!({"id": "i-2", "name": "my-plugin", "owner": "dev", "memory_mib": 1536})
         );
+        assert_eq!(others[2]["memory_mib"], Value::Null, "not known, not 0");
+        t.engine
+            .edit_snapshot("snp_1", &json!({"fingerprint": {"memory_mib": 0}}));
+        let (_, out, _) = t.run(&["ls", "--json"]);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["others"][0]["memory_mib"], Value::Null, "nor here");
     }
 
     #[test]
@@ -1193,15 +1227,42 @@ mod tests {
         assert_eq!(details["removed"].as_array().unwrap().len(), 1);
         assert_eq!(details["removed"][0]["name"], "box-a");
         assert_eq!(details["kind"], "store", "and its own details");
-        assert!(err.contains("snapshot store is busy"), "{err}");
+        assert_eq!(v["error"]["message"], "2 of 3 box snapshots weren't removed");
+        let failed: Vec<_> = details["failed"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            (&failed[0]["name"], &failed[1]["name"]),
+            (&json!("box-b"), &json!("box-c"))
+        );
+        assert_eq!(failed[0]["error"]["details"]["kind"], "store");
         let left: Vec<_> = t.engine.snapshots().iter().map(|s| s["id"].clone()).collect();
-        assert_eq!(left, ["snp_2", "snp_3"], "nothing after the refusal");
+        assert_eq!(left, ["snp_2", "snp_3"], "nothing more is asked of a busy store");
         let (code, _, err) = t.run(&["prune", "box-c", "box-b"]);
         assert_eq!(code, 13);
         assert!(
             err.contains("Removed box-c") && err.contains("Removed 1 box snapshot(s)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn one_that_can_not_be_removed_does_not_keep_the_others() {
+        for args in [&["prune", "box-a", "box-b", "box-c"][..], &["prune", "--all"]] {
+            let t = TestEnv::new();
+            for (id, name) in [("snp_1", "box-a"), ("snp_2", "box-b"), ("snp_3", "box-c")] {
+                t.engine.add_snapshot(id, name);
+            }
+            let broken = Reply::status(500, "internal", "broken");
+            t.engine.script("DELETE /v1/snapshots/snp_2", broken);
+            let (code, _, err) = t.run(args);
+            assert_eq!(code, 1, "{err}");
+            assert!(
+                err.contains("Couldn't remove box-b: broken")
+                    && err.contains("✗  1 of 3 box snapshots weren't removed"),
+                "{err}"
+            );
+            let left: Vec<_> = t.engine.snapshots().iter().map(|s| s["id"].clone()).collect();
+            assert_eq!(left, ["snp_2"]);
+        }
     }
 
     #[test]

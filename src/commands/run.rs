@@ -47,7 +47,8 @@
 //! recipe says what is in the snapshot, not how it is restored.
 //!
 //! **Work:** each `--exec` in order (`POST …/exec`; its answer goes to stdout, with `--expect` the
-//! line that matched), then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
+//! line that matched; with a `COMMAND`, whose stdout may be read by a program, only the latter), then
+//! the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
 //! for each extra port, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE`
 //! (unset on a Unix socket) set, whose exit code becomes ours. With neither, the server's log is
 //! followed until Ctrl-C, which is then a normal end (0). With a terminal on neither stdin nor stderr
@@ -77,7 +78,7 @@
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
 //! unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped.
 
-use super::{Out, cache, instance_json};
+use super::{Out, cache, instance_json, is_box};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
 use crate::client::{Client, Removal};
@@ -190,6 +191,8 @@ struct Session<'c> {
     snapshot: Option<Snapshot>,
     /// Set before the spawn is sent: what to remove whatever came of it.
     instance_name: Option<String>,
+    /// The server that had that name already, if one did.
+    taken: Option<Instance>,
     instance: Option<Instance>,
     /// Its plugins failed: the snapshot goes too.
     broken: bool,
@@ -210,6 +213,7 @@ impl<'c> Session<'c> {
             built: None,
             snapshot: None,
             instance_name: None,
+            taken: None,
             instance: None,
             broken: false,
             summary,
@@ -227,6 +231,9 @@ impl<'c> Session<'c> {
         let built = recipe::build(&self.plan.layers, &ctx.temp);
         sp.finish();
         let built = built?;
+        for d in &built.replaced {
+            ui.status(&format!("--file replaces the recipe's {d}"));
+        }
         if self.out.verbose > 0 {
             for l in built.toml.lines() {
                 ui.detail(l);
@@ -340,9 +347,10 @@ impl<'c> Session<'c> {
         let f = &snap.fingerprint;
         if f.memory_mib > 0 {
             line.push_str(&format!(
-                " · {}, {} CPUs",
+                " · {}, {} CPU{}",
                 units::human_bytes(f.memory_mib << 20),
-                f.vcpus
+                f.vcpus,
+                if f.vcpus == 1 { "" } else { "s" }
             ));
         }
         if snap.cached {
@@ -457,6 +465,14 @@ impl<'c> Session<'c> {
             .clone()
             .unwrap_or_else(|| format!("{}{}", recipe::PREFIX, crate::tree::unique()));
         let owner = self.client().has(crate::client::OWNER)?.then_some(super::OWNER);
+        // A cut-short start of a name that is taken mustn't take that server for its own.
+        if self.plan.name.is_some() {
+            self.taken = match self.client().instance(&name) {
+                Ok(i) => Some(i),
+                Err(e) if e.code == code::NOT_FOUND => None,
+                Err(e) => return Err(e),
+            };
+        }
         self.instance_name = Some(name.clone());
         let started = Instant::now();
         let sp = ui.spin("Starting the server");
@@ -488,10 +504,13 @@ impl<'c> Session<'c> {
         }
         let wait = self.plan.wait_capacity;
         let inst = inst.map_err(|e| {
+            let e = super::not_up(e);
             if e.code == code::NAME_CONFLICT {
-                e.with_hint(format!(
-                    "'propel box stop {name}' first, or choose another --name"
-                ))
+                e.with_hint(if self.taken.as_ref().is_some_and(is_box) {
+                    format!("'propel box stop {name}' first, or choose another --name")
+                } else {
+                    "Choose another --name".to_owned()
+                })
             } else {
                 // All the runtime does before it refuses a start for room is wait for it.
                 let waited = if wait.is_zero() { wait } else { answered };
@@ -567,7 +586,7 @@ impl<'c> Session<'c> {
     /// Fails fast when a plugin didn't load or enable (from the first boot's log).
     fn check_plugins(&mut self, ui: &mut Ui) -> Result<()> {
         let inst = self.instance.as_ref().expect("spawned");
-        let (text, _) = self.client().log_text(&inst.id, Some(0))?;
+        let (text, _) = self.client().log_text(&inst.id, Some(0)).map_err(super::not_up)?;
         let found = logscan::failures(&text);
         if found.is_empty() {
             return Ok(());
@@ -605,9 +624,10 @@ impl<'c> Session<'c> {
         }
         let target = match (&self.instance, &self.instance_name, &self.snapshot) {
             (Some(i), ..) => Some(i.id.clone()),
-            // A spawn whose answer never came: ours only if it restores our snapshot.
+            // A spawn whose answer never came: ours only if it restores our snapshot, and wasn't
+            // there before.
             (None, Some(n), Some(s)) => match client.instance(n) {
-                Ok(i) if i.snapshot == s.id => Some(i.id),
+                Ok(i) if i.snapshot == s.id && self.taken.as_ref().is_none_or(|t| t.id != i.id) => Some(i.id),
                 _ => None,
             },
             _ => None,
@@ -890,8 +910,8 @@ pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
     if args.command.is_empty() {
         out.json_out(&report);
     } else {
-        // stdout belongs to the command.
-        out.err(&format!("{report}\n"));
+        // stdout belongs to the command, whose last line on stderr may lack its line break.
+        out.err(&format!("\n{report}\n"));
     }
     Ok(exit)
 }
@@ -908,7 +928,7 @@ fn run_and_clean_up(out: &Out<'_>, args: &RunArgs, m: &ArgMatches, report: &mut 
                 .with_hint("Say what to check (--exec, or -- COMMAND), or use 'propel box start'"),
         );
     }
-    let mut ui = out.ui();
+    let mut ui = out.progress();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);
     s.summary["execs"] = json!([]);
@@ -932,7 +952,7 @@ fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) ->
     }
     show_ports(ui, &inst);
     for step in steps {
-        let r = exec_step(out, s.client(), &inst.id, step, ui);
+        let r = exec_step(out, s.client(), &inst.id, step, ui, !command.is_empty());
         let entry = match &r {
             Ok(v) => v.clone(),
             Err(e) => json!({ "line": step.line, "expect": step.expect, "error": e.to_json()["error"] }),
@@ -952,8 +972,16 @@ fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) ->
 }
 
 /// Runs one console line; its answer goes to stdout, with an `expect` the line that matched. The step
-/// as `--json` shows it.
-pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: &mut Ui) -> Result<Value> {
+/// as `--json` shows it. `shared`: a `-- <COMMAND>` writes to stdout too, so an answer that nobody
+/// checks goes to stderr.
+pub fn exec_step(
+    out: &Out<'_>,
+    client: &Client<'_>,
+    id: &str,
+    step: &Step,
+    ui: &mut Ui,
+    shared: bool,
+) -> Result<Value> {
     let req = ExecRequest {
         line: step.line.clone(),
         expect: step.expect.clone(),
@@ -993,7 +1021,11 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
     }
     if !out.json {
         for l in matched.as_ref().map_or(&lines[..], std::slice::from_ref) {
-            out.line(l);
+            if shared && matched.is_none() {
+                out.err(&format!("{l}\n"));
+            } else {
+                out.line(l);
+            }
         }
     }
     Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
@@ -1212,7 +1244,7 @@ fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> R
 /// `propel box start`.
 pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
     let plan = Plan::from_args(&args.server, true, &out.ctx.env)?;
-    let mut ui = out.ui();
+    let mut ui = out.progress();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);
     let (result, failed) = outcome(out.ctx, s.up(&mut ui).map(|()| exit::PASS));

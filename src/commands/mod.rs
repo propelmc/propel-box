@@ -19,7 +19,7 @@ use crate::client::Client;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result, code, exit};
 use crate::ui::{self, Mode, Ui};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Where output goes, and how.
 pub struct Out<'c> {
@@ -50,6 +50,18 @@ impl<'c> Out<'c> {
         )
     }
 
+    /// [`Out::ui`] of `run` and `start`, which take a while: with `--json` too it says how far they
+    /// are.
+    pub fn progress(&self) -> Ui {
+        let mode = if self.quiet { Mode::Quiet } else { Mode::Human };
+        Ui::new(
+            self.ctx.stderr.clone(),
+            self.ctx.style(),
+            mode,
+            self.ctx.stderr_tty,
+        )
+    }
+
     /// A line on stdout.
     pub fn line(&self, text: &str) {
         ui::write(&self.ctx.stdout, &format!("{text}\n"));
@@ -67,11 +79,68 @@ impl<'c> Out<'c> {
 
     /// Finds the runtime, showing the engine's progress (a VM starting) under a spinner.
     pub fn connect(&self, ui: &mut Ui) -> Result<Client<'c>> {
-        let sp = ui.spin("Connecting to Propel");
-        let c = Client::open(self.ctx, &mut |l| sp.substatus(l));
-        sp.finish();
-        c
+        ui.spin_late("Connecting to Propel", |say| Client::open(self.ctx, say))
     }
+}
+
+/// What a command that does one thing to several (`stop --all`, `prune`) couldn't do. One that
+/// fails doesn't keep the others from their turn.
+#[derive(Default)]
+pub struct Failures {
+    /// `{id, name, error}` each, as `details.failed` shows them.
+    list: Vec<Value>,
+    /// A line for each, but for those that a stop signal kept.
+    said: Vec<String>,
+    first: Option<Error>,
+}
+
+impl Failures {
+    /// `what` couldn't be done to `id` (`Couldn't stop lab`).
+    pub fn add(&mut self, what: &str, id: &str, name: Option<&str>, e: Error) {
+        self.list
+            .push(json!({ "id": id, "name": name, "error": e.to_json()["error"] }));
+        let stopped = e.code == code::CANCELLED;
+        if !stopped {
+            self.said.push(format!("{what}: {}", e.message));
+        }
+        // A stop is why the command ended, whatever failed before it.
+        if self.first.is_none() || stopped {
+            self.first = Some(e);
+        }
+    }
+
+    /// Why it is no use to try the others: a stop signal, no runtime, or a store that stays busy.
+    pub fn fatal(&self) -> Option<&Error> {
+        self.first
+            .as_ref()
+            .filter(|e| e.code == code::CANCELLED || e.runtime_down() || e.store_busy())
+    }
+
+    /// All of them as one error, with the first one's code: `2 of 4 <what>`, where `done` worked.
+    /// `more`: what the command did, for `details`.
+    pub fn into_error(self, ui: &mut Ui, done: usize, what: &str, more: Value) -> Option<Error> {
+        let mut e = self.first?;
+        let (n, of) = (self.list.len(), self.list.len() + done);
+        match &self.said[..] {
+            [only] if of == 1 => e.message.clone_from(only),
+            said => {
+                said.iter().for_each(|s| ui.warning(s));
+                if e.code != code::CANCELLED {
+                    e.message = format!("{n} of {of} {what}");
+                }
+            }
+        }
+        Some(e.add_details(more).add_details(json!({ "failed": self.list })))
+    }
+}
+
+/// A server that didn't come up from its snapshot in time is no `--expect` that failed.
+pub fn not_up(mut e: Error) -> Error {
+    if e.code == code::TIMEOUT {
+        e.code = code::RESTORE_FAILED.to_owned();
+        e.message = format!("The server didn't come up in time: {}", e.message);
+    }
+    e
 }
 
 /// Ctrl-C is how following a log ends, so it is no failure. (SIGTERM still is.)
@@ -135,7 +204,7 @@ pub fn find_box(client: &Client<'_>, target: &str) -> Result<Instance> {
 
 /// An instance as `--json` shows it.
 pub fn instance_json(i: &Instance) -> Value {
-    serde_json::json!({
+    json!({
         "id": i.id,
         "name": i.name,
         "state": i.state,

@@ -90,7 +90,7 @@ fn runs_checks_and_cleans_up() {
 fn what_runs_is_said() {
     let t = TestEnv::new();
     let (_, out, err) = t.run(&args(&["--exec", "list", "--json"]));
-    assert_eq!(err, "");
+    assert!(err.contains("boot: booting"), "how far it is: {err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["server"]["label"], "paper@1.21.4");
     assert_eq!(v["server"]["memory_mib"], 2048);
@@ -108,6 +108,10 @@ fn what_runs_is_said() {
         err.contains("Server  paper@1.21.4#100 · 1.5 GiB, 4 CPUs · snapshot from 1d2h ago"),
         "{err}"
     );
+    t.engine
+        .edit_snapshot(id, &json!({"fingerprint": {"memory_mib": 1536, "vcpus": 1}}));
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(err.contains("1.5 GiB, 1 CPU ·"), "{err}");
     // A new one has no age. What an older runtime doesn't say is left out.
     let (_, _, err) = t.run(&args(&["--exec", "list", "--no-cache"]));
     assert!(
@@ -152,7 +156,9 @@ fn a_failed_expect_is_exit_10_and_json_says_so() {
     assert_eq!(v["execs"][0]["line"], "list");
     assert_eq!(v["execs"][0]["error"]["code"], "expect_not_matched");
     assert!(v["instance"]["id"].is_string());
-    assert_eq!(err, "", "the report has the error: nothing after it");
+    assert!(!err.contains("nobody"), "the report has the error: {err}");
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--json", "-q"]));
+    assert_eq!(err, "", "-q without the progress");
 
     let (code, out, _) = t.run(&args(&["--exec", "list", "--expect", "ran", "--json"]));
     assert_eq!(code, 0);
@@ -189,7 +195,8 @@ fn refuses_bad_arguments_before_the_runtime() {
     assert!(t.runner.calls().is_empty(), "nor the engine CLI");
     // `run --json` has a report for these too, with the hint that people get.
     let (code, out, err) = t.run(&["run", "paper@1.21.4", "--exec", "list", "--json"]);
-    assert_eq!((code, err.as_str()), (14, ""));
+    assert_eq!(code, 14);
+    assert!(!err.contains("EULA"), "{err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!((&v["ok"], &v["exit"]), (&json!(false), &json!(14)));
     assert_eq!(
@@ -499,6 +506,12 @@ fn spawn_failures_still_clean_up() {
     );
     let (code, _, err) = t.run(&args(&["--exec", "list", "--name", "taken"]));
     assert_eq!(code, 14);
+    assert!(
+        err.contains("Choose another --name") && !err.contains("propel box stop"),
+        "Propel Box wouldn't stop theirs: {err}"
+    );
+    t.engine.edit_instance("ins_other", &json!({"owner": "box"}));
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--name", "taken"]));
     assert!(err.contains("propel box stop taken"), "{err}");
     assert!(t.engine.seen_of("DELETE /v1/instances/").is_empty());
     assert_eq!(t.engine.instances().len(), 1, "theirs is still running");
@@ -507,8 +520,10 @@ fn spawn_failures_still_clean_up() {
 #[test]
 fn a_spawn_without_an_answer_is_removed_by_name_only_when_ours() {
     let t = TestEnv::new();
-    // The build is snp_…01; the answer to the spawn isn't understood.
+    // The build is snp_…01; the answer to the spawn isn't understood. (Its name was free.)
     t.engine.add_instance("ins_ours", "mine", "snp_0000000000000001");
+    t.engine
+        .script_once("GET /v1/instances/mine", Reply::status(404, "not_found", "none"));
     t.engine.add_instance("ins_theirs", "other", "snp_theirs");
     t.engine.script("POST /v1/instances", Reply::raw(200, "{"));
     let (code, _, _) = t.run(&args(&["--exec", "list", "--name", "mine"]));
@@ -518,6 +533,38 @@ fn a_spawn_without_an_answer_is_removed_by_name_only_when_ours() {
     let (code, _, _) = t.run(&args(&["--exec", "list", "--name", "other"]));
     assert_eq!(code, 1);
     assert_eq!(t.engine.instances().len(), 1, "theirs stays");
+}
+
+#[test]
+fn a_stopped_start_leaves_the_box_that_has_the_name() {
+    let t = TestEnv::new();
+    let lab = ["start", "paper@1.21.4", "--eula", "--name", "lab"];
+    assert_eq!(t.run(&lab).0, 0);
+    // From the same snapshot, stopped before the runtime can refuse the name.
+    t.engine.set_spawn_delay(Duration::from_secs(20));
+    let ctx = t.ctx();
+    let h = t.stop_once_said(&ctx, 2, "Starting the server");
+    let (code, _, err) = t.run_with(&ctx, &lab);
+    h.join().unwrap();
+    assert_eq!(code, 130, "{err}");
+    assert_eq!(t.engine.instances().len(), 1, "it runs on: {err}");
+}
+
+#[test]
+fn a_server_that_did_not_get_up_in_time_is_no_failed_check() {
+    let late = || Reply::status(408, "timeout", "the clock step took too long");
+    for (at, code) in [
+        ("POST /v1/snapshots", "boot_failed"),
+        ("POST /v1/instances", "restore_failed"),
+        ("GET /v1/instances/i-", "restore_failed"),
+    ] {
+        let t = TestEnv::new();
+        t.engine.script(at, late());
+        let (exit, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+        assert_eq!(exit, 11, "{at}: {err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["error"]["code"], code, "{at}");
+    }
 }
 
 #[test]
@@ -544,8 +591,9 @@ fn start_leaves_it_running() {
             .unwrap()
             .contains("warmup_join")
     );
-    let (code, out, _) = t.run(&["start", "paper@1.21.4", "--eula", "--json"]);
+    let (code, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--json"]);
     assert_eq!(code, 0);
+    assert!(err.contains("Building paper@1.21.4"), "how far it is: {err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["instance"]["address"], "127.0.0.1:30001");
@@ -630,23 +678,35 @@ mod command {
         let (code, out, err) = t.run(&args(&["--exec", "list", "--", "/bin/sh", "-c", script]));
         assert_eq!(code, 3, "{err}");
         let lines: Vec<&str> = out.lines().collect();
-        assert!(
-            lines[0].ends_with("ran list"),
-            "the --exec's answer comes first: {out}"
-        );
+        assert!(err.contains("ran list"), "the --exec's answer: {err}");
         assert_eq!(
-            lines[1],
+            lines[0],
             format!("127.0.0.1 30001 127.0.0.1:30001 {}", t.engine.url())
         );
-        assert_eq!(lines[2], format!("i {}", t.token_file.display()));
+        assert_eq!(lines[1], format!("i {}", t.token_file.display()));
         assert!(err.contains("oops"));
         assert!(t.engine.instances().is_empty());
 
+        // The line that a check matched is asked for.
+        let check = [
+            "--exec", "list", "--expect", "ran", "--", "/bin/sh", "-c", "echo hi",
+        ];
+        let (_, out, _) = t.run(&args(&check));
+        assert!(out.ends_with("ran list\nhi\n"), "{out}");
+
         // --json: the summary goes to stderr, stdout is the command's.
-        let (code, out, err) = t.run(&args(&["--json", "--", "/bin/sh", "-c", "echo hi"]));
+        let (code, out, err) = t.run(&args(&[
+            "--json",
+            "-q",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi; printf nonl >&2",
+        ]));
         assert_eq!(code, 0);
         assert_eq!(out, "hi\n");
-        let summary = err.lines().find(|l| l.starts_with('{')).unwrap();
+        assert!(err.contains("nonl\n"), "{err}");
+        let summary = err.lines().last().unwrap();
         let v: Value = serde_json::from_str(summary).unwrap();
         assert_eq!(v["command"]["exit"], 0);
         assert_eq!(v["command"]["argv"][0], "/bin/sh");
@@ -783,6 +843,24 @@ fn recipe_with_ports(t: &TestEnv) -> String {
     )
     .unwrap();
     p.display().to_string()
+}
+
+#[test]
+fn a_file_of_the_command_line_takes_the_recipes_place() {
+    let t = TestEnv::new();
+    let recipe = t.path("propel.toml");
+    let files = "[[files]]\nsrc = \"gone.yml\"\ndest = \"bukkit.yml\"\n";
+    std::fs::write(
+        &recipe,
+        format!("[server]\ntype = \"paper@1.21.4\"\neula = true\n{files}"),
+    )
+    .unwrap();
+    std::fs::write(t.path("mine.yml"), "a: 1\n").unwrap();
+    let file = format!("bukkit.yml={}", t.path("mine.yml").display());
+    let recipe = recipe.display().to_string();
+    let (code, _, err) = t.run(&["run", "--recipe", &recipe, "--file", &file, "--exec", "list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("--file replaces the recipe's bukkit.yml"), "{err}");
 }
 
 #[test]

@@ -84,8 +84,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   what follows a log, so 0 (`commands::followed`).
 - **stdout is what was asked for** (`commands/mod.rs`), an answer, a log, a list; all else is on
   stderr. With `--json` a command prints exactly one object, on one line: on success on stdout, a
-  failure as `{"error": …}` on stderr. `run` and `--doctor` print their report either way, with the
-  error in it, and nothing after it; the report of `run -- COMMAND` is the last line of stderr.
+  failure as `{"error": …}` on the last line of stderr (after the progress of `run` and `start`).
+  `run` and `--doctor` print their report either way, with the error in it, and nothing after it; the
+  report of `run -- COMMAND` is the last line of stderr.
 - **The common options mean the same everywhere** (`cli.rs`): `--json`, `-q`, `-v`, `--host`,
   `--help` and `--version`, before and after the command. No other option has a short form, but `-f` of
   `logs`.

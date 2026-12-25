@@ -24,8 +24,8 @@
 //! `--file` DEST is a `/`-separated relative path in the server directory (normalized as the
 //! engine does: `./a//b` is `a/b`; no absolute path, `..` or `\`), never a file Propel writes
 //! (`eula.txt`, `server.properties`, `.propel`, `velocity.toml`, `forwarding.secret`, or anything
-//! under them; the server jar `paper.jar`) and never one another `--file` or the recipe already
-//! writes; one whose PATH is a folder stands for a `--file` of each file in it, checked the same
+//! under them; the server jar `paper.jar`) and never one another `--file` already writes. One that the
+//! recipe writes too takes its place ([`Built::replaced`]), as `--prop` and `--mem` do. One whose PATH is a folder stands for a `--file` of each file in it, checked the same
 //! ([`each_file`]); `--mem` is an even number of MiB in 512..=262144; a `--prop` key or value holds no
 //! control character; a `--plugin` that isn't a host path is `modrinth:<project>@<version>`
 //! ([`is_remote`] is the engine's test for a source, shared with the recipe's own entries; a URL
@@ -63,7 +63,6 @@ use crate::inputs::{self, Input, Slot};
 use crate::plugins::{self, Verdict};
 use crate::{tree, world};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use toml::{Table, Value};
 
@@ -246,6 +245,8 @@ pub struct Built {
     /// The snapshot that a run with nothing but `--exec` makes of the same server, if that is another
     /// one ([`Built::auto_no_join`]).
     pub without_join: Option<String>,
+    /// Where the recipe would have put a file that a `--file` puts there now.
+    pub replaced: Vec<String>,
     /// Kept until the world is uploaded.
     _world: Option<world::Packed>,
 }
@@ -630,6 +631,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     check_flags(l)?;
     let cli_dests = check_files(&files)?;
     let mut inputs = Vec::new();
+    let mut replaced = Vec::new();
     let (mut t, base_name, lock, origin, base_dir) = match &l.recipe {
         Some(p) => {
             let (mut t, dir, file) = load(p)?;
@@ -638,6 +640,17 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
             // A spec replaces the recipe's server first: a `jar` it drops is never read.
             if let Some(spec) = &l.spec {
                 replace_server(&mut t, spec)?;
+            }
+            // What a flag replaces is never read either.
+            if let Some(files) = t.get_mut("files").and_then(Value::as_array_mut) {
+                files.retain(|f| {
+                    let dest = f.get("dest").and_then(Value::as_str).and_then(normalize_dest);
+                    let kept = dest.as_ref().is_none_or(|d| !cli_dests.contains(d));
+                    if !kept {
+                        replaced.extend(dest);
+                    }
+                    kept
+                });
             }
             base_inputs(&t, &dir, &mut inputs)?;
             forget_if_missing(&mut t);
@@ -673,25 +686,6 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         }
         if server.get("eula").and_then(Value::as_bool) != Some(true) {
             return Err(recipe_invalid("The Minecraft EULA isn't accepted").with_hint(EULA));
-        }
-    }
-
-    // `--file` destinations the recipe already writes.
-    let base_dests: BTreeSet<String> = t
-        .get("files")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|f| f.get("dest")?.as_str())
-                .filter_map(normalize_dest)
-                .collect()
-        })
-        .unwrap_or_default();
-    for ((dest, _), d) in files.iter().zip(&cli_dests) {
-        if base_dests.contains(d) {
-            return Err(Error::invalid(format!(
-                "--file {dest}: the recipe already writes {d:?}"
-            )));
         }
     }
 
@@ -870,6 +864,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         auto_no_bake,
         auto_no_join,
         without_join,
+        replaced,
         _world: packed,
     })
 }
@@ -1690,17 +1685,20 @@ mod tests {
         std::fs::remove_file(r.join("server.jar")).unwrap();
         assert!(build(&l, d.path()).unwrap_err().message.contains("server.jar"));
         assert!(build(&l2, d.path()).is_ok());
-        // A --file the recipe already writes.
+        // A --file where the recipe has one: the flag's, and the recipe's is never read.
         let l3 = Layers {
-            files: vec![("./ops.json".into(), r.join("ops.json"))],
+            files: vec![("./ops.json".into(), r.join("mine.json"))],
             ..l2.clone()
         };
-        assert!(
-            build(&l3, d.path())
-                .unwrap_err()
-                .message
-                .contains("the recipe already writes \"ops.json\"")
-        );
+        std::fs::rename(r.join("ops.json"), r.join("mine.json")).unwrap();
+        let b = build(&l3, d.path()).unwrap();
+        assert_eq!(b.replaced, ["ops.json"]);
+        let t = parse(&b);
+        assert_eq!(t["files"].as_array().unwrap().len(), 1);
+        assert_eq!(t["files"][0]["src"].as_str(), Some("box-cli/files/0/mine.json"));
+        let files = b.inputs.iter().filter(|i| i.slot == Slot::File(0)).count();
+        assert_eq!(files, 1, "{:?}", b.inputs);
+        std::fs::rename(r.join("mine.json"), r.join("ops.json")).unwrap();
 
         // Outside the directory: refused.
         recipe(

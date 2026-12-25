@@ -70,13 +70,15 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
                     ui::write(&ctx.stdout, &render(stdout_color));
                     exit::PASS
                 }
-                // `--json` asked for errors as JSON: clap's first line, as `invalid_argument`.
-                _ if json => {
-                    let text = render(false);
-                    let first = text.lines().next().unwrap_or("").trim();
-                    let msg = first.strip_prefix("error: ").unwrap_or(first);
-                    let err = Error::invalid(msg).with_hint("Run 'propel box --help' for the options");
-                    ui::print_error(&ctx.stderr, style, true, &err);
+                _ if json || renamed(&e).is_some() => {
+                    let err = renamed(&e).unwrap_or_else(|| {
+                        // clap's first line.
+                        let text = render(false);
+                        let first = text.lines().next().unwrap_or("").trim();
+                        Error::invalid(first.strip_prefix("error: ").unwrap_or(first))
+                            .with_hint("Run 'propel box --help' for the options")
+                    });
+                    ui::print_error(&ctx.stderr, style, json, &err);
                     err.exit_code()
                 }
                 _ => {
@@ -150,6 +152,19 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
     }
 }
 
+/// What a wrong option of the command line is called now, if it was one until 0.3.1.
+fn renamed(e: &clap::Error) -> Option<Error> {
+    use clap::error::{ContextKind, ContextValue};
+    let Some(ContextValue::String(old)) = e.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    match old.as_str() {
+        "--label" => Some(Error::invalid("--label is now --name")),
+        "-V" => Some(Error::invalid("-V is now --version")),
+        _ => None,
+    }
+}
+
 /// Prints `e` on stderr (its JSON body under `--json`); its exit code.
 fn report(out: &Out<'_>, e: &Error) -> u8 {
     let e = engine::remedy(e.clone(), out.ctx.os);
@@ -197,7 +212,19 @@ mod tests {
         assert_eq!(hello(&["run", "--version"]), version);
         assert!(hello(&["help"]).contains("Usage: propel-box"));
         assert_eq!(hello(&["help", "run"]), hello(&["run", "--help"]));
-        assert_eq!(t.run(&["-V"]).0, 14, "no short form but the agreed ones");
+        // What has another name now.
+        for (args, now) in [
+            (&["-V"][..], "-V is now --version"),
+            (&["run", "-V"], "-V is now --version"),
+            (&["start", "paper@1", "--label", "lab"], "--label is now --name"),
+            (&["run", "paper@1", "--label=lab"], "--label is now --name"),
+        ] {
+            let (code, _, err) = t.run(args);
+            assert_eq!((code, err), (14, format!("\n  ✗  {now}\n\n")), "{args:?}");
+            let (code, _, err) = t.run(&[args, &["--json"]].concat());
+            let v: serde_json::Value = serde_json::from_str(&err).unwrap();
+            assert_eq!((code, v["error"]["message"].as_str()), (14, Some(now)));
+        }
         assert_eq!(hello(&["--json", "ls"]), hello(&["ls", "--json"]));
         assert_eq!(t.run(&["-q", "ls"]).2, "");
         assert_eq!(t.run(&["ls", "-q", "-v"]).2, "");

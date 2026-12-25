@@ -76,12 +76,12 @@ makes a new snapshot; `paper@1.21.4#232` stays on that one.
 | `--recipe PATH` | start from a `propel.toml` (a `SERVER` replaces its `[server]`) |
 | `--eula` | accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) (never implied) |
 | `--plugin PATH` | a jar, a directory of jars, or `modrinth:<project>@<version>` (repeatable) |
-| `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable) |
+| `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable). It takes the place of one that the recipe puts there |
 | `--prop KEY=VALUE` | a `server.properties` entry (repeatable) |
 | `--world PATH` | a world directory, or a `.zip`, `.tar`, `.tar.gz` of one |
 | `--mem SIZE` | the server's memory (`2G`, `3072M`) |
 | `--meta JSON` | metadata the server's plugins can read |
-| `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them. The answers go to stdout, or with `--expect` the line that matched. Only an `--expect` makes it a check: the server doesn't say whether a command worked |
+| `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them. The answers go to stdout, or with `--expect` the line that matched; with a `COMMAND`, which owns stdout, only the latter. Only an `--expect` makes it a check: the server doesn't say whether a command worked |
 | `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID` and `PROPEL_API_ENDPOINT` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports). The endpoint is Propel's API: `unix:PATH`, a socket that needs no token, on macOS and Linux, or `http://HOST:PORT` (Windows, or a runtime elsewhere), and only then `PROPEL_API_TOKEN_FILE` is set |
 | `--bake` / `--no-bake` | force or skip the bake boot (default: skipped when every plugin is a local jar that downloads nothing) |
 | `--no-cache` | build a fresh snapshot, and remove it afterwards |
@@ -91,7 +91,7 @@ makes a new snapshot; `paper@1.21.4#232` stays on that one.
 | `--allow-plugin-errors` | go on when a plugin fails to load or enable |
 | `--replay-random` | keep the snapshot's random state, so every restore draws the same numbers (see **Randomness**) |
 | `--snapshot-clock` | let the server's clock go on from when the snapshot was built, not from now (see **The clock**) |
-| `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr |
+| `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr. How far it is goes to stderr (not with `-q`). An option that doesn't exist has no report, only the error |
 
 With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. That needs a
 terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants something to check.
@@ -108,7 +108,7 @@ They go before or after the command: `propel box --json ls` is `propel box ls --
 
 | | |
 |---|---|
-| `--json` | one JSON object on one line. A failed command prints `{"error": {"code", "message", "hint", …}}` on stderr instead (`run` its report) |
+| `--json` | one JSON object on one line. A failed command prints `{"error": {"code", "message", "hint", …}}` on the last line of stderr instead (`run` its report). When `stop --all` or `prune` can't do all of it, the error's `details` have what was done and what `failed` |
 | `-q`, `-v` | print only results, warnings and errors; say more |
 | `--host URL` | the Propel runtime to use: `unix:PATH` or `http://HOST:PORT` (with its token in `PROPEL_API_TOKEN`), instead of `PROPEL_HOST` or this machine's |
 | `-h`, `--version` | the help; the version |

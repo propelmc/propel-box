@@ -12,9 +12,10 @@
 //!   and which of the first boot's errors mean nothing ([`crate::logscan::EXPECTED`]). Ctrl-C ends
 //!   `--follow` with 0.
 //! - `stop <box>` / `stop --all`: kill it (and remove a `--no-cache` box's snapshot). When one won't
-//!   stop, the others still do; `--json` then has them in the error's `details`.
+//!   stop, the others still do; the error says how many didn't, and `--json` has both in its
+//!   `details` (`stopped`, `failed`).
 
-use super::{Out, find_box, instance_json, is_box};
+use super::{Failures, Out, find_box, instance_json, is_box};
 use crate::api::strip_ansi;
 use crate::cli::{ExecArgs, LogsArgs, Step, StopArgs, TargetArgs};
 use crate::error::{Error, Result, code, exit};
@@ -31,7 +32,7 @@ pub fn exec(out: &Out<'_>, a: &ExecArgs) -> Result<u8> {
     let mut ui = out.ui();
     let client = out.connect(&mut ui)?;
     let inst = find_box(&client, &a.target)?;
-    let v = super::run::exec_step(out, &client, &inst.id, &step, &mut ui)?;
+    let v = super::run::exec_step(out, &client, &inst.id, &step, &mut ui, false)?;
     if out.json {
         out.json_out(&v);
     }
@@ -46,7 +47,7 @@ pub fn reset(out: &Out<'_>, a: &TargetArgs) -> Result<u8> {
     let sp = ui.spin(&format!("Resetting {}", inst.handle()));
     let r = client.reset(&inst.id);
     sp.finish();
-    let new = r?;
+    let new = r.map_err(super::not_up)?;
     if out.json {
         out.json_out(&instance_json(&new));
     } else {
@@ -126,12 +127,14 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
         None => client.instances(true)?.into_iter().filter(is_box).collect(),
     };
     let mut stopped = Vec::new();
-    let mut first_err = None;
+    let mut failed = Failures::default();
     for i in &targets {
-        // One that won't stop doesn't keep the others running.
-        if let Err(e) = client.kill(&i.id) {
-            ui.warning(&format!("Couldn't stop {}: {}", i.handle(), e.message));
-            first_err.get_or_insert(e);
+        let killed = failed
+            .fatal()
+            .map_or_else(|| client.kill(&i.id), |e| Err(e.clone()));
+        if let Err(e) = killed {
+            let what = format!("Couldn't stop {}", i.handle());
+            failed.add(&what, &i.id, i.name.as_deref(), e);
             continue;
         }
         // A --no-cache box's snapshot goes with it.
@@ -144,10 +147,11 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
     if targets.is_empty() {
         ui.status("No boxes are running");
     }
-    ui.end_view();
     let done = json!({ "stopped": stopped });
-    if let Some(e) = first_err {
-        return Err(e.add_details(done));
+    let failed = failed.into_error(&mut ui, stopped.len(), "boxes didn't stop", done.clone());
+    ui.end_view();
+    if let Some(e) = failed {
+        return Err(e);
     }
     if out.json {
         out.json_out(&done);
@@ -213,6 +217,52 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_that_takes_too_long_is_no_failed_check() {
+        let t = TestEnv::new();
+        with_box(&t);
+        let late = Reply::status(408, "timeout", "the clock step took too long");
+        t.engine.script("POST /v1/instances/i-1/reset", late);
+        let (code, _, err) = t.run(&["reset", "b1"]);
+        assert_eq!(code, 11, "{err}");
+        assert!(err.contains("didn't come up in time"), "{err}");
+    }
+
+    #[test]
+    fn boxes_that_do_not_stop_are_named() {
+        let t = TestEnv::new();
+        with_box(&t);
+        // Those that won't stop: the others do, and one object says all of it.
+        let stuck = |message: &str| Reply::status(500, "internal", message);
+        t.engine.add_instance("i-4", "b4", "snp_1");
+        t.engine.add_instance("i-5", "b5", "snp_1");
+        t.engine.script("DELETE /v1/instances/i-4", stuck("stuck"));
+        t.engine.script("DELETE /v1/instances/i-5", stuck("busy"));
+        let (code, out, err) = t.run(&["stop", "--all", "--json"]);
+        assert_eq!((code, out.as_str()), (1, ""));
+        let v: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["message"], "2 of 4 boxes didn't stop");
+        let details = &v["error"]["details"];
+        assert_eq!(details["stopped"].as_array().unwrap().len(), 2);
+        let failed: Vec<_> = details["failed"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            (&failed[0]["id"], &failed[0]["name"]),
+            (&json!("i-4"), &json!("b4"))
+        );
+        assert_eq!(failed[1]["error"]["message"], "busy");
+        with_box(&t);
+        let (_, _, err) = t.run(&["stop", "--all"]);
+        assert!(
+            err.contains("Couldn't stop b4: stuck")
+                && err.contains("Couldn't stop b5: busy")
+                && err.contains("✗  2 of 4 boxes didn't stop"),
+            "{err}"
+        );
+        let (_, _, err) = t.run(&["stop", "b4"]);
+        assert!(err.contains("✗  Couldn't stop b4: stuck"), "{err}");
+        assert_eq!(err.matches("b4").count(), 1, "said once: {err}");
+    }
+
+    #[test]
     fn reset_and_stop() {
         let t = TestEnv::new();
         with_box(&t);
@@ -223,20 +273,6 @@ mod tests {
         assert_eq!(code, 0);
         assert!(out.contains("\"name\":\"b1\""));
         assert_eq!(t.run(&["reset", "nope"]).0, 14);
-
-        // One that won't stop: the others do, and one object says all of it.
-        t.engine.add_instance("i-4", "b4", "snp_1");
-        t.engine.script_once(
-            "DELETE /v1/instances/i-4",
-            Reply::status(500, "internal", "stuck"),
-        );
-        let (code, out, err) = t.run(&["stop", "--all", "--json"]);
-        assert_eq!((code, out.as_str()), (1, ""));
-        let v: serde_json::Value = serde_json::from_str(&err).unwrap();
-        assert_eq!(v["error"]["message"], "stuck");
-        assert_eq!(v["error"]["details"]["stopped"].as_array().unwrap().len(), 2);
-        assert_eq!(t.run(&["stop", "b4"]).0, 0);
-        with_box(&t);
 
         let (code, out, _) = t.run(&["stop", "b2", "--json"]);
         assert_eq!(code, 0);

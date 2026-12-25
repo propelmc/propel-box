@@ -14,7 +14,8 @@
 //!   spinner already printed is dropped (a log captured from CI reads as a list of changes);
 //!   [`Ui::spin_only`] prints nothing there, when the line after it says the same.
 //! - `--quiet` drops the header, spinners and info lines and keeps warnings and errors;
-//!   `--json` prints nothing here (the command prints its one JSON object).
+//!   `--json` prints nothing here (the command prints its one JSON object), except in `run` and
+//!   `start`, which take a while ([`crate::commands::Out::progress`]).
 //! - [`Ui::cancelled`] is propel-dev's `  ⚠  Cancelled`.
 //!
 //! Propel Box draws on stderr: its stdout is for scripts (matched `--expect` lines, one JSON
@@ -292,6 +293,38 @@ impl Ui {
     }
 }
 
+/// How long a wait may go unmentioned.
+const LATE: Duration = Duration::from_secs(1);
+
+impl Ui {
+    /// [`Ui::spin`] around `work`, which passes on what to add, but only once it takes longer than
+    /// [`LATE`]: what is over at once needs no word.
+    pub fn spin_late<T>(&mut self, message: &str, work: impl FnOnce(&mut dyn FnMut(&str)) -> T) -> T {
+        let (say, said) = mpsc::channel::<String>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let begun = std::time::Instant::now();
+                let mut held = Vec::new();
+                loop {
+                    match said.recv_timeout(LATE.saturating_sub(begun.elapsed())) {
+                        Ok(l) => held.push(l),
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let sp = self.spin(message);
+                held.into_iter().chain(said).for_each(|l| sp.substatus(&l));
+                sp.finish();
+            });
+            let r = work(&mut |l| {
+                let _ = say.send(l.to_owned());
+            });
+            drop(say);
+            r
+        })
+    }
+}
+
 /// Prints `e` on stderr: the JSON body with `--json`, else `✗ message` with its detail and
 /// hint dim beneath (propel-dev's `fail`).
 pub fn print_error(sink: &Sink, style: Style, json: bool, e: &Error) {
@@ -455,6 +488,31 @@ mod tests {
 
     const C: Style = Style { color: true };
     const P: Style = Style { color: false };
+
+    #[test]
+    fn a_short_wait_is_not_mentioned() {
+        let (b, s) = buf();
+        let mut ui = Ui::new(s, P, Mode::Human, false);
+        assert_eq!(
+            ui.spin_late("Connecting", |say| {
+                say("starting the VM");
+                std::thread::sleep(Duration::from_millis(50));
+                7
+            }),
+            7
+        );
+        assert_eq!(text(&b), "");
+        ui.spin_late("Connecting", |say| {
+            say("starting the VM");
+            std::thread::sleep(LATE + Duration::from_millis(300));
+            say("the VM is up");
+        });
+        ui.status("next");
+        assert_eq!(
+            text(&b),
+            "\n  Connecting\n  starting the VM\n  the VM is up\n  next\n"
+        );
+    }
 
     #[test]
     fn palette_is_propel_devs() {
