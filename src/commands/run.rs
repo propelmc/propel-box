@@ -21,10 +21,14 @@
 //! waited, and the summary line keeps what was waited apart from the build's and the restore's
 //! time. `0` never waits.
 //!
+//! **What runs is said** before the server starts ([`Session::show_server`]): the build that a
+//! version without one came to, the memory and CPUs, which a plugin can feel, and the snapshot's age.
+//!
 //! **What takes longer says why:** a snapshot built although one of its name is there (the runtime's
 //! `building again: …` progress line; a status line), a restore that first read the memory back from disk
 //! (`timings_ms.warm`; in the summary line), and a snapshot built for `--exec` alone, which `start`
-//! doesn't share ([`Built::auto_no_join`]).
+//! doesn't share: said when it is built ([`Built::auto_no_join`]) and when the other one is
+//! ([`Built::without_join`]).
 //!
 //! **A plugin failure** shows the log from the first failing line on, without what every server
 //! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
@@ -42,16 +46,20 @@
 //! otherwise, gVisor included: its servers have the host's clock). A flag and no recipe field: a
 //! recipe says what is in the snapshot, not how it is restored.
 //!
-//! **Work:** each `--exec` in order (`POST …/exec`; a matched `--expect` line goes to stdout),
-//! then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
+//! **Work:** each `--exec` in order (`POST …/exec`; its answer goes to stdout, with `--expect` the
+//! line that matched), then the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
 //! for each extra port, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE`
 //! (unset on a Unix socket) set, whose exit code becomes ours. With neither, the server's log is
-//! followed until Ctrl-C. `start` stops after the plugin check and leaves the server running.
+//! followed until Ctrl-C, which is then a normal end (0); without a terminal nobody would press that,
+//! so it is refused before anything starts (14). `start` stops after the plugin check and leaves the
+//! server running.
 //!
 //! **Extra ports** (`[network] ports` in the recipe; no flag) keep the number the runtime gives
-//! them on this machine, so that several boxes of one recipe run side by side. Each is shown next
-//! to the game's address (`run` that follows the log, `start`, `ls`), as `ports` in `--json`, and
-//! to the command as the number alone.
+//! them on this machine, so that several boxes of one recipe run side by side. Each is shown (`run`,
+//! `start`, `ls`), as `ports` in `--json`, and to the command as the number alone.
+//!
+//! **`run --json` prints one report,** whatever comes: on stdout, or as the last line of stderr when
+//! stdout is the command's. An error is in it (`error`), not printed again.
 //!
 //! **Cleanup always runs** (an error, a failed check, Ctrl-C or SIGTERM, which also stops the
 //! command): the server is killed; a `--no-cache` snapshot is removed, and so is one this run built
@@ -77,7 +85,7 @@ use crate::ctx::Env;
 use crate::error::{Error, Result, code, exit};
 use crate::recipe::{self, Built, Layers, Spec};
 use crate::ui::{self, Ui};
-use crate::{inputs, logscan, signals, units};
+use crate::{engine, inputs, logscan, signals, units};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -91,7 +99,7 @@ const TAIL: usize = 15;
 pub struct Plan {
     pub layers: Layers,
     pub meta: Option<Value>,
-    pub label: Option<String>,
+    pub name: Option<String>,
     pub wait_capacity: Duration,
     pub keep_on_fail: bool,
     pub allow_plugin_errors: bool,
@@ -135,11 +143,11 @@ impl Plan {
                 serde_json::from_str::<Value>(m).map_err(|e| Error::invalid(format!("--meta: not JSON: {e}")))
             })
             .transpose()?;
-        if let Some(l) = &s.label
-            && !cli::valid_name(l)
+        if let Some(n) = &s.name
+            && !cli::valid_name(n)
         {
             return Err(Error::invalid(format!(
-                "--label {l:?}: lowercase letters, digits, '.', '_' and '-', at most 63, starting with a letter or digit"
+                "--name {n:?}: lowercase letters, digits, '.', '_' and '-', at most 63, starting with a letter or digit"
             )));
         }
         let bake = match (s.bake, s.no_bake) {
@@ -162,7 +170,7 @@ impl Plan {
                 no_cache: s.no_cache,
             },
             meta,
-            label: s.label.clone(),
+            name: s.name.clone(),
             wait_capacity: units::parse_duration(&s.wait_capacity)?,
             keep_on_fail: s.keep_on_fail,
             allow_plugin_errors: s.allow_plugin_errors,
@@ -242,6 +250,9 @@ impl<'c> Session<'c> {
         if let Some(n) = &self.built.as_ref().expect("built").bake_note {
             ui.status(n);
         }
+        if self.only_lacks_join() {
+            ui.status("Building again, now with a player joining, so that your first join is quick");
+        }
         let mut build = self.build_uploaded(ui)?;
         let mut inst = self.spawn(ui);
         if inst.as_ref().is_err_and(snapshot_gone) {
@@ -289,19 +300,55 @@ impl<'c> Session<'c> {
         };
         ui.success(
             &format!(
-                "{} · {waited}{cache} · {} restore{read_back}{replay}{clock}",
-                built.label,
+                "Ready · {waited}{cache} · {} restore{read_back}{replay}{clock}",
                 ui::duration(restore.work)
             ),
             None,
         );
         if built.auto_no_join && self.snapshot.as_ref().is_some_and(|s| !s.cached) {
             ui.status(
-                "Built without a warmup login, as only --exec uses it; 'propel box start' builds its own",
+                "Built without a player joining, as only --exec uses it; 'propel box start' builds its own",
             );
         }
         self.instance = Some(inst);
         self.check_plugins(ui).map_err(gone)
+    }
+
+    /// Whether all there is of this server is the snapshot that `run --exec` made, without a player
+    /// joining. For a note only: when the runtime can't say, its next answer does.
+    fn only_lacks_join(&self) -> bool {
+        let built = self.built.as_ref().expect("built");
+        let Some(other) = &built.without_join else {
+            return false;
+        };
+        let snaps = self.client().snapshots().unwrap_or_default();
+        let has = |name: &str| {
+            snaps
+                .iter()
+                .any(|s| s.usable() && s.name.as_deref() == Some(name))
+        };
+        has(other) && !has(&built.name)
+    }
+
+    /// `Server  paper@1.21.4#232 · 2.0 GiB, 4 CPUs · snapshot from 3h12m ago`.
+    fn show_server(&self, ui: &mut Ui, snap: &Snapshot) {
+        let mut line = self.built.as_ref().expect("built").label.clone();
+        // The build that a version without one came to. A jar of one's own has none.
+        if snap.guest.server.build.is_some() {
+            line = snap.server();
+        }
+        let f = &snap.fingerprint;
+        if f.memory_mib > 0 {
+            line.push_str(&format!(
+                " · {}, {} CPUs",
+                units::human_bytes(f.memory_mib << 20),
+                f.vcpus
+            ));
+        }
+        if snap.cached {
+            line.push_str(&format!(" · snapshot from {} ago", cache::age_here(snap)));
+        }
+        ui.info("Server", &line);
     }
 
     /// Uploads the host inputs of `self.built` the runtime doesn't have.
@@ -368,13 +415,20 @@ impl<'c> Session<'c> {
             ui.status(&why);
         }
         let (snap, waited) = r.map_err(|e| self.build_failure(e))?;
-        self.summary["snapshot"] = json!({ "id": snap.id, "name": snap.name, "cached": snap.cached });
+        self.summary["snapshot"] = json!({
+            "id": snap.id, "name": snap.name, "cached": snap.cached, "created_at": snap.created_at,
+        });
         let g = &snap.guest.server;
         if !g.kind.is_empty() {
             self.summary["server"]["type"] = json!(g.kind);
             self.summary["server"]["version"] = json!(g.version);
             self.summary["server"]["build"] = json!(g.build);
         }
+        if snap.fingerprint.memory_mib > 0 {
+            self.summary["server"]["memory_mib"] = json!(snap.fingerprint.memory_mib);
+            self.summary["server"]["vcpus"] = json!(snap.fingerprint.vcpus);
+        }
+        self.show_server(ui, &snap);
         self.snapshot = Some(snap);
         Ok(Took {
             waited,
@@ -399,7 +453,7 @@ impl<'c> Session<'c> {
     fn spawn(&mut self, ui: &mut Ui) -> Result<(Instance, Took)> {
         let name = self
             .plan
-            .label
+            .name
             .clone()
             .unwrap_or_else(|| format!("{}{}", recipe::PREFIX, crate::tree::unique()));
         let owner = self.client().has(crate::client::OWNER)?.then_some(super::OWNER);
@@ -436,7 +490,7 @@ impl<'c> Session<'c> {
         let inst = inst.map_err(|e| {
             if e.code == code::NAME_CONFLICT {
                 e.with_hint(format!(
-                    "'propel box stop {name}' first, or choose another --label"
+                    "'propel box stop {name}' first, or choose another --name"
                 ))
             } else {
                 // All the runtime does before it refuses a start for room is wait for it.
@@ -487,9 +541,16 @@ impl<'c> Session<'c> {
         self.built.as_ref().is_some_and(|b| b.auto_no_bake)
     }
 
-    /// A build error: a plugin failure when its log tail says so.
-    fn build_failure(&mut self, e: Error) -> Error {
-        let e = e.in_build();
+    /// A build error: a plugin failure when its log tail says so. A warmup that didn't get its line,
+    /// or a step that took too long, is no `--expect` of the user's: there is no server.
+    fn build_failure(&mut self, mut e: Error) -> Error {
+        if matches!(e.code.as_str(), code::EXPECT_NOT_MATCHED | code::TIMEOUT) {
+            e.code = code::BOOT_FAILED.to_owned();
+            e.message = format!(
+                "The server couldn't be made ready for its snapshot: {}",
+                e.message
+            );
+        }
         let log = server_lines(&e.detail).join("\n");
         let found = logscan::failures(&log);
         if found.is_empty() || self.plan.allow_plugin_errors {
@@ -811,9 +872,42 @@ fn outcome(ctx: &crate::ctx::Ctx, result: Result<u8>) -> (Result<u8>, bool) {
 
 /// `propel box run`.
 pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
+    let mut report = json!({ "execs": [] });
+    let result = run_and_clean_up(out, args, m, &mut report);
+    if !out.json {
+        return result;
+    }
+    let exit = match result {
+        Ok(c) => c,
+        Err(e) => {
+            let e = engine::remedy(e, out.ctx.os);
+            report["error"] = e.to_json()["error"].clone();
+            e.exit_code()
+        }
+    };
+    report["ok"] = json!(exit == exit::PASS);
+    report["exit"] = json!(exit);
+    if args.command.is_empty() {
+        out.json_out(&report);
+    } else {
+        // stdout belongs to the command.
+        out.err(&format!("{report}\n"));
+    }
+    Ok(exit)
+}
+
+/// The whole run, from the command line to the clean-up; what `--json` says of it goes in `report`.
+fn run_and_clean_up(out: &Out<'_>, args: &RunArgs, m: &ArgMatches, report: &mut Value) -> Result<u8> {
     let steps = cli::steps(m, args)?;
+    let follows = steps.is_empty() && args.command.is_empty();
     let players = steps.is_empty() || !args.command.is_empty();
     let plan = Plan::from_args(&args.server, players, &out.ctx.env)?;
+    if follows && !out.ctx.stderr_tty {
+        return Err(
+            Error::invalid("Nothing to check, and no terminal to follow the server's log on")
+                .with_hint("Say what to check (--exec, or -- COMMAND), or use 'propel box start'"),
+        );
+    }
     let mut ui = out.ui();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);
@@ -825,25 +919,7 @@ pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
     s.cleanup(&mut ui, failed);
     s.retain(&mut ui, &result);
     ui.end_view();
-    match &result {
-        Ok(c) => {
-            s.summary["ok"] = json!(*c == 0);
-            s.summary["exit"] = json!(c);
-        }
-        Err(e) => {
-            s.summary["ok"] = json!(false);
-            s.summary["exit"] = json!(e.exit_code());
-            s.summary["error"] = e.to_json()["error"].clone();
-        }
-    }
-    if out.json {
-        if args.command.is_empty() {
-            out.json_out(&s.summary);
-        } else {
-            // stdout belongs to the command.
-            out.err(&format!("{}\n", s.summary));
-        }
-    }
+    *report = s.summary.take();
     result
 }
 
@@ -851,11 +927,15 @@ pub fn run(out: &Out<'_>, args: &RunArgs, m: &ArgMatches) -> Result<u8> {
 fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) -> Result<u8> {
     let out = s.out;
     let inst = s.instance.clone().expect("spawned");
+    if steps.is_empty() && command.is_empty() {
+        return super::followed(follow(out, s.client(), &inst, ui));
+    }
+    show_ports(ui, &inst);
     for step in steps {
         let r = exec_step(out, s.client(), &inst.id, step, ui);
         let entry = match &r {
             Ok(v) => v.clone(),
-            Err(e) => json!({ "line": step.line, "expect": step.expect, "error": e.to_json() }),
+            Err(e) => json!({ "line": step.line, "expect": step.expect, "error": e.to_json()["error"] }),
         };
         if let Some(a) = s.summary["execs"].as_array_mut() {
             a.push(entry);
@@ -868,13 +948,11 @@ fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) ->
         s.summary["command"] = json!({ "argv": command, "exit": code });
         return Ok(code);
     }
-    if steps.is_empty() {
-        return follow(out, s.client(), &inst, ui);
-    }
     Ok(exit::PASS)
 }
 
-/// Runs one console line; the matched line goes to stdout. The step as `--json` shows it.
+/// Runs one console line; its answer goes to stdout, with an `expect` the line that matched. The step
+/// as `--json` shows it.
 pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: &mut Ui) -> Result<Value> {
     let req = ExecRequest {
         line: step.line.clone(),
@@ -909,21 +987,13 @@ pub fn exec_step(out: &Out<'_>, client: &Client<'_>, id: &str, step: &Step, ui: 
     let matched = (r.matched && step.expect.is_some())
         .then(|| lines.last().cloned())
         .flatten();
-    match &matched {
-        Some(m) => {
-            ui.success(
-                &format!("{} ✓ {}", step.line, step.expect.as_deref().unwrap_or("")),
-                None,
-            );
-            if !out.json {
-                out.line(m);
-            }
-        }
-        None => {
-            ui.status(&format!("> {}", step.line));
-            for l in &lines {
-                ui.detail(l);
-            }
+    match (&step.expect, &matched) {
+        (Some(re), Some(_)) => ui.success(&format!("{} ✓ {re}", step.line), None),
+        _ => ui.status(&format!("> {}", step.line)),
+    }
+    if !out.json {
+        for l in matched.as_ref().map_or(&lines[..], std::slice::from_ref) {
+            out.line(l);
         }
     }
     Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
@@ -961,6 +1031,8 @@ fn command_env(env: &Env, client: &Client<'_>, inst: &Instance) -> Vec<(String, 
             "PROPEL_API_TOKEN_FILE",
             l.token.file().map(|p| p.display().to_string()),
         ),
+        // `--host` counts for a `propel` that the command runs, too.
+        set("PROPEL_HOST", env.non_empty("PROPEL_HOST").map(str::to_owned)),
         set("PROPEL_JSON", None),
         set("PROPEL_QUIET", None),
         set("PROPEL_VERBOSE", None),
@@ -974,12 +1046,17 @@ fn command_env(env: &Env, client: &Client<'_>, inst: &Instance) -> Vec<(String, 
     vars
 }
 
-/// The addresses people use, after the name or alone: the game's, then each extra port's. Plain
-/// ones: what listens there may be a web map, a debugger or RCON.
+/// The addresses people use, after the name or alone: the game's, then each extra port's.
 fn show_addresses(ui: &mut Ui, inst: &Instance) {
     if let Some(a) = inst.address() {
         ui.info("Join", a);
     }
+    show_ports(ui, inst);
+}
+
+/// Where each extra port is here. Plain addresses: what listens there may be a web map, a debugger
+/// or RCON.
+fn show_ports(ui: &mut Ui, inst: &Instance) {
     for (guest, addr) in inst.extra_ports() {
         ui.info(&format!("Port {guest}"), addr);
     }
@@ -1024,14 +1101,7 @@ fn run_command(out: &Out<'_>, argv: &[String], env: &[(String, Option<String>)])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     }
-    let mut child = c.spawn().map_err(|e| {
-        let code = if e.kind() == std::io::ErrorKind::NotFound {
-            127
-        } else {
-            126
-        };
-        Error::invalid(format!("Can't run {:?}: {e}", argv[0])).exit_as(code)
-    })?;
+    let mut child = c.spawn().map_err(|e| Error::not_run(&argv[0], &e))?;
     let copy = |r: Option<Box<dyn Read + Send>>, sink: ui::Sink| {
         r.map(|mut r| {
             std::thread::spawn(move || {

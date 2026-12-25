@@ -239,6 +239,7 @@ impl Runner for ProcessRunner {
 }
 
 /// The machine, as `run` sees it.
+#[derive(Clone)]
 pub struct Ctx {
     pub env: Env,
     /// Where scripts read: matched `--expect` lines, `--json` objects, logs.

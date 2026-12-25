@@ -7,6 +7,8 @@ starts disposable Minecraft servers for tests and quick checks: one small static
 that talks to the Propel runtime (`propel-engine`, from `propelmc/engine`) over its HTTP `/v1`
 API only. It has no hypervisor, daemon or JVM code, and adds no engine routes.
 
+- `docs/module-contract.md` in `propelmc/propel` says how every module behaves: exit codes, options,
+  words, output, errors. CI runs its `scripts/check-module.sh`.
 - The engine's `docs/api-v1.md` (routes, errors, `connect --json`, features) and `docs/recipe.md`
   (`propel.toml`) are the contract.
 - **Each module's `//!` doc is its reference.** Read it before changing the module, and keep it
@@ -78,7 +80,17 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   those same 10 minutes. Never without the grace: that sweep drops blobs another run uploaded
   for a build not yet started.
 - **Exit codes come from error codes** (`error.rs`): 10 expect, 11 boot, 12 plugin, 13 runtime,
-  14 configuration, the command's own, 130/143 stopped.
+  14 configuration, the command's own, 130/143 stopped before the end. Ctrl-C is the normal end of
+  what follows a log, so 0 (`commands::followed`).
+- **stdout is what was asked for** (`commands/mod.rs`), an answer, a log, a list; all else is on
+  stderr. With `--json` a command prints exactly one object, on one line: on success on stdout, a
+  failure as `{"error": …}` on stderr. `run` and `--doctor` print their report either way, with the
+  error in it, and nothing after it; the report of `run -- COMMAND` is the last line of stderr.
+- **The common options mean the same everywhere** (`cli.rs`): `--json`, `-q`, `-v`, `--host`,
+  `--help` and `--version`, before and after the command. No other option has a short form, but `-f` of
+  `logs`.
+- **Others' servers are shown, never touched** (`commands/cache.rs::others`): `ls` says what else
+  takes room and how to end it.
 
 ## Keeping This File Short
 

@@ -3,17 +3,17 @@
 //! message for people, an optional hint (the `propel` command that helps) and structured
 //! `details`.
 //!
-//! **Exit codes** are Propel Box's own, deterministic and documented and come from
-//! the code alone ([`exit_code`]) unless the step that failed decides ([`Error::exit_as`]: an
-//! `expect_not_matched` of a build's warmup is a boot failure, not an expect timeout):
+//! **Exit codes** come from the code alone ([`exit_code`]), the same in every module of Propel
+//! (`docs/module-contract.md` in propelmc/propel). Only `cancelled` has two, by the signal, and a
+//! `-- <COMMAND>` that can't be run has a shell's (126, 127: [`Error::not_run`]):
 //!
 //! | exit | meaning | codes |
 //! |---|---|---|
-//! | `0` | every `--expect` matched, the command exited 0 | |
-//! | `1` | an internal error | `internal`, anything unknown |
-//! | `10` | an `--expect` timed out | `expect_not_matched`, `timeout` |
+//! | `0` | every `--expect` matched, the command exited 0; Ctrl-C ended a followed log | |
+//! | `1` | an internal error, or a failed check of `--doctor` | `internal`, anything unknown |
+//! | `10` | an `--expect` didn't match, or something took too long | `expect_not_matched`, `timeout` |
 //! | `11` | the server failed to build or boot | `boot_failed`, `restore_failed`, `guest_crashed`, `step_failed`, `snapshot_stale`, `unsupported_snapshot`, `flush_failed`, `download_failed`, `remote_*`, `server_busy` |
-//! | `12` | a plugin failed to load or enable | `plugin_failed` |
+//! | `12` | a plugin failed to build, load or enable | `plugin_failed`, `plugin_load_failed`, `build_failed` |
 //! | `13` | the Propel runtime is unavailable or full | `daemon_unreachable`, `unauthorized`, `version_mismatch`, `capacity_exhausted`, `env_unsupported`, `not_implemented`, `infra_kvm_entry_failed`, `in_use` |
 //! | `14` | a configuration or argument error (a missing EULA included) | `invalid_argument`, `recipe_invalid`, `not_found`, `name_conflict`, `durable_ineligible` |
 //! | `130`, `143` | stopped by `SIGINT` / `SIGTERM` (Ctrl-C, Ctrl-Break) | `cancelled` |
@@ -80,7 +80,7 @@ pub fn exit_code(code: &str) -> u8 {
         | "remote_fetch_failed"
         | "remote_store_failed"
         | "server_busy" => exit::BOOT,
-        "plugin_failed" => exit::PLUGIN,
+        "plugin_failed" | "plugin_load_failed" | "build_failed" => exit::PLUGIN,
         "daemon_unreachable"
         | "unauthorized"
         | "version_mismatch"
@@ -126,8 +126,8 @@ pub struct Error {
     pub details: Box<Value>,
     /// The engine's `retryable`, for a relayed error.
     pub retryable: bool,
-    /// The exit code the failing step chose, over the code's.
-    pub exit: Option<u8>,
+    /// The exit code where the code alone doesn't say it.
+    exit: Option<u8>,
 }
 
 impl Error {
@@ -166,7 +166,19 @@ impl Error {
         } else {
             exit::SIGINT
         };
-        Error::new(code::CANCELLED, "Stopped").exit_as(exit)
+        Error {
+            exit: Some(exit),
+            ..Error::new(code::CANCELLED, "Stopped")
+        }
+    }
+
+    /// A `-- <COMMAND>` that couldn't be run: exits as a shell does, with 127 when there is none.
+    pub fn not_run(program: &str, e: &std::io::Error) -> Error {
+        let none = e.kind() == std::io::ErrorKind::NotFound;
+        Error {
+            exit: Some(if none { 127 } else { 126 }),
+            ..Error::invalid(format!("Can't run {program:?}: {e}"))
+        }
     }
 
     /// An I/O failure on `what` (a path or an action), as `internal`.
@@ -189,21 +201,13 @@ impl Error {
         self
     }
 
-    /// Exits with `code` whatever the error's code says.
-    pub fn exit_as(mut self, code: u8) -> Error {
-        self.exit = Some(code);
-        self
-    }
-
-    /// An error of a snapshot build: what the server's build or first boot ran into is a boot
-    /// failure (exit 11), its warmup's `expect` included; a recipe or argument error stays 14 and
-    /// an engine problem 13.
-    pub fn in_build(self) -> Error {
-        match exit_code(&self.code) {
-            exit::CONFIG | exit::ENGINE | exit::SIGINT => self,
-            _ if self.exit.is_some() => self,
-            _ => self.exit_as(exit::BOOT),
+    /// Adds `more`'s fields to the details there are.
+    pub fn add_details(mut self, more: Value) -> Error {
+        match (self.details.as_mut(), more) {
+            (Value::Object(have), Value::Object(more)) => have.extend(more),
+            (have, more) => *have = more,
         }
+        self
     }
 
     /// `details.kind`: what a `not_found` or `in_use` is about (`snapshot`, `store`, …).
@@ -274,6 +278,8 @@ mod tests {
         assert_eq!(exit_code("download_failed"), 11);
         assert_eq!(exit_code("server_busy"), 11);
         assert_eq!(exit_code("plugin_failed"), 12);
+        assert_eq!(exit_code("plugin_load_failed"), 12);
+        assert_eq!(exit_code("build_failed"), 12);
         assert_eq!(exit_code("capacity_exhausted"), 13);
         assert_eq!(exit_code("daemon_unreachable"), 13);
         assert_eq!(exit_code("in_use"), 13);
@@ -294,14 +300,12 @@ mod tests {
     }
 
     #[test]
-    fn build_errors_are_boot_failures() {
-        assert_eq!(Error::new("expect_not_matched", "w").in_build().exit_code(), 11);
-        assert_eq!(Error::new("download_failed", "d").in_build().exit_code(), 11);
-        assert_eq!(Error::new("recipe_invalid", "r").in_build().exit_code(), 14);
-        assert_eq!(Error::new("capacity_exhausted", "c").in_build().exit_code(), 13);
-        assert_eq!(Error::cancelled(2).in_build().exit_code(), 130);
-        assert_eq!(Error::cancelled(15).in_build().exit_code(), 143);
-        assert_eq!(Error::internal("i").exit_as(12).in_build().exit_code(), 12);
+    fn exit_codes_that_the_code_alone_does_not_say() {
+        assert_eq!(Error::cancelled(2).exit_code(), 130);
+        assert_eq!(Error::cancelled(15).exit_code(), 143);
+        let io = |kind| Error::not_run("x", &std::io::Error::from(kind)).exit_code();
+        assert_eq!(io(std::io::ErrorKind::NotFound), 127);
+        assert_eq!(io(std::io::ErrorKind::PermissionDenied), 126);
     }
 
     #[test]
@@ -358,5 +362,9 @@ mod tests {
         assert_eq!(io.message, "/x: bad");
         let d = Error::invalid("x").with_detail("one").with_detail("two");
         assert_eq!(d.detail, ["one", "two"]);
+        let more = Error::invalid("x").add_details(serde_json::json!({"a": 1}));
+        assert_eq!(*more.details, serde_json::json!({"a": 1}));
+        let more = more.add_details(serde_json::json!({"b": 2}));
+        assert_eq!(*more.details, serde_json::json!({"a": 1, "b": 2}));
     }
 }

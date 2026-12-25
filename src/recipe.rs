@@ -45,7 +45,8 @@
 //! - `snapshot.warmup_join = false` when nothing will log in (`--exec` only) and the server has
 //!   plugins, mods, files, a world or a jar of its own: such a snapshot is built often, and skips
 //!   its warmup login ([`Built::auto_no_join`]). A plain server keeps it, so that `run` and `start`
-//!   share one snapshot.
+//!   share one snapshot. The other way round, [`Built::without_join`] names the snapshot that such a
+//!   run made, so that `start` can say why it builds again.
 //!
 //! **`if_missing` is dropped** from a recipe's `[[files]]`. It is for `propel dev`, which keeps a
 //! server's data; a box starts from an empty directory, where it makes no difference. So a runtime
@@ -68,6 +69,9 @@ use toml::{Table, Value};
 
 /// The servers a spec may name.
 pub const SOFTWARE: &[&str] = &["paper", "purpur", "folia", "fabric", "velocity"];
+
+/// How to accept the EULA, in the words every Propel tool uses.
+const EULA: &str = "Accept it (https://aka.ms/MinecraftEULA) with --eula, or with eula = true in propel.toml";
 
 /// The prefix of every snapshot Propel Box builds.
 pub const PREFIX: &str = "box-";
@@ -228,7 +232,7 @@ pub struct Built {
     pub lock: Option<String>,
     /// The base recipe's path, for the engine's messages.
     pub origin: Option<String>,
-    /// What it runs, for people: `purpur 26.2#2618`.
+    /// What it runs, for people: `purpur@26.2#2618`.
     pub label: String,
     pub software: String,
     /// Why the bake was left out, or kept although Propel Box was to decide (`None`: as asked,
@@ -239,6 +243,9 @@ pub struct Built {
     pub auto_no_bake: bool,
     /// Its warmup login was left out because nothing will log in (no `warmup_join` in the recipe).
     pub auto_no_join: bool,
+    /// The snapshot that a run with nothing but `--exec` makes of the same server, if that is another
+    /// one ([`Built::auto_no_join`]).
+    pub without_join: Option<String>,
     /// Kept until the world is uploaded.
     _world: Option<world::Packed>,
 }
@@ -665,8 +672,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
             server.insert("eula".into(), Value::Boolean(true));
         }
         if server.get("eula").and_then(Value::as_bool) != Some(true) {
-            return Err(recipe_invalid("The Minecraft EULA isn't accepted")
-                .with_hint("Accept it (https://aka.ms/MinecraftEULA) with --eula"));
+            return Err(recipe_invalid("The Minecraft EULA isn't accepted").with_hint(EULA));
         }
     }
 
@@ -800,6 +806,8 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     let mut bake_note = None;
     let mut auto_no_bake = false;
     let mut auto_no_join = false;
+    // The same recipe without its warmup login, where that is Propel Box's to decide.
+    let mut joinless = None;
     {
         let has_bake = t.get("snapshot").and_then(|s| s.get("bake")).is_some();
         let has_join = t.get("snapshot").and_then(|s| s.get("warmup_join")).is_some();
@@ -820,25 +828,35 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
                 Err(why) => bake_note = Some(format!("baking: {why}")),
             }
         }
-        if !l.players && !has_join && !proxy && !plain(&t, &inputs) {
-            auto_no_join = true;
-            table(&mut t, "snapshot")?.insert("warmup_join".into(), Value::Boolean(false));
+        if !has_join && !proxy && !plain(&t, &inputs) {
+            let mut alone = t.clone();
+            table(&mut alone, "snapshot")?.insert("warmup_join".into(), Value::Boolean(false));
+            if l.players {
+                joinless = Some(alone);
+            } else {
+                auto_no_join = true;
+                t = alone;
+            }
         }
     }
 
-    let toml = toml::to_string(&t).map_err(|e| Error::internal(format!("write the recipe: {e}")))?;
+    let write = |t: &Table| toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")));
+    let toml = write(&t)?;
     let label = label(&server_type, &t);
     let what = base_name.unwrap_or_else(|| server_type.replace(['@', '#', '+'], "-"));
-    let mut h = Sha256::new();
-    h.update(toml.as_bytes());
-    for i in &inputs {
-        h.update(format!("\n{:?} {} {}", i.slot, i.name, i.sha256).as_bytes());
-    }
-    let digest = hex::encode(h.finalize());
-    let name = if l.no_cache {
-        snapshot_name(TMP_PREFIX, &what, &tree::unique())
+    let cached_name = |toml: &str| {
+        let mut h = Sha256::new();
+        h.update(toml.as_bytes());
+        for i in &inputs {
+            h.update(format!("\n{:?} {} {}", i.slot, i.name, i.sha256).as_bytes());
+        }
+        snapshot_name(PREFIX, &what, &hex::encode(h.finalize())[..8])
+    };
+    let (name, without_join) = if l.no_cache {
+        (snapshot_name(TMP_PREFIX, &what, &tree::unique()), None)
     } else {
-        snapshot_name(PREFIX, &what, &digest[..8])
+        let without = joinless.as_ref().map(write).transpose()?;
+        (cached_name(&toml), without.as_deref().map(cached_name))
     };
     Ok(Built {
         toml,
@@ -851,6 +869,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         bake_note,
         auto_no_bake,
         auto_no_join,
+        without_join,
         _world: packed,
     })
 }
@@ -868,18 +887,13 @@ fn snapshot_name(prefix: &str, what: &str, tag: &str) -> String {
     }
 }
 
-/// What a recipe runs, for people: `purpur 26.2#2618`, `paper (custom jar)`.
+/// What a recipe runs, for people: `purpur@26.2#2618`, `paper (custom jar)`.
 fn label(server_type: &str, t: &Table) -> String {
-    match server_type.split_once('@') {
-        Some((s, v)) => format!("{s} {v}"),
-        None if t
-            .get("server")
-            .and_then(|s| s.get("jar").or(s.get("url")))
-            .is_some() =>
-        {
-            format!("{server_type} (custom jar)")
-        }
-        None => server_type.to_owned(),
+    let server = t.get("server");
+    if server.is_some_and(|s| s.get("jar").or(s.get("url")).is_some()) {
+        format!("{server_type} (custom jar)")
+    } else {
+        server_type.to_owned()
     }
 }
 
@@ -1263,7 +1277,7 @@ mod tests {
         assert_eq!(t["server"]["type"].as_str(), Some("paper@1.21.4"));
         assert_eq!(t["server"]["eula"].as_bool(), Some(true));
         assert!(t.get("snapshot").is_none() && !b.auto_no_join);
-        assert_eq!(b.label, "paper 1.21.4");
+        assert_eq!(b.label, "paper@1.21.4");
         assert!(b.name.starts_with("box-paper-1.21.4-"), "{}", b.name);
         assert_eq!(b.name.len(), "box-paper-1.21.4-".len() + 8);
         assert!(b.inputs.is_empty() && b.lock.is_none() && b.origin.is_none());
@@ -1286,6 +1300,9 @@ mod tests {
         assert!(parse(&joined).get("snapshot").is_none() && !joined.auto_no_join);
         assert_eq!(parse(&alone)["snapshot"]["warmup_join"].as_bool(), Some(false));
         assert!(alone.auto_no_join);
+        // The one that players join knows the other's name; nothing else has another.
+        assert_eq!(joined.without_join.as_ref(), Some(&alone.name));
+        assert!(alone.without_join.is_none() && b.without_join.is_none());
         l.files.clear();
         l.no_cache = true;
         assert!(
@@ -1779,7 +1796,7 @@ mod tests {
         );
         let b = build(&l, d.path()).unwrap();
         assert_eq!(b.inputs[0].slot, Slot::ForwardingSecret);
-        assert_eq!(b.label, "velocity 3.4.0");
+        assert_eq!(b.label, "velocity@3.4.0");
     }
 
     #[test]

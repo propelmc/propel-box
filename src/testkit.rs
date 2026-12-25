@@ -579,6 +579,7 @@ fn snapshot(id: &str, name: &str, kind: &str, version: &str) -> Value {
         "artifacts": {"vmstate": {"bytes": 0},
                       "mem": {"bytes": 2u64 << 30, "tiers": {"disk": {"bytes": 1u64 << 30}}}},
         "guest": {"server": {"type": kind, "version": version, "build": 100}},
+        "fingerprint": {"memory_mib": 2048, "vcpus": 4},
         "stats": {"boot_to_ready_ms": 2000.0},
     })
 }

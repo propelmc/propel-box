@@ -177,7 +177,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                                 "Everything Propel Box uses".to_owned()
                             } else {
                                 format!(
-                                    "Everything Propel Box uses, but {} (needs Firecracker)",
+                                    "Everything Propel Box uses, but {} (not possible on gVisor)",
                                     any_of(&never)
                                 )
                             },
@@ -351,7 +351,7 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
             v["checks"][2]["summary"],
-            "Everything Propel Box uses, but --snapshot-clock (needs Firecracker)"
+            "Everything Propel Box uses, but --snapshot-clock (not possible on gVisor)"
         );
 
         t.engine

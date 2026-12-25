@@ -118,13 +118,13 @@ fn what_the_runtime_refuses_is_said() {
     let t = with_box();
     // A name or id nobody has, and another's server.
     assert_eq!(t.run(&["cp", "nope:x", "."]).0, 14);
-    // A step that takes too long isn't an --expect that didn't match.
+    // A step that takes too long.
     t.engine.script(
         EXEC,
         Reply::status(408, "timeout", "sh still running after 60000 ms; killed"),
     );
     let (code, _, err) = t.run(&["cp", "b1:x", "."]);
-    assert_eq!(code, 13, "{err}");
+    assert_eq!(code, 10, "{err}");
     assert!(err.contains("couldn't look at the path within 1m00s"), "{err}");
     t.engine.script(
         EXEC,

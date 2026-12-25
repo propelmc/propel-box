@@ -1,10 +1,12 @@
 //! The commands, and what they share: [`Out`] (where output goes, and in which mode) and
 //! [`find_box`] (a box by name or id, refusing an instance Propel Box didn't start).
 //!
-//! **Output contract.** stdout is for scripts: the matched `--expect` lines, one JSON object
-//! under `--json`, a `-- <COMMAND>`'s own output, or what a command is asked for (`logs`, `ls`).
-//! stderr is for people: the header, progress, warnings, errors and log tails. Errors under
-//! `--json` are the JSON error body on stderr (`lib.rs`).
+//! **Output contract.** stdout is what was asked for: a console command's answer (with `--expect`
+//! the line that matched), `logs`, `ls`, a `-- <COMMAND>`'s own output, or one JSON object under
+//! `--json`. stderr is for people: the header, progress, warnings, errors and log tails. A command
+//! that fails under `--json` prints one object too, the error, on stderr (`lib.rs`), with what it
+//! had done by then in its `details`; `run` and `--doctor` print their report instead, the error in
+//! it.
 
 pub mod cache;
 pub mod cp;
@@ -15,7 +17,7 @@ pub mod run;
 use crate::api::Instance;
 use crate::client::Client;
 use crate::ctx::Ctx;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, code, exit};
 use crate::ui::{self, Mode, Ui};
 use serde_json::Value;
 
@@ -72,8 +74,19 @@ impl<'c> Out<'c> {
     }
 }
 
+/// Ctrl-C is how following a log ends, so it is no failure. (SIGTERM still is.)
+pub fn followed(r: Result<u8>) -> Result<u8> {
+    match r {
+        Err(e) if e.code == code::CANCELLED && e.exit_code() == exit::SIGINT => Ok(exit::PASS),
+        r => r,
+    }
+}
+
 /// The `owner` of the servers Propel Box starts.
 pub const OWNER: &str = "box";
+
+/// The `owner` of a `propel dev` session's server.
+const DEV_OWNER: &str = "dev";
 
 /// Whether an instance is one Propel Box started: its owner says so, whatever snapshot it is on (a
 /// checkpoint puts it on one of another name). One without an owner (an older runtime's, or from
@@ -85,21 +98,24 @@ pub fn is_box(i: &Instance) -> bool {
     }
 }
 
-/// Whether an instance has the name that a `propel dev` session gives its server: `dev-` and 12 hex
-/// digits, then `-next` for one that takes another's place (`ServerHost` in propelmc/propel-dev).
-/// It has no owner.
+/// Whether an instance is the server of a `propel dev` session: its owner says so. One without an
+/// owner is told by the name that a session gives it: `dev-` and 12 hex digits, then `-next` for one
+/// that takes another's place (`ServerHost` in propelmc/propel-dev).
 fn is_dev_server(i: &Instance) -> bool {
-    let id = i.name.as_deref().and_then(|n| n.strip_prefix("dev-"));
-    i.owner.is_none()
-        && id
-            .map(|id| id.strip_suffix("-next").unwrap_or(id))
-            .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    if let Some(o) = &i.owner {
+        return o == DEV_OWNER;
+    }
+    i.name
+        .as_deref()
+        .and_then(|n| n.strip_prefix("dev-"))
+        .map(|id| id.strip_suffix("-next").unwrap_or(id))
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The box named `target` (a name or id).
 pub fn find_box(client: &Client<'_>, target: &str) -> Result<Instance> {
     let i = client.instance(target).map_err(|e| {
-        if e.code == crate::error::code::NOT_FOUND {
+        if e.code == code::NOT_FOUND {
             Error::not_found(format!("No box is called {target:?}")).with_hint("'propel box ls' lists them")
         } else {
             e
@@ -162,6 +178,7 @@ mod tests {
         };
         assert!(named("dev-0123456789ab-next", None));
         assert!(!named("dev-0123456789ab", Some("ci")));
+        assert!(named("my-plugin", Some("dev")));
         for name in ["dev-db", "dev-0123456789abc", "dev-0123456789ag", "0123456789ab"] {
             assert!(!named(name, None), "{name}");
         }
