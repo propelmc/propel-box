@@ -76,9 +76,9 @@ const _: () = assert!(PIECE.is_multiple_of(3) && PIECE / 3 * 4 < SHELL_ARG);
 const _: () = assert!(PIECE / 3 * 4 * PIECES < SHELL_LINE - (64 << 10));
 
 /// How long a step in the box may take.
-const STEP: Duration = Duration::from_secs(60);
+pub(super) const STEP: Duration = Duration::from_secs(60);
 /// How long packing or unpacking there may take.
-const WORK: Duration = Duration::from_secs(15 * 60);
+pub(super) const WORK: Duration = Duration::from_secs(15 * 60);
 
 /// What each argument is: `dir`, `file`, `other` or `none`, a line each.
 const KINDS: &str = r#"for p; do
@@ -105,6 +105,7 @@ macro_rules! on_archive {
         )
     };
 }
+pub(super) use on_archive;
 
 /// Appends the base64 pieces after $1 to the archive in the stage's folder $1.
 const APPEND: &str = r#"d=$1; shift
@@ -419,10 +420,10 @@ fn arg(path: &str) -> String {
 }
 
 /// A scratch file here, gone when dropped. Only this user can read it.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(ctx: &Ctx) -> Result<(Scratch, std::fs::File)> {
+    pub(super) fn new(ctx: &Ctx) -> Result<(Scratch, std::fs::File)> {
         let path = ctx.temp.join(format!("propel-box-cp-{}", tree::unique()));
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create_new(true);
@@ -459,17 +460,17 @@ impl<W: Write> Write for UntilStopped<'_, W> {
 }
 
 /// The box, as its shell sees it.
-struct Guest<'a> {
-    ctx: &'a Ctx,
-    client: &'a Client<'a>,
-    id: &'a str,
-    name: &'a str,
-    spinner: Spinner,
+pub(super) struct Guest<'a> {
+    pub(super) ctx: &'a Ctx,
+    pub(super) client: &'a Client<'a>,
+    pub(super) id: &'a str,
+    pub(super) name: &'a str,
+    pub(super) spinner: Spinner,
 }
 
 impl Guest<'_> {
     /// Runs `script` with `args`; `what` it does, for messages (`couldn't <what>`).
-    fn run(
+    pub(super) fn run(
         &self,
         what: &str,
         script: &str,
@@ -502,7 +503,7 @@ impl Guest<'_> {
     }
 
     /// [`Guest::run`], and its output once it exited 0.
-    fn done(
+    pub(super) fn done(
         &self,
         what: &str,
         script: &str,
@@ -727,7 +728,7 @@ impl Guest<'_> {
     }
 
     /// Writes the stage's archive, `len` bytes long, to `f`.
-    fn receive(&self, stage: &Stage<'_, '_>, mut f: std::fs::File, len: u64) -> Result<()> {
+    pub(super) fn receive(&self, stage: &Stage<'_, '_>, mut f: std::fs::File, len: u64) -> Result<()> {
         if len > tree::MAX_UNPACKED {
             return Err(broke_off());
         }
@@ -751,12 +752,12 @@ impl Guest<'_> {
 }
 
 /// The box answered something other than what its script prints.
-fn broke_off() -> Error {
+pub(super) fn broke_off() -> Error {
     Error::internal("The box's answer isn't what was asked for; try again")
 }
 
 /// The script that should `what` exited with an error: the last lines it said, and what helps.
-fn failed(what: &str, r: &ShellExecResponse) -> Error {
+pub(super) fn failed(what: &str, r: &ShellExecResponse) -> Error {
     let mut e = Error::invalid(format!("The box couldn't {what}"));
     let said: Vec<String> = r
         .stderr
@@ -778,14 +779,14 @@ const MORE_ROOM: &str = "Copy less at once, or give the box more: tmp_mib (what 
 
 /// The folder in the guest's `/tmp` that an archive waits in; removed when dropped, whatever
 /// happened, with what was unpacked beside its place.
-struct Stage<'g, 'a> {
+pub(super) struct Stage<'g, 'a> {
     guest: &'g Guest<'a>,
-    dir: String,
+    pub(super) dir: String,
     beside: Option<String>,
 }
 
 impl<'g, 'a> Stage<'g, 'a> {
-    fn new(guest: &'g Guest<'a>, beside: Option<String>) -> Stage<'g, 'a> {
+    pub(super) fn new(guest: &'g Guest<'a>, beside: Option<String>) -> Stage<'g, 'a> {
         Stage {
             guest,
             dir: format!("/tmp/propel-box-cp-{}", tree::unique()),
@@ -794,7 +795,7 @@ impl<'g, 'a> Stage<'g, 'a> {
     }
 
     /// Makes it.
-    fn open(&self) -> Result<Free> {
+    pub(super) fn open(&self) -> Result<Free> {
         let said = self
             .guest
             .done("make a temporary folder", OPEN, [self.dir.clone()], STEP)?;
@@ -810,7 +811,7 @@ impl<'g, 'a> Stage<'g, 'a> {
 }
 
 /// The bytes free in a box, where its `df` says it.
-struct Free {
+pub(super) struct Free {
     /// In `/tmp`.
     tmp: Option<u64>,
     /// In the server directory.

@@ -42,8 +42,8 @@ stdout/stderr, platform, the engine CLI runner, the signal flag).
   flags → `propel.toml`), `inputs.rs` (hash and upload host files), `tree.rs` (a folder as a
   deterministic tar, and out of an untrusted one), `world.rs` (`--world`), `plugins.rs` (jar
   descriptors, for the automatic `bake = false`, and which plugin it is), `project.rs` (`--project`:
-  a project's recipe and built plugin), `logscan.rs` (plugin failures in a log),
-  `commands/` (`run`/`start`, `exec`/`reset`/`logs`/`stop`, `cp`, `ls`/`prune`, `--doctor`),
+  a project's recipe and built plugin), `saved.rs` (saved servers in Propel's home), `logscan.rs` (plugin failures in a log),
+  `commands/` (`run`/`start`, `exec`/`reset`/`logs`/`stop`, `cp`, `snapshot`, `ls`/`prune`, `--doctor`),
   `ui.rs`, `signals.rs`, `units.rs`, `error.rs`.
 
 ## Invariants
@@ -94,6 +94,10 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **What was found is said, and an old plugin is never taken for a new one** (`project.rs`): the
   recipe and the jar that nobody named are printed with path and age, and a choice that isn't clear
   is an error with the names. Propel Box builds nothing.
+- **A saved server goes only by its name** (`saved.rs`, `commands/snapshot.rs`): it can't be made again.
+  `prune NAME` asks; no other `prune` and no budget takes one. A new one is written completely before
+  it takes the place of an old one, and only this user can read it. The box it is of goes on as it
+  was: saving is on again after every error.
 - **Others' servers are shown, never touched** (`commands/cache.rs::others`): `ls` says what else
   takes room and how to end it.
 

@@ -48,7 +48,7 @@ pub mod code {
     pub const GUEST_CRASHED: &str = "guest_crashed";
     /// Propel Box's own: a plugin failed to load or enable at the snapshot's boot.
     pub const PLUGIN_FAILED: &str = "plugin_failed";
-    /// Propel Box's own: stopped by a signal.
+    /// Propel Box's own: stopped by a signal, or a question answered no.
     pub const CANCELLED: &str = "cancelled";
 }
 
@@ -170,6 +170,11 @@ impl Error {
             exit: Some(exit),
             ..Error::new(code::CANCELLED, "Stopped")
         }
+    }
+
+    /// The user answered no: nothing was done, which `message` says.
+    pub fn declined(message: impl Into<String>) -> Error {
+        Error::new(code::CANCELLED, message)
     }
 
     /// A `-- <COMMAND>` that couldn't be run: exits as a shell does, with 127 when there is none.

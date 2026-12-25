@@ -23,7 +23,8 @@
 //!   so a rebuild loop keeps its latest N and a server matrix keeps N of each);
 //! - `--all`: every one;
 //! - `NAME…`: just those (by name or id), refusing one that isn't a box snapshot or is in use
-//!   before removing any.
+//!   before removing any. A saved server ([`crate::saved`]) goes only like this, and it asks, as that
+//!   can't be made again.
 //!
 //! One that can't be removed doesn't keep the others: the error says how many are left, and under
 //! `--json` its `details` have what went and what didn't (`removed`, `failed`).
@@ -61,12 +62,13 @@
 //! sweep frees besides is counted apart: `swept_bytes` in `prune --json` (`freed_bytes` is both)
 //! and `run --json`, and in the one status line.
 
-use super::{Failures, Out, is_box, is_dev_server};
+use super::{Failures, Out, is_box, is_dev_server, snapshot};
 use crate::api::{Instance, Snapshot};
 use crate::cli::PruneArgs;
 use crate::client::{Client, PRUNE_GRACE, Removal};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result, code, exit};
+use crate::saved::{Saved, Store};
 use crate::ui::Ui;
 use crate::units;
 use serde_json::{Value, json};
@@ -160,7 +162,7 @@ fn age(then: i128, now: i128) -> Duration {
 }
 
 /// `3h`, `2d`: how long ago `t` was.
-fn ago(t: Option<&str>, now: i128) -> String {
+pub fn ago(t: Option<&str>, now: i128) -> String {
     match t.and_then(nanos) {
         Some(then) => units::human_age(age(then, now)),
         None => "?".into(),
@@ -299,9 +301,11 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
     let (boxes, mut rest): (Vec<&Instance>, Vec<&Instance>) = cache.instances.iter().partition(|i| is_box(i));
     rest.retain(|i| i.is_live());
     let snaps: Vec<&Snapshot> = cache.snaps.iter().filter(|s| is_box_snapshot(s)).collect();
+    let saved = Store::of(out.ctx).map_or_else(|_| Vec::new(), |s| s.list());
     if out.json {
         out.json_out(&json!({
             "instances": boxes.iter().map(|i| super::instance_json(i)).collect::<Vec<_>>(),
+            "saved": saved,
             "others": rest.iter().map(|i| json!({
                 "id": i.id, "name": i.name, "owner": i.owner, "memory_mib": cache.memory_mib(i),
             })).collect::<Vec<_>>(),
@@ -350,10 +354,33 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
     for l in others(&cache, &rest) {
         ui.status(&l);
     }
+    if !saved.is_empty() {
+        if !boxes.is_empty() {
+            out.line("");
+        }
+        let mut rows = vec![
+            ["SAVED", "SERVER", "SIZE", "AGE", "FROM"]
+                .map(String::from)
+                .to_vec(),
+        ];
+        rows.extend(saved.iter().map(|s| {
+            let size = units::human_bytes(s.bytes);
+            vec![
+                s.name.clone(),
+                s.server.clone(),
+                size,
+                snapshot::age(s),
+                s.from.clone(),
+            ]
+        }));
+        for l in table(&rows) {
+            out.line(&l);
+        }
+    }
     if snaps.is_empty() {
         ui.status("No box snapshots are cached");
     } else {
-        if !boxes.is_empty() {
+        if !boxes.is_empty() || !saved.is_empty() {
             out.line("");
         }
         let mut rows = vec![
@@ -469,6 +496,13 @@ impl Tally {
         );
     }
 
+    fn removed_saved(&mut self, s: &Saved) {
+        self.disk_bytes += s.bytes;
+        self.removed.push(json!({
+            "name": s.name, "saved": true, "reason": Reason::Named.as_str(), "disk_bytes": s.bytes,
+        }));
+    }
+
     /// `Removed N box snapshot(s), X of disk[; the sweep freed Y of images and uploads]`.
     pub fn line(&self) -> String {
         let sweep = if self.swept_bytes > 0 {
@@ -574,12 +608,8 @@ fn retain_into(
     }
 }
 
-/// `propel box prune NAME…`: every box snapshot by those names (or ids), all checked before any
-/// goes.
-fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
-    let mut ui = out.ui();
-    let client = out.connect(&mut ui)?;
-    let cache = Cache::list(&client, false, false)?;
+/// The box snapshots called `names`, if all of them may go.
+fn named<'a>(cache: &'a Cache, names: &[String]) -> Result<Vec<&'a Snapshot>> {
     let mut targets: Vec<&Snapshot> = Vec::new();
     for n in names {
         let found: Vec<&Snapshot> = cache
@@ -607,23 +637,77 @@ fn prune_named(out: &Out<'_>, names: &[String]) -> Result<u8> {
             }
         }
     }
+    Ok(targets)
+}
+
+/// `propel box prune NAME…`: every saved server and box snapshot by those names (or ids), all checked
+/// and asked for before any goes.
+fn prune_named(out: &Out<'_>, names: &[String], yes: bool) -> Result<u8> {
+    let mut ui = out.ui();
+    let store = Store::of(out.ctx).ok();
+    let mut saved: Vec<Saved> = Vec::new();
+    let mut names = names.to_vec();
+    names.retain(|n| match store.as_ref().and_then(|s| s.find(n)) {
+        Some(s) if saved.contains(&s) => false,
+        Some(s) => {
+            saved.push(s);
+            false
+        }
+        None => true,
+    });
+    // A saved server is just files here.
+    let client = if names.is_empty() {
+        None
+    } else {
+        Some(out.connect(&mut ui)?)
+    };
+    let cache = client
+        .as_ref()
+        .map(|c| Cache::list(c, false, false))
+        .transpose()?;
+    let targets = match &cache {
+        Some(cache) => named(cache, &names)?,
+        None => Vec::new(),
+    };
+    let said: Vec<String> = saved
+        .iter()
+        .map(|s| format!("{} ({})", s.name, snapshot::about(s)))
+        .collect();
+    if !said.is_empty() {
+        let question = format!("Remove {}? It can't be made again.", said.join(" and "));
+        out.confirm(&question, yes)?;
+    }
     let mut tally = Tally::default();
     let mut failed = Failures::default();
-    for s in targets {
-        let r = failed
-            .fatal()
-            .map_or_else(|| client.remove_snapshot(&s.id, false), |e| Err(e.clone()));
-        match r {
-            Ok(Removal::Removed) => {
-                ui.success(&format!("Removed {}", s.handle()), None);
-                tally.removed(s, Reason::Named);
+    for s in &saved {
+        match store.as_ref().map_or(Ok(()), |store| store.remove(&s.name)) {
+            Ok(()) => {
+                let size = units::human_bytes(s.bytes);
+                ui.success(&format!("Removed {} ({size})", s.name), None);
+                tally.removed_saved(s);
             }
-            Ok(Removal::Gone) => tally.kept(s, Some(GONE)),
-            Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => not_removed(&mut failed, s, e),
+            Err(e) => failed.add(&format!("Couldn't remove {}", s.name), &s.name, Some(&s.name), e),
+        }
+    }
+    if let Some(client) = &client {
+        for s in targets {
+            let r = failed
+                .fatal()
+                .map_or_else(|| client.remove_snapshot(&s.id, false), |e| Err(e.clone()));
+            match r {
+                Ok(Removal::Removed) => {
+                    ui.success(&format!("Removed {}", s.handle()), None);
+                    tally.removed(s, Reason::Named);
+                }
+                Ok(Removal::Gone) => tally.kept(s, Some(GONE)),
+                Ok(Removal::InUse(e) | Removal::StoreBusy(e)) | Err(e) => not_removed(&mut failed, s, e),
+            }
         }
     }
     tally.failures(out, &mut ui, failed)?;
-    tally.report(out, &mut ui);
+    if client.is_some() || out.json {
+        tally.report(out, &mut ui);
+    }
     Ok(exit::PASS)
 }
 
@@ -640,10 +724,23 @@ fn server_of(name: &str) -> String {
 /// `propel box prune`.
 pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
     if !a.names.is_empty() {
-        return prune_named(out, &a.names);
+        return prune_named(out, &a.names, a.yes);
     }
     let max_age = a.max_age.as_deref().map(units::parse_duration).transpose()?;
     let mut ui = out.ui();
+    let store = Store::of(out.ctx).ok();
+    let left = store.as_ref().map_or(0, Store::tidy);
+    if left > 0 {
+        ui.status(&format!("Removed what {left} interrupted snapshot(s) left"));
+    }
+    if a.all {
+        for s in store.iter().flat_map(Store::list) {
+            ui.status(&format!(
+                "Kept the saved server {}: 'propel box prune {}' removes it",
+                s.name, s.name
+            ));
+        }
+    }
     let client = out.connect(&mut ui)?;
     let cache = Cache::of_boxes(&client)?;
     let mut tally = Tally::default();
@@ -1307,7 +1404,7 @@ mod tests {
 
     /// The time `mins` minutes before [`DATE`], as the runtime writes it.
     fn mins_before(mins: i64) -> String {
-        crate::testkit::rfc3339(
+        crate::units::rfc3339(
             UNIX_EPOCH + Duration::from_secs(u64::try_from(1_797_588_000 - mins * 60).unwrap()),
         )
     }

@@ -4,8 +4,11 @@
 use propel_box::testkit::{FakeEngine, TOKEN};
 use std::process::Command;
 
+/// With a home of its own: it must never write to the one of whoever runs the tests.
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_propel-box"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_propel-box"));
+    c.env("PROPEL_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/home"));
+    c
 }
 
 #[test]

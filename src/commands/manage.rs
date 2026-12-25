@@ -16,8 +16,9 @@
 //!   `details` (`stopped`, `failed`).
 
 use super::{Failures, Out, find_box, instance_json, is_box};
-use crate::api::strip_ansi;
+use crate::api::{Instance, strip_ansi};
 use crate::cli::{ExecArgs, LogsArgs, Step, StopArgs, TargetArgs};
+use crate::client::Client;
 use crate::error::{Error, Result, code, exit};
 use crate::{logscan, units};
 use serde_json::json;
@@ -118,6 +119,15 @@ pub fn logs(out: &Out<'_>, a: &LogsArgs) -> Result<u8> {
     super::followed(follow())
 }
 
+/// Kills the box `i`. A `--no-cache` one's snapshot goes with it.
+pub fn end(client: &Client<'_>, i: &Instance) -> Result<()> {
+    client.kill(&i.id)?;
+    if i.snapshot_name.as_deref().is_some_and(crate::recipe::is_tmp_name) {
+        let _ = client.remove_snapshot(&i.snapshot, true);
+    }
+    Ok(())
+}
+
 /// `propel box stop`.
 pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
     let mut ui = out.ui();
@@ -129,17 +139,11 @@ pub fn stop(out: &Out<'_>, a: &StopArgs) -> Result<u8> {
     let mut stopped = Vec::new();
     let mut failed = Failures::default();
     for i in &targets {
-        let killed = failed
-            .fatal()
-            .map_or_else(|| client.kill(&i.id), |e| Err(e.clone()));
+        let killed = failed.fatal().map_or_else(|| end(&client, i), |e| Err(e.clone()));
         if let Err(e) = killed {
             let what = format!("Couldn't stop {}", i.handle());
             failed.add(&what, &i.id, i.name.as_deref(), e);
             continue;
-        }
-        // A --no-cache box's snapshot goes with it.
-        if i.snapshot_name.as_deref().is_some_and(crate::recipe::is_tmp_name) {
-            let _ = client.remove_snapshot(&i.snapshot, true);
         }
         ui.success(&format!("Stopped {}", i.handle()), None);
         stopped.push(json!({ "id": i.id, "name": i.name }));

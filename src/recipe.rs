@@ -99,7 +99,7 @@ const MEM_MIB: std::ops::RangeInclusive<u32> = 512..=262_144;
 
 /// The most files `--file` may add, as a folder can hold any number: each is uploaded by itself, and
 /// the build's request, which names them all, may take 2 MiB.
-const MAX_FILES: usize = 4000;
+pub const MAX_FILES: usize = 4000;
 
 /// Server-directory paths the engine writes itself: no input may write them or anything under
 /// them (the engine's `PROPEL_WRITES`), nor the server jar ([`SERVER_JAR`]).
@@ -112,7 +112,7 @@ const PROPEL_WRITES: &[&str] = &[
 ];
 
 /// The server jar's name in the server directory.
-const SERVER_JAR: &str = "paper.jar";
+pub const SERVER_JAR: &str = "paper.jar";
 
 /// A version as the engine takes one (`26.3`, `1.21.11-rc3`): safe in a URL path.
 fn valid_version(v: &str) -> bool {
@@ -208,10 +208,11 @@ impl Spec {
 pub struct Layers {
     pub spec: Option<Spec>,
     pub recipe: Option<PathBuf>,
-    /// The project's own plugin, by name: it is among `plugins`, so the recipe's is left out.
-    pub own: Option<String>,
-    /// The entries of [`Built::published`] that turned out to be that plugin.
-    pub own_published: Vec<serde_json::Value>,
+    /// Plugins, by name, whose jar is among `plugins`: the recipe's of that name is left out. The
+    /// project's own one, and with `--from` whatever the command line brings.
+    pub own: Vec<String>,
+    /// The entries of [`Built::published`] that turned out to be one of them.
+    pub own_published: Vec<(serde_json::Value, String)>,
     pub eula: bool,
     /// Host paths (a jar or a directory of jars), or `modrinth:<project>@<version>`.
     pub plugins: Vec<String>,
@@ -232,6 +233,9 @@ pub struct Layers {
 pub struct Built {
     /// `propel.toml` text.
     pub toml: String,
+    /// Of that, what `propel box snapshot` can't read off the box: all but its files, and without what
+    /// Propel Box decided about the build.
+    pub kept: String,
     pub inputs: Vec<Input>,
     /// The snapshot name.
     pub name: String,
@@ -255,10 +259,10 @@ pub struct Built {
     pub without_join: Option<String>,
     /// Where the recipe would have put a file that a `--file` puts there now.
     pub replaced: Vec<String>,
-    /// What the recipe says of the project's own plugin ([`Layers::own`]), left out.
-    pub left_out: Vec<String>,
-    /// The recipe's plugins that only the runtime can fetch, as it takes them. One of them may be the
-    /// project's own, so there are none without [`Layers::own`].
+    /// What the recipe says of [`Layers::own`], left out: the entry or jar, and the plugin's name.
+    pub left_out: Vec<(String, String)>,
+    /// The recipe's plugins that only the runtime can fetch, as it takes them. One of them may be in
+    /// [`Layers::own`], so there are none without it.
     pub published: Vec<serde_json::Value>,
     /// Kept until the world is uploaded.
     _world: Option<world::Packed>,
@@ -315,7 +319,7 @@ fn confine(dir: &Path, rel: &str, what: &str) -> Result<PathBuf> {
     Ok(full)
 }
 
-fn is_jar_name(name: &str) -> bool {
+pub fn is_jar_name(name: &str) -> bool {
     !name.starts_with('.')
         && Path::new(name)
             .extension()
@@ -368,7 +372,7 @@ pub fn jars(path: &Path, what: &str, inside: Option<&Path>) -> Result<Vec<(PathB
 
 /// A `--prop` value, typed: exactly `true`/`false`, an integer written as one (no sign or leading
 /// zero it wouldn't print with) within the engine's range, else a string.
-fn prop_value(v: &str) -> Value {
+pub fn prop_value(v: &str) -> Value {
     match v {
         "true" => Value::Boolean(true),
         "false" => Value::Boolean(false),
@@ -646,14 +650,14 @@ pub fn software(l: &Layers) -> Result<String> {
         .ok_or_else(|| recipe_invalid("server.type: missing"))
 }
 
-/// Takes the plugin called `own` out of the recipe's list, as dev does: the project's built one is
-/// there already. The jars that are gone, and the jars to skip in a directory that has others too.
+/// Takes the plugins called `own` out of the recipe's list, as dev does with the project's: there is
+/// a jar of each already. What is gone, and the jars to skip in a directory that has others too.
 fn leave_out(
     t: &mut Table,
     dir: &Path,
-    own: &str,
-    published: &[serde_json::Value],
-) -> (Vec<String>, BTreeSet<PathBuf>) {
+    own: &[String],
+    published: &[(serde_json::Value, String)],
+) -> (Vec<(String, String)>, BTreeSet<PathBuf>) {
     let (mut gone, mut skip) = (Vec::new(), BTreeSet::new());
     let Some(list) = t.get_mut("plugins").and_then(Value::as_array_mut) else {
         return (gone, skip);
@@ -661,11 +665,12 @@ fn leave_out(
     list.retain(|p| {
         // A path that isn't there is `base_inputs`' to refuse.
         let Some(rel) = plugin_path(p) else {
-            let own = published_plugin(p).filter(|p| published.contains(p));
-            gone.extend(
-                own.as_ref()
-                    .map(|p| p["url"].as_str().or(p.as_str()).unwrap_or_default().to_owned()),
-            );
+            let entry = published_plugin(p);
+            let own = published.iter().find(|(p, _)| Some(p) == entry.as_ref());
+            gone.extend(own.map(|(p, name)| {
+                let entry = p["url"].as_str().or(p.as_str()).unwrap_or_default();
+                (entry.to_owned(), name.clone())
+            }));
             return own.is_none();
         };
         let Ok(full) = confine(dir, rel, "") else {
@@ -674,18 +679,21 @@ fn leave_out(
         let Ok(all) = jars(&full, "", None) else {
             return true;
         };
-        let (mine, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(jar, _)| plugins::is(jar, own));
-        if mine.is_empty() {
-            return true;
+        let (of, mut mine) = (all.len(), 0);
+        for (jar, name) in all {
+            let Some(own) = plugins::name(&jar).filter(|n| own.contains(n)) else {
+                continue;
+            };
+            let entry = if full.is_dir() {
+                format!("{}/{name}", rel.trim_end_matches('/'))
+            } else {
+                rel.to_owned()
+            };
+            gone.push((entry, own));
+            skip.insert(jar);
+            mine += 1;
         }
-        if full.is_dir() {
-            let rel = rel.trim_end_matches('/');
-            gone.extend(mine.iter().map(|(_, name)| format!("{rel}/{name}")));
-        } else {
-            gone.push(rel.to_owned());
-        }
-        skip.extend(mine.into_iter().map(|(jar, _)| jar));
-        !others.is_empty()
+        mine < of
     });
     (gone, skip)
 }
@@ -743,8 +751,8 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
                 });
             }
             let mut skip = BTreeSet::new();
-            if let Some(own) = &l.own {
-                (left_out, skip) = leave_out(&mut t, &dir, own, &l.own_published);
+            if !l.own.is_empty() {
+                (left_out, skip) = leave_out(&mut t, &dir, &l.own, &l.own_published);
                 let plugins = t.get("plugins").and_then(Value::as_array);
                 published.extend(plugins.into_iter().flatten().filter_map(published_plugin));
             }
@@ -893,6 +901,11 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         table(&mut t, "vm")?.insert("memory_mib".into(), Value::Integer(i64::from(m)));
     }
 
+    let write = |t: &Table| toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")));
+    let mut kept = t.clone();
+    kept.retain(|k, _| !["name", "plugins", "mods", "files", "world"].contains(&k));
+    let kept = write(&kept)?;
+
     let mut bake_note = None;
     let mut auto_no_bake = false;
     let mut auto_no_join = false;
@@ -930,7 +943,6 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         }
     }
 
-    let write = |t: &Table| toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")));
     let toml = write(&t)?;
     let label = label(&server_type, &t);
     let what = base_name.unwrap_or_else(|| server_type.replace(['@', '#', '+'], "-"));
@@ -950,6 +962,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     };
     Ok(Built {
         toml,
+        kept,
         inputs,
         name,
         lock,

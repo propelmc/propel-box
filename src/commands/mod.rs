@@ -13,6 +13,7 @@ pub mod cp;
 pub mod doctor;
 pub mod manage;
 pub mod run;
+pub mod snapshot;
 
 use crate::api::Instance;
 use crate::client::Client;
@@ -75,6 +76,38 @@ impl<'c> Out<'c> {
     /// Text on stderr, as is.
     pub fn err(&self, text: &str) {
         ui::write(&self.ctx.stderr, text);
+    }
+
+    /// Asks before something that can't be made again goes. `yes`: `-y` answered already. An error
+    /// without a terminal, and when the answer is no: then nothing was done.
+    pub fn confirm(&self, question: &str, yes: bool) -> Result<()> {
+        if yes {
+            return Ok(());
+        }
+        let ctx = self.ctx;
+        let mut said = None;
+        if ctx.stdin_tty && !self.json {
+            self.err(&format!("\n  {question} (y/N): "));
+            // Apart, as a read doesn't end with Ctrl-C.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let answer = ctx.answer;
+            std::thread::spawn(move || tx.send(answer()));
+            said = loop {
+                ctx.check_stopped()?;
+                match rx.recv_timeout(ctx.poll) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    r => break r.ok().flatten(),
+                }
+            };
+        }
+        match said.map(|a| a.trim().to_ascii_lowercase()).as_deref() {
+            Some("y" | "yes") => Ok(()),
+            Some(_) => Err(Error::declined("Nothing was changed")),
+            None => {
+                Err(Error::invalid(format!("Can't ask here: {question}"))
+                    .with_hint("Run it again with --yes"))
+            }
+        }
     }
 
     /// Finds the runtime, showing the engine's progress (a VM starting) under a spinner.

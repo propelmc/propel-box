@@ -33,6 +33,7 @@
 
 use crate::api::{SHELL_ARG, SHELL_CAPTURE, SHELL_LINE, strip_ansi};
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
+use crate::units::{civil, rfc3339};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -512,40 +513,7 @@ fn merge(v: &mut Value, patch: &Value) {
     }
 }
 
-/// `t`'s civil UTC time: `(year, month, day, weekday (0 Sunday), seconds of the day)`.
-fn civil(t: std::time::SystemTime) -> (i64, i64, i64, i64, i64) {
-    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-    let days = secs.div_euclid(86_400);
-    // Civil from days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, day, (days + 4).rem_euclid(7), secs.rem_euclid(86_400))
-}
-
-/// `t` as the engine writes a time: RFC 3339 UTC with nanoseconds.
-pub fn rfc3339(t: std::time::SystemTime) -> String {
-    let (y, m, day, _, sod) = civil(t);
-    let nanos = t
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    format!(
-        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
-        sod / 3600,
-        sod % 3600 / 60,
-        sod % 60,
-    )
-}
-
-/// The time an [`rfc3339`] string (or any the engine writes) names.
+/// The time that a string of [`rfc3339`] (or any the engine writes) names.
 pub fn parse_rfc3339(s: &str) -> Option<std::time::SystemTime> {
     let n = u64::try_from(crate::commands::cache::nanos(s)?).ok()?;
     Some(std::time::UNIX_EPOCH + Duration::from_nanos(n))
@@ -1553,12 +1521,17 @@ impl TestEnv {
     pub fn ctx(&self) -> Ctx {
         let signal: &'static AtomicI32 = Box::leak(Box::new(AtomicI32::new(0)));
         Ctx {
-            env: Env::from_pairs([("PROPEL_ENGINE", "/opt/propel/bin/propel-engine"), ("PATH", "")]),
+            env: Env::from_pairs([
+                ("PROPEL_ENGINE", "/opt/propel/bin/propel-engine".to_owned()),
+                ("PROPEL_HOME", self.path("home").display().to_string()),
+                ("PATH", String::new()),
+            ]),
             dir: self.dir.path().join("work"),
             stdout: self.out.clone(),
             stderr: self.err.clone(),
             stdout_tty: false,
             stdin_tty: false,
+            answer: || None,
             stderr_tty: false,
             os: Os::Linux,
             runner: self.runner.clone(),

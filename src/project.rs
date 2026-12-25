@@ -64,6 +64,7 @@ pub struct Project {
     /// Its `propel.toml`, unless `--recipe` names another.
     recipe: Option<PathBuf>,
     plugin: Option<Jar>,
+    name: Option<String>,
     /// The `--plugin` that is there in place of the project's.
     instead: Option<String>,
     /// A source newer than the plugin.
@@ -113,6 +114,7 @@ pub fn find(dir: &Path, layers: &mut Layers, os: Os) -> Result<Project> {
         dir: dir.to_path_buf(),
         recipe,
         plugin: None,
+        name: None,
         instead: None,
         changed: None,
         build: build_command(dir, os, false),
@@ -142,12 +144,14 @@ pub fn find(dir: &Path, layers: &mut Layers, os: Os) -> Result<Project> {
     if let Some(name) = look.name()
         && let Some(p) = given(&layers.plugins, &name)
     {
-        layers.own = Some(name);
+        project.name = Some(name.clone());
+        layers.own.push(name);
         project.instead = Some(p);
         return Ok(project);
     }
     let (jar, changed) = look.pick()?;
-    layers.own = Some(jar.is.name.clone());
+    project.name = Some(jar.is.name.clone());
+    layers.own.push(jar.is.name.clone());
     layers.plugins.insert(0, jar.path.display().to_string());
     project.changed = changed;
     project.plugin = Some(jar);
@@ -155,6 +159,11 @@ pub fn find(dir: &Path, layers: &mut Layers, os: Os) -> Result<Project> {
 }
 
 impl Project {
+    /// What its plugin is called, if it has one.
+    pub fn plugin(&self) -> Option<&String> {
+        self.name.as_ref()
+    }
+
     /// Says what was found, as nobody named it.
     pub fn show(&self, ui: &mut Ui) {
         if let Some(r) = &self.recipe {
@@ -306,7 +315,8 @@ fn build_command(dir: &Path, os: Os, anew: bool) -> String {
 fn given(plugins: &[String], name: &str) -> Option<String> {
     let is = |p: &&String| {
         let jars = recipe::jars(Path::new(p), "--plugin", None).unwrap_or_default();
-        jars.iter().any(|(jar, _)| plugins::is(jar, name))
+        jars.iter()
+            .any(|(jar, _)| plugins::name(jar).is_some_and(|n| n == name))
     };
     plugins.iter().find(is).cloned()
 }
@@ -799,7 +809,7 @@ mod tests {
             ..Layers::default()
         };
         let p = find(dir, &mut l, Os::Linux)?;
-        assert_eq!(l.own.as_deref(), Some("Shop"));
+        assert_eq!(l.own, ["Shop"]);
         assert_eq!(l.plugins.len(), more.len() + usize::from(p.plugin.is_some()));
         let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_owned();
         let jar = p
@@ -1146,7 +1156,9 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         for p in ["old/shop.jar", "libs/shop-0.9.jar"] {
             assert!(
-                err.contains(&format!("{p} in the recipe is this project's own plugin")),
+                err.contains(&format!(
+                    "{p} in the recipe is left out: this project's own build"
+                )),
                 "{err}"
             );
         }
@@ -1180,7 +1192,9 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         for p in ["modrinth:shop@0.9", "https://example.org/s.jar"] {
             assert!(
-                err.contains(&format!("{p} in the recipe is this project's own")),
+                err.contains(&format!(
+                    "{p} in the recipe is left out: this project's own build"
+                )),
                 "{err}"
             );
         }

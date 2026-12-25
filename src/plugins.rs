@@ -99,9 +99,9 @@ pub fn describe_in(jar: impl Read + Seek) -> Result<Option<Descriptor>, Broken> 
     Ok(Some(is))
 }
 
-/// Whether `jar` is the plugin `name`.
-pub fn is(jar: &Path, name: &str) -> bool {
-    matches!(describe(jar), Ok(Some(d)) if d.name == name)
+/// What the plugin in `jar` is called, if it is one that can be read.
+pub fn name(jar: &Path) -> Option<String> {
+    describe(jar).ok().flatten().map(|d| d.name)
 }
 
 /// Whether a descriptor is written as `{name: …}`, which [`keys`] can't read.

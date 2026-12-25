@@ -23,6 +23,7 @@ pub mod logscan;
 pub mod plugins;
 pub mod project;
 pub mod recipe;
+pub mod saved;
 pub mod signals;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
@@ -143,6 +144,7 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
             Some(Command::Logs(a)) => commands::manage::logs(&out, a),
             Some(Command::Stop(a)) => commands::manage::stop(&out, a),
             Some(Command::Cp(a)) => commands::cp::cp(&out, a),
+            Some(Command::Snapshot(a)) => commands::snapshot::snapshot(&out, a),
             Some(Command::Ls) => commands::cache::ls(&out),
             Some(Command::Prune(a)) => commands::cache::prune(&out, a),
         }

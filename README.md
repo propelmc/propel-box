@@ -77,7 +77,8 @@ makes a new snapshot; `paper@1.21.4#232` stays on that one.
 |---|---|
 | `SERVER` | `paper@1.21.4`, `purpur@1.21.4#2400`, `folia@…`, `velocity@…`, `fabric@…` |
 | `--recipe PATH` | start from a `propel.toml` (a `SERVER` replaces its `[server]`) |
-| `--project [DIR]` | the [project](#in-a-project) in `DIR`, or here: its `propel.toml` and the plugin it built. Meant anyway when neither a `SERVER` nor `--recipe` is given and there is a `propel.toml` here |
+| `--from NAME` | start from a [saved server](#saving-a-server) |
+| `--project [DIR]` | the [project](#in-a-project) in `DIR`, or here: its `propel.toml` and the plugin it built. Meant anyway when no `SERVER`, `--recipe` or `--from` is given and there is a `propel.toml` here |
 | `--eula` | accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) (never implied) |
 | `--plugin PATH` | a jar, a directory of jars, or `modrinth:<project>@<version>` (repeatable) |
 | `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable). It takes the place of one that the recipe puts there |
@@ -210,6 +211,47 @@ propel box start paper@1.21.4 --eula --name next --world ./world --file plugins/
   refused the files; 10 for a step that took too long.
 - It needs `debug_exec`, which is on unless the recipe's `[snapshot]` turns it off.
 
+## Saving a server
+
+Some things take a while to set up: a network's plugins and their settings, an arena, players with
+items. Do it once in a box, save that, and start every test from it:
+
+```bash
+propel box start paper@1.21.4 --eula --name lab --plugin build/libs/MyPlugin.jar
+propel box exec lab "myplugin arena create spawn"
+propel box snapshot lab --name network
+
+# As often as you like, now with the plugin that you just built.
+propel run --from network --project -- npm test
+propel box start --from network
+```
+
+- **What is in it:** the worlds, the plugins' jars and their data, the configuration, and how the server
+  was started (version and build, memory, `server.properties`, Java options). It is a folder in
+  Propel's home, `box-saved/network`, with a `propel.toml` that you can read and change.
+- **What isn't:** what a plugin has only in memory. The worlds are saved first, and the box goes on
+  running, but nothing makes a plugin write its data. With `--stop` it does: that ends the server in
+  the ordinary way, so that everything is saved and every database closed, and with it the box. Nor is
+  there anything from outside the server (a database elsewhere), the logs, or the recipe's warmup
+  commands. If something else is left out, or a file changed while it was copied, it says so.
+- **A new jar:** a plugin that you bring (`--plugin`, `--project`) takes the place of the saved one of the
+  same name, and finds its data. One from Modrinth doesn't: its name is only known later.
+- **The first start** from it, and the first one with a new jar, builds a snapshot, as with every other
+  server; those after it are as quick as ever.
+- **It stays** until you remove it with `propel box prune network`, which asks (`-y`: don't).
+  Nothing else removes it, not even `propel box prune --all`. A second `snapshot` of the same name asks,
+  too, and puts the new one in place of the old once it is complete.
+- **Look through it before you give it to anybody.** A plugin's configuration can hold a database's
+  password, and the worlds have the data of everybody who played there. Only you can read the folder.
+  You accepted the EULA for the box, and its recipe says so.
+- **It isn't a backup:** it is on the same disk.
+- **Killed in between** (Ctrl-C is fine), it can leave the box with automatic saving off. The next
+  `propel box snapshot` of that box turns it on again, and so does `propel box reset`.
+- **`--json`** prints `{name, box, server, path, files, bytes, saved_at, stopped, warnings}`.
+- **Room:** as with [`cp`](#copying-files), it waits, packed, in the server's `/tmp`. Beside the main
+  world it takes up to 4,000 files. If there are more, the folders with the most are left out.
+- It needs `debug_exec`, as `cp` does. Velocity has no world: copy its plugins with `cp`.
+
 ## Other commands
 
 - `propel box start …`: the server options of `run` (no `--exec`, no `COMMAND`); leaves the server
@@ -222,7 +264,8 @@ propel box start paper@1.21.4 --eula --name next --world ./world --file plugins/
 - `propel box cp SRC DEST`: see [Copying files](#copying-files).
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.
-- `propel box ls`: boxes (exited ones too), what else runs in the runtime and takes room (a session of
+- `propel box snapshot BOX [--name NAME] [--stop]`: see [Saving a server](#saving-a-server).
+- `propel box ls`: boxes (exited ones too), saved servers, what else runs in the runtime and takes room (a session of
   `propel dev`, say), and cached snapshots, with the disk each takes and
   whether it is `ready`, `in use`, `not here` (built for the other backend or by a newer Propel,
   or the host's fingerprint isn't known yet; it may come back) or `unusable` (it can't be
@@ -232,7 +275,7 @@ propel box start paper@1.21.4 --eula --name next --world ./world --file plugins/
   each server), then sweeps server images and uploads nothing uses, however recent (not while
   the runtime's store stays busy, nor when the sweep would take another tool's snapshot; a box
   starting meanwhile uploads again what it lost); `propel box prune NAME…` just those, without
-  the sweep.
+  the sweep. Only that removes a saved server, and it asks first (`-y`: don't).
 - `propel box --doctor [--json]`: the checks `propel doctor` shows for Propel Box.
 
 ## Development

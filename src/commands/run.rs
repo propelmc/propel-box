@@ -46,6 +46,11 @@
 //! otherwise, gVisor included: its servers have the host's clock). A flag and no recipe field: a
 //! recipe says what is in the snapshot, not how it is restored.
 //!
+//! **A saved server** (`--from NAME`, [`crate::saved`]) is a recipe with a shorter name. It has the
+//! plugins that were in the box, so what the command line or the project brings of the same name
+//! replaces them. Every start keeps its recipe for a later `propel box snapshot`
+//! ([`crate::saved::Store::keep_recipe`]).
+//!
 //! **Work:** each `--exec` in order (`POST …/exec`; its answer goes to stdout, with `--expect` the
 //! line that matched; with a `COMMAND`, whose stdout may be read by a program, only the latter), then
 //! the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
@@ -78,7 +83,7 @@
 //! timed out; 11 the server didn't build, boot or restore; 12 a plugin failed; 13 the runtime is
 //! unavailable or full; 14 a configuration, argument or EULA problem; 130/143 stopped.
 
-use super::{Out, cache, instance_json, is_box};
+use super::{Out, cache, instance_json, is_box, snapshot};
 use crate::api::{self, CreateInstanceRequest, ExecRequest, Instance, Snapshot, strip_ansi};
 use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
 use crate::client::{Client, RESOLVE, Removal};
@@ -86,6 +91,7 @@ use crate::ctx::Env;
 use crate::error::{Error, Result, code, exit};
 use crate::project::{self, Project};
 use crate::recipe::{self, Built, Layers, Spec};
+use crate::saved::{Saved, Store};
 use crate::ui::{self, Ui};
 use crate::{engine, inputs, logscan, plugins, signals, units};
 use clap::ArgMatches;
@@ -101,6 +107,8 @@ const TAIL: usize = 15;
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub layers: Layers,
+    /// The saved server whose recipe those have (`--from`).
+    pub from: Option<Saved>,
     /// Whose recipe and plugin those have.
     pub project: Option<Project>,
     pub meta: Option<Value>,
@@ -135,7 +143,7 @@ impl Plan {
                 Some(parts.fold(ctx.dir.clone(), |dir, c| dir.join(c)))
             }
             // Told nothing, it is the project here.
-            None if spec.is_none() && s.recipe.is_none() => {
+            None if spec.is_none() && s.recipe.is_none() && s.from.is_none() => {
                 if !ctx.dir.join(recipe::RECIPE).is_file() {
                     return Err(nothing_named(&ctx.dir, ctx.os));
                 }
@@ -172,10 +180,27 @@ impl Plan {
             (_, true) => Some(false),
             _ => None,
         };
+        let mut recipe = s.recipe.clone();
+        let mut own = Vec::new();
+        let from = match &s.from {
+            Some(name) => {
+                let store = Store::of(ctx)?;
+                let from = store.get(name)?;
+                recipe = Some(store.recipe(name));
+                // It has the plugins that were in the box: what is brought now is meant instead.
+                let jars = s
+                    .plugins
+                    .iter()
+                    .filter_map(|p| recipe::jars(Path::new(p), "", None).ok());
+                own.extend(jars.flatten().filter_map(|(jar, _)| plugins::name(&jar)));
+                Some(from)
+            }
+            None => None,
+        };
         let mut layers = Layers {
             spec,
-            recipe: s.recipe.clone(),
-            own: None,
+            recipe,
+            own,
             own_published: Vec::new(),
             eula: s.eula,
             plugins: s.plugins.clone(),
@@ -190,6 +215,7 @@ impl Plan {
         let project = dir.map(|d| project::find(&d, &mut layers, ctx.os)).transpose()?;
         Ok(Plan {
             layers,
+            from,
             project,
             meta,
             name: s.name.clone(),
@@ -260,6 +286,10 @@ impl<'c> Session<'c> {
     /// Recipe → runtime → uploads → snapshot → server → plugin check.
     fn up(&mut self, ui: &mut Ui) -> Result<()> {
         let ctx = self.out.ctx;
+        if let Some(s) = &self.plan.from {
+            ui.info("From", &format!("{} ({})", s.name, snapshot::about(s)));
+            self.summary["from"] = json!(s);
+        }
         if let Some(p) = &self.plan.project {
             p.show(ui);
             self.summary["project"] = p.json();
@@ -274,10 +304,14 @@ impl<'c> Session<'c> {
         self.summary["server"] = json!({ "label": built.label, "type": built.software });
         self.client = Some(self.out.connect(ui)?);
         let built = self.without_published(built, ui)?;
-        for p in &built.left_out {
-            ui.status(&format!(
-                "{p} in the recipe is this project's own plugin: left out, as it is there already"
-            ));
+        let place = self.plan.from.as_ref().map_or("the recipe", |s| &s.name);
+        let own = self.plan.project.as_ref().and_then(Project::plugin);
+        for (p, name) in &built.left_out {
+            ui.status(&if own == Some(name) {
+                format!("{p} in {place} is left out: this project's own build of it takes its place")
+            } else {
+                format!("{p} in {place} is left out: --plugin has another {name}")
+            });
         }
         if self.out.verbose > 0 {
             for l in built.toml.lines() {
@@ -304,6 +338,9 @@ impl<'c> Session<'c> {
             ui.status("Building again, now with a player joining, so that your first join is quick");
         }
         let mut build = self.build_uploaded(ui)?;
+        if let (Ok(store), Some(b)) = (Store::of(ctx), &self.built) {
+            store.keep_recipe(&b.name, &b.kept);
+        }
         let mut inst = self.spawn(ui);
         if inst.as_ref().is_err_and(snapshot_gone) {
             // Another run removed it between our build and our spawn: once more, uploads too (a
@@ -370,9 +407,7 @@ impl<'c> Session<'c> {
     /// plugin says nothing: it may be from before the recipe had the plugin that it lacks. If the
     /// runtime can't say, the build does.
     fn without_published(&mut self, built: Built, ui: &mut Ui) -> Result<Built> {
-        let Some(own) = &self.plan.layers.own else {
-            return Ok(built);
-        };
+        let own = &self.plan.layers.own;
         if built.published.is_empty() || !self.client().has(RESOLVE)? || self.has_snapshot(&built.name) {
             return Ok(built);
         }
@@ -383,9 +418,15 @@ impl<'c> Session<'c> {
             lock: built.lock.as_deref(),
         });
         sp.finish();
-        let is_own = |jar: Vec<u8>| matches!(plugins::describe_in(std::io::Cursor::new(jar)), Ok(Some(d)) if d.name == *own);
+        let name = |jar: Vec<u8>| {
+            plugins::describe_in(std::io::Cursor::new(jar))
+                .ok()
+                .flatten()
+                .map(|d| d.name)
+        };
         let of = built.published.iter().zip(jars.unwrap_or_default());
-        let found: Vec<Value> = of.filter_map(|(p, jar)| is_own(jar).then(|| p.clone())).collect();
+        let of = of.filter_map(|(p, jar)| Some((p.clone(), name(jar)?)));
+        let found: Vec<(Value, String)> = of.filter(|(_, n)| own.contains(n)).collect();
         if found.is_empty() {
             return Ok(built);
         }
