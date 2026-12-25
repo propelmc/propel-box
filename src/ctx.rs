@@ -249,6 +249,8 @@ pub struct Ctx {
     /// Where people read: progress, headers, errors.
     pub stderr: Sink,
     pub stdin_tty: bool,
+    /// Waits for a line on stdin: the answer to a question. `None`: there is none.
+    pub answer: fn() -> Option<String>,
     pub stdout_tty: bool,
     pub stderr_tty: bool,
     pub os: Os,
@@ -279,6 +281,11 @@ impl Ctx {
             stdout,
             stderr,
             stdin_tty: std::io::stdin().is_terminal(),
+            answer: || {
+                let mut line = String::new();
+                let read = std::io::stdin().read_line(&mut line);
+                read.is_ok_and(|n| n > 0).then_some(line)
+            },
             stdout_tty: std::io::stdout().is_terminal(),
             stderr_tty: std::io::stderr().is_terminal(),
             os: Os::current(),

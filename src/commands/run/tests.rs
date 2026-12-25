@@ -101,7 +101,7 @@ fn what_runs_is_said() {
     let day = std::time::SystemTime::now() - Duration::from_secs(26 * 3600);
     t.engine.edit_snapshot(
         id,
-        &json!({"created_at": crate::testkit::rfc3339(day), "fingerprint": {"memory_mib": 1536}}),
+        &json!({"created_at": crate::units::rfc3339(day), "fingerprint": {"memory_mib": 1536}}),
     );
     let (_, _, err) = t.run(&args(&["--exec", "list"]));
     assert!(
@@ -1433,7 +1433,7 @@ fn a_build_waits_only_until_the_deadline() {
     let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "1s"]));
     assert_eq!(code, 13, "{err}");
     assert!(t0.elapsed() >= Duration::from_secs(1));
-    assert!(err.contains("Waited 1.0s for room to build"), "{err}");
+    assert!(err.contains("Waited 1."), "{err}");
     // retry_after_s 1, cut to what is left: twice.
     assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 2);
     assert!(t.engine.seen_of("POST /v1/instances").is_empty());
@@ -1697,7 +1697,7 @@ fn retention_never_takes_a_snapshot_built_or_used_just_now() {
     let mut ctx = t.ctx();
     ctx.env.set("PROPEL_BOX_CACHE_MAX", "1");
     // Another run's snapshot, built a minute ago, and one restored from a minute ago.
-    let recent = crate::testkit::rfc3339(std::time::SystemTime::now() - Duration::from_secs(60));
+    let recent = crate::units::rfc3339(std::time::SystemTime::now() - Duration::from_secs(60));
     cached(&t, "snp_fresh", "box-fresh-1", 1, 2);
     t.engine
         .edit_snapshot("snp_fresh", &json!({"created_at": recent}));

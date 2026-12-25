@@ -33,6 +33,7 @@
 
 use crate::api::{SHELL_ARG, SHELL_CAPTURE, SHELL_LINE, strip_ansi};
 use crate::ctx::{Cmd, Ctx, Env, Os, Output, Runner};
+use crate::units::{civil, rfc3339};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -512,40 +513,7 @@ fn merge(v: &mut Value, patch: &Value) {
     }
 }
 
-/// `t`'s civil UTC time: `(year, month, day, weekday (0 Sunday), seconds of the day)`.
-fn civil(t: std::time::SystemTime) -> (i64, i64, i64, i64, i64) {
-    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-    let days = secs.div_euclid(86_400);
-    // Civil from days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, day, (days + 4).rem_euclid(7), secs.rem_euclid(86_400))
-}
-
-/// `t` as the engine writes a time: RFC 3339 UTC with nanoseconds.
-pub fn rfc3339(t: std::time::SystemTime) -> String {
-    let (y, m, day, _, sod) = civil(t);
-    let nanos = t
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    format!(
-        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
-        sod / 3600,
-        sod % 3600 / 60,
-        sod % 60,
-    )
-}
-
-/// The time an [`rfc3339`] string (or any the engine writes) names.
+/// The time that a string of [`rfc3339`] (or any the engine writes) names.
 pub fn parse_rfc3339(s: &str) -> Option<std::time::SystemTime> {
     let n = u64::try_from(crate::commands::cache::nanos(s)?).ok()?;
     Some(std::time::UNIX_EPOCH + Duration::from_nanos(n))
@@ -579,13 +547,15 @@ pub fn http_date(t: std::time::SystemTime) -> String {
 }
 
 fn snapshot(id: &str, name: &str, kind: &str, version: &str) -> Value {
+    // As the engine says that there is none.
+    let build = if kind == "fabric" { 0 } else { 100 };
     json!({
         "id": id, "name": name, "state": "ready", "eligible": true, "cached": false,
         "created_at": "2026-12-01T10:00:00Z", "expires_at": "2099-01-01T00:00:00Z",
         "max_age_s": 86400, "bytes": (2u64 << 30) + (1 << 30), "hot_state": "present",
         "artifacts": {"vmstate": {"bytes": 0},
                       "mem": {"bytes": 2u64 << 30, "tiers": {"disk": {"bytes": 1u64 << 30}}}},
-        "guest": {"server": {"type": kind, "version": version, "build": 100}},
+        "guest": {"server": {"type": kind, "version": version, "build": build}},
         "fingerprint": {"memory_mib": 2048, "vcpus": 4},
         "stats": {"boot_to_ready_ms": 2000.0},
     })
@@ -1091,6 +1061,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
         .unwrap_or("paper")
         .to_owned();
     let (kind, version) = ty.split_once('@').unwrap_or((&ty, ""));
+    let own_jar = recipe
+        .get("server")
+        .is_some_and(|s| s.get("jar").or(s.get("url")).is_some());
     let ports: Vec<u16> = recipe
         .get("network")
         .and_then(|n| n.get("ports")?.as_array())
@@ -1117,6 +1090,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
         let id = format!("snp_{:016x}", s.next);
         let mut v = snapshot(&id, &name, kind, version.split(['#', '+']).next().unwrap_or(""));
         v["created_at"] = json!(rfc3339(s.now()));
+        if own_jar {
+            v["guest"]["server"]["build"] = json!(0);
+        }
         s.snapshots.push(v.clone());
         s.refs.insert(id.clone(), digests);
         s.ports.insert(id.clone(), ports);
@@ -1336,7 +1312,7 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
 }
 
 /// The command a shell-shaped `exec` runs: here, in the instance's stand-in for the guest
-/// ([`FakeEngine::server_dir`]), with `/tmp/…` arguments moved into its own.
+/// ([`FakeEngine::server_dir`]), with `/tmp/…` and `/run/…` arguments moved into its own.
 fn shell_command(
     s: &mut State,
     id: &str,
@@ -1368,9 +1344,12 @@ fn shell_command(
     }
     let guest = guest_dir(&s.guests, inst["id"].as_str().unwrap_or(""));
     let mut c = std::process::Command::new(argv[0]);
-    c.args(argv[1..].iter().map(|a| match a.strip_prefix("/tmp/") {
-        Some(rest) => guest.join("tmp").join(rest).display().to_string(),
-        None => (*a).to_owned(),
+    c.args(argv[1..].iter().map(|a| {
+        if a.starts_with("/tmp/") || a.starts_with("/run/") {
+            format!("{}{a}", guest.display())
+        } else {
+            (*a).to_owned()
+        }
     }));
     c.current_dir(guest.join("server"))
         .stdin(std::process::Stdio::null());
@@ -1406,10 +1385,11 @@ fn run_shell(mut c: std::process::Command) -> Reply {
     )
 }
 
-/// The stand-in for instance `id`'s guest under `guests`: `server/` and `tmp/`, made when missing.
+/// The stand-in for instance `id`'s guest under `guests`: `server/`, `tmp/` and `run/`, made when
+/// missing.
 fn guest_dir(guests: &std::path::Path, id: &str) -> PathBuf {
     let d = guests.join(id);
-    for sub in ["server", "tmp"] {
+    for sub in ["server", "tmp", "run"] {
         std::fs::create_dir_all(d.join(sub)).expect("guest directory");
     }
     d
@@ -1553,12 +1533,17 @@ impl TestEnv {
     pub fn ctx(&self) -> Ctx {
         let signal: &'static AtomicI32 = Box::leak(Box::new(AtomicI32::new(0)));
         Ctx {
-            env: Env::from_pairs([("PROPEL_ENGINE", "/opt/propel/bin/propel-engine"), ("PATH", "")]),
+            env: Env::from_pairs([
+                ("PROPEL_ENGINE", "/opt/propel/bin/propel-engine".to_owned()),
+                ("PROPEL_HOME", self.path("home").display().to_string()),
+                ("PATH", String::new()),
+            ]),
             dir: self.dir.path().join("work"),
             stdout: self.out.clone(),
             stderr: self.err.clone(),
             stdout_tty: false,
             stdin_tty: false,
+            answer: || None,
             stderr_tty: false,
             os: Os::Linux,
             runner: self.runner.clone(),

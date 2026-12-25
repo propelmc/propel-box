@@ -23,6 +23,7 @@ pub mod logscan;
 pub mod plugins;
 pub mod project;
 pub mod recipe;
+pub mod saved;
 pub mod signals;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
@@ -143,6 +144,7 @@ pub fn run(args: Vec<String>, ctx: &Ctx) -> u8 {
             Some(Command::Logs(a)) => commands::manage::logs(&out, a),
             Some(Command::Stop(a)) => commands::manage::stop(&out, a),
             Some(Command::Cp(a)) => commands::cp::cp(&out, a),
+            Some(Command::Snapshot(a)) => commands::snapshot::snapshot(&out, a),
             Some(Command::Ls) => commands::cache::ls(&out),
             Some(Command::Prune(a)) => commands::cache::prune(&out, a),
         }
@@ -170,7 +172,10 @@ fn renamed(e: &clap::Error) -> Option<Error> {
 fn report(out: &Out<'_>, e: &Error) -> u8 {
     let e = engine::remedy(e.clone(), out.ctx.os);
     if e.code == error::code::CANCELLED && !out.json {
-        out.ui().cancelled();
+        let mut ui = out.ui();
+        ui.cancelled();
+        // What it means for a box, if that is known.
+        e.detail.iter().chain(&e.hint).for_each(|l| ui.detail(l));
     } else {
         ui::print_error(&out.ctx.stderr, out.ctx.style(), out.json, &e);
     }

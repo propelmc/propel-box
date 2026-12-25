@@ -23,6 +23,10 @@
 //! refused before it starts. (On gVisor only `/tmp` has a limit: the server directory is an overlay
 //! in the machine's memory there, which `run_mib` doesn't cap and `df` says is endless.)
 //!
+//! **Out of the box** it may wait in `/run` all the same, if anything goes wrong in `/tmp`, which may
+//! be full of something else ([`Guest::packed`]). Only if it fits there with room to spare, also in the
+//! box's memory, where both are: a kernel that runs out of it ends the server, and with it the box.
+//!
 //! **The folder always goes again** ([`Stage`]), also after an error or a stop signal. The runtime
 //! doesn't end a script whose client left, so each one that may take long first says there which
 //! process group it is, and [`CLEAN`] ends that. It moves the folder away before: a
@@ -76,9 +80,9 @@ const _: () = assert!(PIECE.is_multiple_of(3) && PIECE / 3 * 4 < SHELL_ARG);
 const _: () = assert!(PIECE / 3 * 4 * PIECES < SHELL_LINE - (64 << 10));
 
 /// How long a step in the box may take.
-const STEP: Duration = Duration::from_secs(60);
+pub(super) const STEP: Duration = Duration::from_secs(60);
 /// How long packing or unpacking there may take.
-const WORK: Duration = Duration::from_secs(15 * 60);
+pub(super) const WORK: Duration = Duration::from_secs(15 * 60);
 
 /// What each argument is: `dir`, `file`, `other` or `none`, a line each.
 const KINDS: &str = r#"for p; do
@@ -90,9 +94,10 @@ const KINDS: &str = r#"for p; do
 done"#;
 
 /// Makes the stage's folder $1; then the free space there and in the server directory, as `df` says
-/// it: a line each, empty if it doesn't.
+/// it, and the free memory: a line each, empty if it isn't known.
 const OPEN: &str = r#"mkdir -m 700 -- "$1" || exit
-for d in "$1" .; do printf '%s\n' "$(df -Pk "$d" | tail -n 1)"; done"#;
+for d in "$1" .; do printf '%s\n' "$(df -Pk "$d" | tail -n 1)"; done
+grep MemAvailable: /proc/meminfo 2>/dev/null || echo"#;
 
 /// A script that works on the archive for a while. $d is the stage's folder, its first argument
 /// ($1 is the one after that); until it ends, `$d/group` names its process group, which the runtime
@@ -105,6 +110,7 @@ macro_rules! on_archive {
         )
     };
 }
+pub(super) use on_archive;
 
 /// Appends the base64 pieces after $1 to the archive in the stage's folder $1.
 const APPEND: &str = r#"d=$1; shift
@@ -137,15 +143,18 @@ exit $s' sh < "$d/names" && mkdir -p -- "$to" && xargs -0 sh -c 'for p; do
 done' sh < "$d/names""#
 );
 
-/// Packs the file $1; the archive's size, and `x` if its owner may execute it.
+/// Packs the file $2; the archive's size, and `x` if its owner may execute it. With an $1 it says only
+/// how large the archive is, as all scripts for [`Guest::packed`] do.
 const TAKE_FILE: &str = on_archive!(
-    r#"gzip -c < "$1" > "$d/archive" && wc -c < "$d/archive" || exit
+    r#"if [ "$1" ]; then gzip -c < "$2" | wc -c; exit; fi; shift
+gzip -c < "$1" > "$d/archive" && wc -c < "$d/archive" || exit
 case $(ls -ldL "$1") in -??[xs]*) echo x; esac"#
 );
 
-/// Packs what is in the folder $1; the archive's size. Exits 1 when files changed meanwhile.
+/// Packs what is in the folder $2; the archive's size. Exits 1 when files changed meanwhile.
 const TAKE_DIR: &str = on_archive!(
-    r#"cd -- "$1" || exit 2
+    r#"cd -- "$2" || exit 2
+if [ "$1" ]; then tar -c -z -f - . | wc -c; exit; fi
 tar -c -z -f "$d/archive" .
 s=$?
 [ "$s" -le 1 ] || exit "$s"
@@ -188,6 +197,7 @@ pub fn cp(out: &Out<'_>, a: &CpArgs) -> Result<u8> {
         client: &client,
         id: &inst.id,
         name: inst.handle(),
+        job: "Copying",
         spinner: ui.spin_only(&format!("Copying {way} {}", inst.handle())),
     };
     let copied = match &job {
@@ -418,11 +428,41 @@ fn arg(path: &str) -> String {
     format!("./{path}")
 }
 
+/// Where an archive may wait in the box.
+#[derive(Clone, Copy)]
+pub(super) struct Room {
+    pub(super) place: &'static str,
+    /// Whether to look first if it fits.
+    pub(super) measure: bool,
+}
+
+const TMP: Room = Room {
+    place: "/tmp",
+    measure: false,
+};
+/// The same after a look whether it fits.
+pub(super) const TMP_MEASURED: Room = Room {
+    place: "/tmp",
+    measure: true,
+};
+pub(super) const RUN: Room = Room {
+    place: "/run",
+    measure: true,
+};
+
+/// An archive that waits in the box.
+pub(super) struct Packed<'g, 'a> {
+    pub(super) stage: Stage<'g, 'a>,
+    pub(super) len: u64,
+    /// What the script said else.
+    pub(super) said: ShellExecResponse,
+}
+
 /// A scratch file here, gone when dropped. Only this user can read it.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(ctx: &Ctx) -> Result<(Scratch, std::fs::File)> {
+    pub(super) fn new(ctx: &Ctx) -> Result<(Scratch, std::fs::File)> {
         let path = ctx.temp.join(format!("propel-box-cp-{}", tree::unique()));
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create_new(true);
@@ -459,17 +499,19 @@ impl<W: Write> Write for UntilStopped<'_, W> {
 }
 
 /// The box, as its shell sees it.
-struct Guest<'a> {
-    ctx: &'a Ctx,
-    client: &'a Client<'a>,
-    id: &'a str,
-    name: &'a str,
-    spinner: Spinner,
+pub(super) struct Guest<'a> {
+    pub(super) ctx: &'a Ctx,
+    pub(super) client: &'a Client<'a>,
+    pub(super) id: &'a str,
+    pub(super) name: &'a str,
+    /// What it is asked for, for messages: `Copying`.
+    pub(super) job: &'static str,
+    pub(super) spinner: Spinner,
 }
 
 impl Guest<'_> {
     /// Runs `script` with `args`; `what` it does, for messages (`couldn't <what>`).
-    fn run(
+    pub(super) fn run(
         &self,
         what: &str,
         script: &str,
@@ -487,7 +529,10 @@ impl Guest<'_> {
             .map_err(|e| match e.code.as_str() {
                 code::ENV_UNSUPPORTED => Error::new(
                     code::ENV_UNSUPPORTED,
-                    "Copying needs a box with debug_exec, and this one was built with 'debug_exec = false'",
+                    format!(
+                        "{} needs a box with debug_exec, and this one was built with 'debug_exec = false'",
+                        self.job
+                    ),
                 )
                 .with_hint("Take that out of [snapshot] in its recipe, and start the box again"),
                 code::TIMEOUT => Error::new(
@@ -502,7 +547,7 @@ impl Guest<'_> {
     }
 
     /// [`Guest::run`], and its output once it exited 0.
-    fn done(
+    pub(super) fn done(
         &self,
         what: &str,
         script: &str,
@@ -585,7 +630,8 @@ impl Guest<'_> {
         let what = format!("put the files at {}", self.at(&to));
         let (parent, last) = to.rsplit_once('/').unwrap_or(("", &to));
         let beside = arg(&join(parent, &format!(".propel-box-cp-{}", tree::unique())));
-        let stage = Stage::new(self, Some(beside.clone()));
+        let mut stage = Stage::at(self, TMP.place);
+        stage.beside = Some(beside.clone());
         stage.open()?.room(len, sum)?;
         self.send(&stage, f, len)?;
         let dir = stage.dir.clone();
@@ -678,30 +724,19 @@ impl Guest<'_> {
         let (scratch, f) = Scratch::new(self.ctx)?;
         let mut warnings = Vec::new();
         let exec = {
-            let stage = Stage::new(self, None);
-            stage.open()?;
             let script = match source {
                 Source::File => TAKE_FILE,
                 _ => TAKE_DIR,
             };
-            let what = format!("pack {there}");
-            let r = self.run(&what, script, [stage.dir.clone(), arg(&src.path)], WORK)?;
-            let mut said = r.stdout.split_whitespace();
-            let len = said.next().and_then(|n| n.parse::<u64>().ok());
-            let len = match (r.status, len) {
-                (0, Some(len)) => len,
-                (1, Some(len)) if source != Source::File => {
-                    warnings.push(
-                        "Some files changed while they were copied; for a world, run \"save-all flush\" first"
-                            .to_owned(),
-                    );
-                    len
-                }
-                (0, None) => return Err(broke_off()),
-                _ => return Err(failed(&what, &r)),
-            };
-            self.receive(&stage, f, len)?;
-            said.next() == Some("x")
+            let packed = self.packed(&format!("pack {there}"), script, &[arg(&src.path)], &[TMP, RUN])?;
+            if packed.said.status == 1 {
+                warnings.push(
+                    "Some files changed while they were copied; for a world, run \"save-all flush\" first"
+                        .to_owned(),
+                );
+            }
+            self.receive(&packed.stage, f, packed.len)?;
+            packed.said.stdout.split_whitespace().nth(1) == Some("x")
         };
         self.ctx.check_stopped()?;
 
@@ -726,8 +761,56 @@ impl Guest<'_> {
         })
     }
 
+    /// Packs with `script` in the first of `rooms` where that works. After any failure the next one is
+    /// tried: what is wrong with a place is seldom said as it is. `script`: an [`on_archive`] that gets
+    /// what is to measure, then `args`, and exits 1 when files changed meanwhile.
+    pub(super) fn packed(
+        &self,
+        what: &str,
+        script: &str,
+        args: &[String],
+        rooms: &[Room],
+    ) -> Result<Packed<'_, '_>> {
+        let mut before: Option<Error> = None;
+        for room in rooms {
+            let mut e = match self.packed_in(what, script, args, *room) {
+                Ok(p) => return Ok(p),
+                Err(e) => e,
+            };
+            self.ctx.check_stopped()?;
+            if let Some(b) = before.filter(|b| *b != e) {
+                let lines = std::iter::once(b.message).chain(b.detail);
+                e.detail.extend(lines);
+            }
+            before = Some(e);
+        }
+        Err(before.unwrap_or_else(broke_off))
+    }
+
+    fn packed_in(&self, what: &str, script: &str, args: &[String], room: Room) -> Result<Packed<'_, '_>> {
+        let stage = Stage::at(self, room.place);
+        let free = stage.open()?;
+        let args = |measure: &str| {
+            let own = [stage.dir.clone(), measure.to_owned()];
+            own.into_iter().chain(args.iter().cloned())
+        };
+        if room.measure {
+            let need = self.done(what, script, args("measure"), WORK)?;
+            let need: u64 = need.trim().parse().map_err(|_| broke_off())?;
+            free.archive(need, room, self.name)?;
+        }
+        let said = self.run(what, script, args(""), WORK)?;
+        let len = said.stdout.split_whitespace().next();
+        let len = match (said.status, len.and_then(|n| n.parse::<u64>().ok())) {
+            (0 | 1, Some(len)) => len,
+            (0, None) => return Err(broke_off()),
+            _ => return Err(failed(what, &said)),
+        };
+        Ok(Packed { stage, len, said })
+    }
+
     /// Writes the stage's archive, `len` bytes long, to `f`.
-    fn receive(&self, stage: &Stage<'_, '_>, mut f: std::fs::File, len: u64) -> Result<()> {
+    pub(super) fn receive(&self, stage: &Stage<'_, '_>, mut f: std::fs::File, len: u64) -> Result<()> {
         if len > tree::MAX_UNPACKED {
             return Err(broke_off());
         }
@@ -751,12 +834,12 @@ impl Guest<'_> {
 }
 
 /// The box answered something other than what its script prints.
-fn broke_off() -> Error {
+pub(super) fn broke_off() -> Error {
     Error::internal("The box's answer isn't what was asked for; try again")
 }
 
 /// The script that should `what` exited with an error: the last lines it said, and what helps.
-fn failed(what: &str, r: &ShellExecResponse) -> Error {
+pub(super) fn failed(what: &str, r: &ShellExecResponse) -> Error {
     let mut e = Error::invalid(format!("The box couldn't {what}"));
     let said: Vec<String> = r
         .stderr
@@ -776,20 +859,21 @@ fn failed(what: &str, r: &ShellExecResponse) -> Error {
 const MORE_ROOM: &str = "Copy less at once, or give the box more: tmp_mib (what is copied, packed; \
                          default 256) and run_mib (what its server writes; default 768) under [vm] in its recipe";
 
-/// The folder in the guest's `/tmp` that an archive waits in; removed when dropped, whatever
-/// happened, with what was unpacked beside its place.
-struct Stage<'g, 'a> {
+/// The folder in the guest (in `/tmp`, but for [`Stage::at`]) that an archive waits in; removed when
+/// dropped, whatever happened, with what was unpacked beside its place.
+pub(super) struct Stage<'g, 'a> {
     guest: &'g Guest<'a>,
-    dir: String,
+    pub(super) dir: String,
     beside: Option<String>,
 }
 
 impl<'g, 'a> Stage<'g, 'a> {
-    fn new(guest: &'g Guest<'a>, beside: Option<String>) -> Stage<'g, 'a> {
+    /// One in the guest's folder `place`.
+    fn at(guest: &'g Guest<'a>, place: &str) -> Stage<'g, 'a> {
         Stage {
             guest,
-            dir: format!("/tmp/propel-box-cp-{}", tree::unique()),
-            beside,
+            dir: format!("{place}/propel-box-cp-{}", tree::unique()),
+            beside: None,
         }
     }
 
@@ -798,32 +882,63 @@ impl<'g, 'a> Stage<'g, 'a> {
         let said = self
             .guest
             .done("make a temporary folder", OPEN, [self.dir.clone()], STEP)?;
-        let mut free = said.lines().map(|l| {
-            let kib = l.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+        let kib = |l: &str, n: usize| {
+            let kib = l.split_whitespace().nth(n)?.parse::<u64>().ok()?;
             kib.checked_mul(1024)
-        });
+        };
+        let memory = said.lines().nth(2).and_then(|l| kib(l, 1));
+        let mut free = said.lines().map(|l| kib(l, 3));
         Ok(Free {
-            tmp: free.next().flatten(),
+            place: free.next().flatten(),
             server: free.next().flatten(),
+            memory,
         })
     }
 }
 
-/// The bytes free in a box, where its `df` says it.
+/// The bytes free in a box, where it says that.
 struct Free {
-    /// In `/tmp`.
-    tmp: Option<u64>,
+    /// Where the archive waits.
+    place: Option<u64>,
     /// In the server directory.
     server: Option<u64>,
+    memory: Option<u64>,
 }
 
+/// The most that has to stay free beside an archive.
+const SPARE: u64 = 64 << 20;
+
 impl Free {
+    /// Refuses an archive of `need` bytes that doesn't fit into `room` of the box `name`: it may have
+    /// grown until it is packed, and the server in the box goes on needing its memory, and `/run`.
+    fn archive(&self, need: u64, room: Room, name: &str) -> Result<()> {
+        let grown = need.saturating_add(need / 8);
+        let spared = grown.saturating_add(need.min(SPARE));
+        let in_place = if room.place == RUN.place { spared } else { grown };
+        for (least, free, at) in [
+            (in_place, self.place, format!("in its {}", room.place)),
+            (spared, self.memory, "in its memory".to_owned()),
+        ] {
+            if let Some(free) = free
+                && least > free
+            {
+                return Err(Error::invalid(format!(
+                    "Packing the files needs {}, and {name} has only {} left {at}",
+                    units::human_bytes(least),
+                    units::human_bytes(free)
+                ))
+                .with_hint(MORE_ROOM));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses an archive of `len` bytes holding `sum` that doesn't fit.
     fn room(&self, len: u64, sum: Sum) -> Result<()> {
         // Each file takes whole pages.
         let unpacked = sum.bytes.saturating_add(sum.files.saturating_mul(4096));
         for (need, free, at) in [
-            (len, self.tmp, "in its /tmp"),
+            (len, self.place, "in its /tmp"),
             (unpacked, self.server, "for what its server writes"),
         ] {
             if let Some(free) = free
@@ -844,9 +959,8 @@ impl Free {
 impl Drop for Stage<'_, '_> {
     fn drop(&mut self) {
         // After a stop signal too, which would cut an ordinary request short.
-        self.guest.client.calm();
         let args = std::iter::once(self.dir.clone()).chain(self.beside.clone());
-        let _ = self.guest.run("clean up", CLEAN, args, STEP);
+        let _ = (self.guest.client).calmly(|| self.guest.run("clean up", CLEAN, args, STEP));
     }
 }
 

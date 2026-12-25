@@ -1,10 +1,11 @@
-//! Stopping cleanly: `SIGINT` and `SIGTERM` (on Windows Ctrl-C, Ctrl-Break and a console close)
-//! only set [`SIGNAL`]; every blocking wait looks at it ([`crate::ctx::Ctx::stopped`]) every
-//! `Ctx::poll` and unwinds through the normal error path, so the instance is killed and a
-//! `--no-cache` snapshot removed before the process exits (exit 130 or 143). Windows ends a
-//! process whose console closes once its handler returns, so that handler waits (at most the
-//! 5 s Windows allows) until `main` says it is [`finished`]. Cleanup itself ignores further
-//! signals, and none of its requests may stay silent longer than 30 s (`client::CALM_IDLE`).
+//! Stopping cleanly: `SIGINT`, `SIGTERM` and `SIGHUP` (a closed terminal or a lost SSH connection, which
+//! counts as `SIGTERM`; on Windows Ctrl-C, Ctrl-Break and a console close) only set [`SIGNAL`]; every
+//! blocking wait looks at it ([`crate::ctx::Ctx::stopped`]) every `Ctx::poll` and unwinds through the
+//! normal error path, so the instance is killed and a `--no-cache` snapshot removed before the process
+//! exits (exit 130 or 143). Windows ends a process whose console closes once its handler returns, so that
+//! handler waits (at most the 5 s Windows allows) until `main` says it is [`finished`]. Cleanup itself
+//! ignores further signals, and none of its requests may stay silent longer than 30 s
+//! (`client::CALM_IDLE`).
 //!
 //! An HTTP request in flight is abandoned by closing its connection: the engine cancels a build
 //! or a spawn whose client went away (`docs/api-v1.md` "Client disconnect cancels"). A
@@ -30,13 +31,14 @@ pub const SIGTERM: i32 = 15;
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     // Only an atomic store: async-signal-safe.
+    let sig = if sig == libc::SIGHUP { SIGTERM } else { sig };
     SIGNAL.store(sig, Ordering::SeqCst);
 }
 
 /// Installs the handlers (once, from `main`).
 #[cfg(unix)]
 pub fn install() {
-    for sig in [libc::SIGINT, libc::SIGTERM] {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: `on_signal` only stores to an atomic; `sa` is fully initialized.
         #[allow(unsafe_code, reason = "sigaction is the only way to catch a signal")]
         unsafe {
@@ -44,7 +46,12 @@ pub fn install() {
             sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
             sa.sa_flags = libc::SA_RESTART;
-            libc::sigaction(sig, &sa, std::ptr::null_mut());
+            let mut was: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, &sa, &mut was);
+            // Under `nohup` it goes on.
+            if sig == libc::SIGHUP && was.sa_sigaction == libc::SIG_IGN {
+                libc::sigaction(sig, &was, std::ptr::null_mut());
+            }
         }
     }
 }
@@ -130,6 +137,14 @@ mod tests {
         #[allow(unsafe_code, reason = "raise(3) in a test")]
         unsafe {
             libc::raise(libc::SIGTERM);
+        }
+        assert_eq!(SIGNAL.load(Ordering::SeqCst), SIGTERM);
+        reset();
+        // A closed terminal, too.
+        // SAFETY: as above.
+        #[allow(unsafe_code, reason = "raise(3) in a test")]
+        unsafe {
+            libc::raise(libc::SIGHUP);
         }
         assert_eq!(SIGNAL.load(Ordering::SeqCst), SIGTERM);
         reset();

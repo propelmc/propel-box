@@ -161,8 +161,14 @@ pub struct GuestServer {
     #[serde(rename = "type")]
     pub kind: String,
     pub version: String,
+    /// The runtime says 0 where a server has none: Fabric, and a jar of one's own.
+    #[serde(deserialize_with = "some_build")]
     pub build: Option<u64>,
     pub loader: Option<String>,
+}
+
+fn some_build<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::<u64>::deserialize(d)?.filter(|b| *b > 0))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

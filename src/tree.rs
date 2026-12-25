@@ -60,6 +60,10 @@ pub struct Unpacked {
     pub sum: Sum,
     /// What it left out, and why.
     pub skipped: Vec<String>,
+    /// Whether that has a file that was fine in the box, and only this disk can't have it.
+    pub lost: bool,
+    /// The files that are executable there.
+    pub programs: Vec<PathBuf>,
 }
 
 /// 8 random hex digits, for a name that no other run uses (time and process id hashed: not secret,
@@ -163,11 +167,17 @@ fn not_plain(path: &Path) -> String {
     )
 }
 
-/// Every regular file under `root`, relative, sorted, without [`litter`]. Anything but files and
-/// directories is refused.
+/// [`all_files`] without [`litter`].
 pub fn files(root: &Path, refuse: Refuse<'_>) -> Result<Vec<PathBuf>> {
+    let mut all = all_files(root, refuse)?;
+    all.retain(|rel| !litter(rel));
+    Ok(all)
+}
+
+/// Every regular file under `root`, relative, sorted. Anything but files and directories is refused.
+pub fn all_files(root: &Path, refuse: Refuse<'_>) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    for rel in entries(root)?.into_iter().filter(|rel| !litter(rel)) {
+    for rel in entries(root)? {
         let full = root.join(&rel);
         let t = std::fs::symlink_metadata(&full)
             .map_err(|e| Error::io(full.display(), &e))?
@@ -389,11 +399,14 @@ fn broken(e: &std::io::Error, go_on: GoOn<'_>) -> Error {
     }
 }
 
+const LESS: &str = "Nothing was written; copy less at once";
+
 fn too_much(cap: u64) -> Error {
     Error::invalid(format!(
-        "The files take more than {} in all; copy less at once",
+        "The files take more than {} in all",
         crate::units::human_bytes(cap)
     ))
+    .with_hint(LESS)
 }
 
 /// Files being written, up to a cap.
@@ -511,6 +524,7 @@ fn stage(archive: &Path, root: &Path, go_on: GoOn<'_>, cap: u64) -> Result<Unpac
         go_on,
     };
     let mut skipped = Vec::new();
+    let (mut lost, mut programs) = (false, Vec::new());
     // The folders made: one that is there without being among them has a name like another's.
     let mut made = BTreeSet::new();
     let (mut count, mut names) = (0, 0);
@@ -529,7 +543,7 @@ fn stage(archive: &Path, root: &Path, go_on: GoOn<'_>, cap: u64) -> Result<Unpac
         count += 1;
         names += name.as_os_str().len() as u64;
         if count > MAX_ENTRIES || names > MAX_NAMES {
-            return Err(Error::invalid("These are too many files; copy less at once"));
+            return Err(Error::invalid("These are too many files").with_hint(LESS));
         }
         if name.components().all(|c| c == Component::CurDir) {
             continue; // "./", the folder itself
@@ -539,6 +553,7 @@ fn stage(archive: &Path, root: &Path, go_on: GoOn<'_>, cap: u64) -> Result<Unpac
             Err(Unsafe::Outside) => return Err(outside(&name)),
             Err(why @ Unsafe::Colon) => {
                 skipped.push(format!("{} (it {why})", shown(&name)));
+                lost = true;
                 continue;
             }
         };
@@ -568,6 +583,9 @@ fn stage(archive: &Path, root: &Path, go_on: GoOn<'_>, cap: u64) -> Result<Unpac
                     return Err(too_much(cap));
                 }
                 w.write(&to, &rel, &mut e, exec)?;
+                if exec {
+                    programs.push(rel);
+                }
             }
             tar::EntryType::Link => {
                 let of = e.link_name().map_err(bad)?.unwrap_or_default().into_owned();
@@ -592,7 +610,12 @@ fn stage(archive: &Path, root: &Path, go_on: GoOn<'_>, cap: u64) -> Result<Unpac
     // Past the tar's end: the checksum of all of it.
     left.set(u64::MAX);
     std::io::copy(&mut a.into_inner(), &mut std::io::sink()).map_err(bad)?;
-    Ok(Unpacked { sum: w.sum, skipped })
+    Ok(Unpacked {
+        sum: w.sum,
+        skipped,
+        lost,
+        programs,
+    })
 }
 
 /// Refuses what is in the way at `to`, where a directory (`dir`) or a file goes. What is above it
@@ -749,6 +772,7 @@ mod tests {
         let out = d.path().join("out");
         let u = unpack(&a, &out, &go_on).unwrap();
         assert_eq!(u.sum.files, 2);
+        assert!(!u.lost, "nobody could have them");
         assert_eq!(
             u.skipped,
             [
@@ -763,6 +787,13 @@ mod tests {
         assert_eq!(text(out.join("x")), "x");
         assert_eq!(text(out.join("to/y")), "y");
         assert!(!out.join("to").is_symlink());
+        // Only Windows can't have this one.
+        tgz(&a, &[("a:b", FILE, "", b"x")]);
+        let u = unpack(&a, &d.path().join("colon"), &go_on).unwrap();
+        assert_eq!(
+            (u.lost, u.skipped.len()),
+            (cfg!(windows), usize::from(cfg!(windows)))
+        );
     }
 
     #[test]

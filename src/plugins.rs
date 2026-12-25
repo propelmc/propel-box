@@ -99,9 +99,19 @@ pub fn describe_in(jar: impl Read + Seek) -> Result<Option<Descriptor>, Broken> 
     Ok(Some(is))
 }
 
-/// Whether `jar` is the plugin `name`.
-pub fn is(jar: &Path, name: &str) -> bool {
-    matches!(describe(jar), Ok(Some(d)) if d.name == name)
+/// What the plugin in `jar` is called, if it is one that can be read.
+pub fn name(jar: &Path) -> Option<String> {
+    describe(jar).ok().flatten().map(|d| d.name)
+}
+
+/// The `id` of the Fabric mod in `jar`, if it is one that can be read.
+pub fn mod_id(jar: &Path) -> Option<String> {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(jar).ok()?).ok()?;
+    let mut text = String::new();
+    let mut f = z.by_name("fabric.mod.json").ok()?.take(LIMIT);
+    f.read_to_string(&mut text).ok()?;
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    v["id"].as_str().map(str::to_owned)
 }
 
 /// Whether a descriptor is written as `{name: …}`, which [`keys`] can't read.

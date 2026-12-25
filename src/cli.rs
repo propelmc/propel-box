@@ -66,6 +66,23 @@ The server goes on running: before copying a world out, save it ('propel box exe
 \"save-all flush\" --expect \"Saved the game\"').
 It needs the recipe's debug_exec, which is on unless its [snapshot] says otherwise.";
 
+/// `snapshot --help`'s notes.
+pub const SNAPSHOT_NOTES: &str = "\
+Examples:
+  propel box snapshot lab --name network
+  propel box start --from network
+  propel run --from network --project -- npm test
+
+It is a folder in Propel's home with a propel.toml, the worlds, the plugins' jars and their data. It
+stays until 'propel box prune NAME', and the first start from it builds an ordinary snapshot.
+The box goes on running. Its worlds are saved first, but nothing makes a plugin write what it has
+only in memory: --stop does. It ends the server in the ordinary way, and with it the box.
+Not in it: players who are online, what a plugin keeps outside the server (a database elsewhere), and
+the logs. What else is left out, it says.
+It can hold secrets, such as a database's password in a plugin's configuration, and it has the data of
+everybody who played there. Look through it before you give it to anybody.
+It isn't a backup: it is on the same disk.";
+
 /// `prune --help`'s note.
 pub const PRUNE_NOTE: &str = "\
 Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not
@@ -125,9 +142,12 @@ pub enum Command {
     /// Copy a file or folder into a running box, or out of it
     #[command(after_help = CP_NOTES)]
     Cp(CpArgs),
-    /// List running boxes and cached box snapshots
+    /// Save a running box's worlds, plugins and their data, to start new servers from (--from)
+    #[command(after_help = SNAPSHOT_NOTES)]
+    Snapshot(SnapshotArgs),
+    /// List running boxes, saved servers and cached box snapshots
     Ls,
-    /// Remove cached box snapshots
+    /// Remove cached box snapshots, or a saved server
     #[command(after_help = PRUNE_NOTE)]
     Prune(PruneArgs),
 }
@@ -141,7 +161,10 @@ pub struct ServerArgs {
     /// A propel.toml (or its directory) to start from; a SERVER replaces its [server]
     #[arg(long, value_name = "PATH")]
     pub recipe: Option<PathBuf>,
-    /// The project in DIR (default: here): the server of its propel.toml with the plugin it built. Meant anyway in a folder with a propel.toml when neither SERVER nor --recipe is given
+    /// A server saved with 'propel box snapshot' to start from. A --plugin jar that it has too replaces that one (not one from Modrinth)
+    #[arg(long, value_name = "NAME", conflicts_with = "recipe")]
+    pub from: Option<String>,
+    /// The project in DIR (default: here): the server of its propel.toml with the plugin it built. Meant anyway in a folder with a propel.toml when SERVER, --recipe and --from are all left out
     #[arg(long, value_name = "DIR", num_args = 0..=1)]
     pub project: Option<Option<PathBuf>>,
     /// Accept the Minecraft EULA (https://aka.ms/MinecraftEULA)
@@ -278,8 +301,24 @@ pub struct CpArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct SnapshotArgs {
+    /// The box: its name (--name) or id
+    #[arg(value_name = "BOX")]
+    pub target: String,
+    /// What to call it (default: the box's name)
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Stop the server first, so that every plugin saves all it has. The box is gone afterwards
+    #[arg(long)]
+    pub stop: bool,
+    /// Replace one of the same name without asking
+    #[arg(short, long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct PruneArgs {
-    /// Remove just these box snapshots (names or ids, as 'propel box ls' shows them)
+    /// Remove just these: box snapshots (names or ids) and saved servers, as 'propel box ls' shows them
     #[arg(value_name = "NAME", conflicts_with_all = ["keep", "max_age", "all"])]
     pub names: Vec<String>,
     /// Keep the N newest usable box snapshots of each server
@@ -288,9 +327,12 @@ pub struct PruneArgs {
     /// Also remove box snapshots older than this (default: only those that can't be restored any more)
     #[arg(long, value_name = "DURATION")]
     pub max_age: Option<String>,
-    /// Remove every box snapshot not in use
+    /// Remove every box snapshot not in use (no saved server: those go by their names)
     #[arg(long, conflicts_with_all = ["keep", "max_age"])]
     pub all: bool,
+    /// Remove a saved server without asking
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 /// How long an `--exec` may take when no `--timeout` says.

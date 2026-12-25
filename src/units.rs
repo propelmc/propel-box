@@ -1,5 +1,5 @@
 //! The values flags take: durations (`--timeout 30s`, `--wait-capacity 2m`, `--max-age 1d12h`)
-//! and memory sizes (`--mem 4G`), plus their display.
+//! and memory sizes (`--mem 4G`), plus their display; and points in time ([`rfc3339`]).
 //!
 //! A **duration** is one or more `<integer><unit>` parts in descending order, units `d`, `h`,
 //! `m`, `s`, `ms` (the recipe's own syntax, `docs/recipe.md` "Durations"), or a bare integer of
@@ -145,6 +145,39 @@ pub fn human_bytes(n: u64) -> String {
 /// `d` in whole milliseconds, saturating.
 pub fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `t`'s civil UTC time: `(year, month, day, weekday (0 Sunday), seconds of the day)`.
+pub fn civil(t: std::time::SystemTime) -> (i64, i64, i64, i64, i64) {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+    let days = secs.div_euclid(86_400);
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, day, (days + 4).rem_euclid(7), secs.rem_euclid(86_400))
+}
+
+/// `t` as the runtime writes a time: RFC 3339 UTC with nanoseconds.
+pub fn rfc3339(t: std::time::SystemTime) -> String {
+    let (y, m, day, _, sod) = civil(t);
+    let nanos = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    format!(
+        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60,
+    )
 }
 
 #[cfg(test)]

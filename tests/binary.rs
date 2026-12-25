@@ -4,8 +4,11 @@
 use propel_box::testkit::{FakeEngine, TOKEN};
 use std::process::Command;
 
+/// With a home of its own: it must never write to the one of whoever runs the tests.
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_propel-box"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_propel-box"));
+    c.env("PROPEL_HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/home"));
+    c
 }
 
 #[test]
@@ -103,6 +106,46 @@ mod unix {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// A closed terminal ends a command, but not under `nohup`.
+    #[test]
+    fn a_closed_terminal_is_respected() {
+        for nohup in [false, true] {
+            let engine = FakeEngine::start();
+            engine.set_spawn_delay(Duration::from_secs(2));
+            let d = tempfile::tempdir().unwrap();
+            let own = bin();
+            let mut c = if nohup {
+                let mut c = Command::new("nohup");
+                c.arg(own.get_program());
+                c
+            } else {
+                Command::new(own.get_program())
+            };
+            let mut child = c
+                .args(["start", "paper@1.21.4", "--eula", "--name", "lab"])
+                .env("PROPEL_HOME", d.path().join("home"))
+                .env("PROPEL_HOST", engine.url())
+                .env("PROPEL_API_TOKEN", TOKEN)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while engine.seen_of("POST /v1/instances").is_empty() {
+                assert!(Instant::now() < deadline, "the server was never asked for");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // SAFETY: kill(2) on our own child's pid.
+            #[allow(unsafe_code, reason = "sending SIGHUP to the child under test")]
+            unsafe {
+                libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGHUP);
+            }
+            let code = child.wait().unwrap().code();
+            assert_eq!(code, Some(if nohup { 0 } else { 143 }), "nohup: {nohup}");
+        }
     }
 
     #[test]
