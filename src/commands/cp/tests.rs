@@ -449,6 +449,26 @@ mod shell {
     }
 
     #[test]
+    fn a_full_tmp_keeps_nothing_in_the_box() {
+        let t = with_box();
+        write(t.engine.server_dir("i-1").join("dir/x"), "content");
+        let tmp = t.engine.guest_tmp("i-1");
+        let mode = |m| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m)).unwrap();
+        // Whatever is wrong there.
+        mode(0o500);
+        cp(&t, "b1:dir/x", "{}/file");
+        cp(&t, "b1:dir", "{}/folder");
+        assert_eq!(read(t.path("file")), b"content");
+        assert_eq!(read(t.path("folder/x")), b"content");
+        // But the server's memory comes first.
+        program(&t, "grep", "echo 'MemAvailable: 0 kB'");
+        let err = cp_fails(&t, "b1:dir", "{}/other");
+        mode(0o700);
+        assert!(err.contains("has only 0 B left in its memory"), "{err}");
+        assert!(err.contains("Copy less at once"), "{err}");
+    }
+
+    #[test]
     fn an_archive_of_exactly_one_read_is_read_once() {
         let t = with_box();
         write(t.engine.server_dir("i-1").join("x"), "content");
@@ -783,6 +803,10 @@ mod shell {
         }
         for len in ["99999999999999\n", "", "odd\n"] {
             after(&t, 2, shell(0, len, ""));
+            if len.len() < 9 {
+                // Tried again elsewhere, which is no better.
+                after(&t, 2, shell(0, len, ""));
+            }
             assert_eq!(t.run(&["cp", "b1:x", &x]).0, 1, "{len:?}");
             clean(&t);
         }

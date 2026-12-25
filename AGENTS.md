@@ -96,9 +96,11 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   is an error with the names. Propel Box builds nothing.
 - **A saved server goes only by its name** (`saved.rs`, `commands/snapshot.rs`): it can't be made again.
   `prune NAME` asks; no other `prune` and no budget takes one. A new one is written completely, and
-  its recipe built, before it takes the place of the one the user was asked about, and only this user
-  can read it. No server is stopped before a trial copy of it worked. What isn't in it is said. The box
-  goes on as it was: saving is on again after every error, or that is said, too.
+  its recipe checked, before it takes the place of the one the user was asked about, and only this user
+  can read it. No server is stopped before a trial copy of it worked. A stopped box may be the only
+  copy, too: whatever fails then, its files stay, and the last line says where they are and for how
+  long. What isn't in it is said. The box goes on as it was: saving is on again after every error, or
+  that is said, too.
 - **Others' servers are shown, never touched** (`commands/cache.rs::others`): `ls` says what else
   takes room and how to end it.
 

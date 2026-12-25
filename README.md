@@ -202,10 +202,11 @@ propel box start paper@1.21.4 --eula --name next --world ./world --file plugins/
   warning on the way out. So is a name that this computer can't have, one with a `:` on Windows; two
   names that are one to it, as `A` and `a` usually are on a Mac, refuse the copy. A symlink to a
   folder that the box has already stays, and files go where it leads.
-- **Room:** a copy waits, packed, in the server's `/tmp`, and what goes in takes the server's own
-  room for writes: 256 and 768 MiB, unless the recipe's `[vm]` says otherwise (`tmp_mib`, `run_mib`).
-  What doesn't fit is refused. On gVisor (a machine without KVM) only `/tmp` has a limit: what is
-  unpacked takes the machine's memory.
+- **Room:** a copy waits, packed, in the server's `/tmp`. If that is full, one
+  on the way out waits in `/run`, where the server's own writes go, as long as the server's memory has
+  room for it. What goes in takes the room for those writes: 256 and 768 MiB, unless the recipe's `[vm]`
+  says otherwise (`tmp_mib`, `run_mib`). What doesn't fit is refused. On gVisor (a machine without KVM)
+  only `/tmp` has a limit: what is unpacked takes the machine's memory.
 - **`--json`** prints `{box, from, to, files, bytes, warnings}`, `to` being where it is now.
 - **Exit codes:** 14 for a wrong argument, a `SRC` that isn't there, or something in the box that
   refused the files; 10 for a step that took too long.
@@ -236,9 +237,10 @@ propel box start --from network
   there anything from outside the server (a database elsewhere), the logs, empty folders, or the
   recipe's warmup commands. If something else is left out, or a file changed while it was copied, it
   says so.
-- **`--stop` tries it first:** all is copied once while the server still runs. If it doesn't fit, or no
-  server would start from it, nothing is stopped. If something fails after the stop all the same, the
-  box's files stay for 15 minutes, and the same command goes on from there.
+- **`--stop` tries it first:** all is copied once while the server still runs. If it doesn't fit, or its
+  recipe can't be used, nothing is stopped. If something fails after the stop all the same, the box's
+  files stay for 15 minutes after it: the same command goes on from there, with or without `--stop`, and
+  `propel box cp` takes them out folder by folder. The error says for how long.
 - **Programs** that a plugin keeps in its folder are saved, but aren't executable on the new server. They
   are named.
 - **A new jar:** a plugin that you bring (`--plugin`, `--project`) takes the place of the saved one of the
@@ -248,7 +250,7 @@ propel box start --from network
   server; those after it are as quick as ever.
 - **It stays** until you remove it with `propel box prune network`, which asks (`-y`: don't).
   Nothing else removes it, not even `propel box prune --all`. A second `snapshot` of the same name asks,
-  too, and puts the new one in place of the old once it is complete and a server would start from it.
+  too, and puts the new one in place of the old once it is complete and its recipe was checked.
 - **Look through it before you give it to anybody.** A plugin's configuration can hold a database's
   password, and the worlds have the data of everybody who played there. Only you can read the folder.
   You accepted the EULA for the box, and its recipe says so.
@@ -256,12 +258,13 @@ propel box start --from network
 - **Killed in between** (Ctrl-C and a closed terminal are fine), it can leave the box with automatic saving off. The next
   `propel box snapshot` of that box turns it on again, and so does `propel box reset`.
 - **`--json`** prints `{name, box, server, path, files, bytes, saved_at, stopped, warnings}`.
-  The `details` of an error say with `--stop` what the `server` does (`running`, `stopping`, or
-  `stopped` with `files_kept_s`), and `saving: "off"` if that couldn't be turned on again.
+  The `details` of an error say what the `server` does (`running`, `stopping`, `stopped` with
+  `files_kept_s`, or `gone` with all that was in the box), and `saving: "off"` if that couldn't be
+  turned on again.
 - **Room:** as with [`cp`](#copying-files), it waits, packed, in the server's `/tmp` (`tmp_mib` under
-  `[vm]` in the recipe, by default 256). Beside the main world a new server gets up to 4,000 files. If
-  there are more, the folders with the most are only kept for you, in `left-out/` beside the saved
-  server's files.
+  `[vm]` in the recipe, by default 256), and once the server has stopped in `/run`, too. Beside the main world a
+  new server gets up to 4,000 files. If there are more, the folders with the most are only kept for
+  you, in `left-out/` beside the saved server's files.
 - It needs `debug_exec`, as `cp` does. Velocity has no world: copy its plugins with `cp`.
 
 ## Other commands

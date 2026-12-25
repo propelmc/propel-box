@@ -111,7 +111,7 @@ pub struct Plan {
     /// The saved server whose recipe those have (`--from`).
     pub from: Option<Saved>,
     /// Held until its files were read: none of them is replaced meanwhile.
-    pub reading: Option<Arc<Lock>>,
+    pub reading: Option<Arc<[Lock; 2]>>,
     /// Whose recipe and plugin those have.
     pub project: Option<Project>,
     pub meta: Option<Value>,

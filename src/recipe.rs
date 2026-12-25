@@ -1235,6 +1235,28 @@ mod tests {
     }
 
     #[test]
+    fn a_build_in_a_recipe_is_a_number_too() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("propel.toml");
+        for (kind, ok) in [
+            ("paper@1.21.4#232", true),
+            ("paper@1.21.4#0", false),
+            ("paper@1.21.4#", false),
+        ] {
+            std::fs::write(&file, format!("[server]\ntype = \"{kind}\"\neula = true\n")).unwrap();
+            let l = Layers {
+                recipe: Some(file.clone()),
+                ..Layers::default()
+            };
+            let built = build(&l, d.path());
+            assert_eq!(built.is_ok(), ok, "{kind}");
+            if let Err(e) = built {
+                assert!(e.message.contains("number ≥ 1"), "{}", e.message);
+            }
+        }
+    }
+
+    #[test]
     fn prop_values_are_typed_as_written() {
         assert_eq!(prop_value("true"), Value::Boolean(true));
         assert_eq!(prop_value("false"), Value::Boolean(false));

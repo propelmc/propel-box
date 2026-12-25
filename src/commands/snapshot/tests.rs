@@ -38,7 +38,7 @@ fn the_settings_of_the_box_go_into_the_recipe() {
     let mut said = Vec::new();
     let t = settings(&props, &mut said);
     let want = "level-name = \"my world\"\nwhite-list = true\nview-distance = 5\n\
-                motd = '§c a: b\\nc\\\\d'\nresource-pack = \"https://x/y?a=b\"\nlead = '\\  x'\n";
+                motd = '\\u00a7c a: b\\nc\\\\d'\nresource-pack = \"https://x/y?a=b\"\nlead = '\\  x'\n";
     assert_eq!(t, table(want));
     assert!(said.is_empty(), "{said:?}");
     // The runtime writes them as they are, and the server reads the same.
@@ -52,6 +52,12 @@ fn the_settings_of_the_box_go_into_the_recipe() {
     let mut again = properties(&written);
     again.insert("server-port".into(), "25565".into());
     assert_eq!(again, props);
+    // ASCII only, as older versions read it as Latin-1.
+    assert_eq!(escaped("H\u{e9} \u{1f600}"), "H\\u00e9 \\ud83d\\ude00");
+    // But the runtime needs the world's own name.
+    let named = settings(&properties("level-name=W\\u00e9lt\n"), &mut said);
+    assert_eq!(named["level-name"].as_str(), Some("W\u{e9}lt"));
+    assert!(said.pop().unwrap().contains("starts with a new world"));
     // What it can't have is named.
     let props = properties("server-port=25570\nlevel-name=../x\na\\ b=c\n");
     assert_eq!(level(&props), "world");
@@ -447,7 +453,7 @@ mod shell {
             "{err}"
         );
         assert_eq!(lines(&t).last().unwrap(), "save-on");
-        assert!(store(&t).list().is_empty());
+        assert!(store(&t).list().unwrap().is_empty());
         assert_eq!(store(&t).tidy(), 0);
     }
 
@@ -465,7 +471,7 @@ mod shell {
         stop.join().unwrap();
         assert_eq!(code, 130);
         assert_eq!(lines(&t).last().unwrap(), "save-on");
-        assert!(store(&t).list().is_empty());
+        assert!(store(&t).list().unwrap().is_empty());
         assert_eq!(store(&t).tidy(), 0);
     }
 
@@ -476,7 +482,7 @@ mod shell {
         tool(
             t,
             "jcmd",
-            &format!("for d; do :; done; : > \"$d/stopped\"; echo '{said}'"),
+            &format!("echo '{said}'; case '{said}' in *' 0') for d; do :; done; : > \"$d/stopped\";; esac"),
         );
     }
 
@@ -532,9 +538,9 @@ mod shell {
         );
         let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
         assert_eq!(code, 14, "{err}");
-        assert!(err.contains("has stopped, and nothing is saved"), "{err}");
         assert!(
-            err.contains("stay for another") && err.contains("run the same command again"),
+            err.contains("has stopped, and its files stay in the box for another")
+                && err.contains("run the same command again"),
             "{err}"
         );
         assert_eq!(t.engine.instances().len(), 1);
@@ -576,13 +582,13 @@ mod shell {
             assert!(err.contains("lab goes on running: nothing was stopped"), "{err}");
             assert_eq!(lines(t), ["save-all flush"]);
             assert_eq!(store(t).tidy(), 0);
-            assert!(store(t).list().is_empty());
+            assert!(store(t).list().unwrap().is_empty());
         };
         // Too little room for the archive.
         let t = with_box();
         with_jdk(&t, "return code: 0");
         tool(&t, "df", "echo 'x 100 100 0 100% /'");
-        refused(&t, "lab has 0 B for that in its /tmp");
+        refused(&t, "lab has only 0 B left in its /tmp");
         // Two names that are one to this disk: it needn't be one that tells upper from lower case.
         let t = with_box();
         with_jdk(&t, "return code: 0");
@@ -625,12 +631,9 @@ mod shell {
         let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab", "--stop"]);
         stop.join().unwrap();
         assert_eq!(code, 130, "{err}");
+        assert!(err.contains("The server of lab was told to stop"), "{err}");
         assert!(
-            err.contains("The server of lab is stopping, and nothing is saved yet"),
-            "{err}"
-        );
-        assert!(
-            err.contains("stay for 15m") && err.contains("run the same command again"),
+            err.contains("stay in the box for 15m") && err.contains("run the same command again"),
             "{err}"
         );
         // Again while it is still stopping: that is waited for, and nothing is tried with it.
@@ -650,7 +653,7 @@ mod shell {
         let t = with_box();
         let gone = Reply::status(503, "instance_not_ready", "gone");
         // save-off, save-all flush and the scripts pass.
-        for _ in 0..6 {
+        for _ in 0..8 {
             t.engine.script_once(EXEC, Reply::pass());
         }
         t.engine.script_once(EXEC, gone);
@@ -746,6 +749,23 @@ mod shell {
         assert_eq!(code, 14, "{err}");
         assert!(err.contains("isn't in the box any more"), "{err}");
         assert!(err.contains("Put it back to "), "{err}");
+        // For programs both hints: what is wrong, and where the files are.
+        stopped(&t, 60);
+        let (_, _, err) = t.run(&["snapshot", "lab", "-y", "--json"]);
+        let v: Value = serde_json::from_str(&err).unwrap();
+        let hint = v["error"]["hint"].as_str().unwrap();
+        assert!(
+            hint.starts_with("Put it back to ")
+                && hint.contains("for another 14m")
+                && hint.contains("propel box cp"),
+            "{hint}"
+        );
+        // What can't be read isn't "gone" or "changed".
+        std::fs::remove_file(&mine).unwrap();
+        std::fs::create_dir(&mine).unwrap();
+        let (code, _, err) = t.run(&["snapshot", "lab", "-y"]);
+        assert_eq!(code, 1, "{err}");
+        assert!(!err.contains("any more") && err.contains("mine.jar: "), "{err}");
     }
 
     #[test]
@@ -792,42 +812,200 @@ mod shell {
             assert!(std::env::var_os("CI").is_none(), "no JDK");
             return;
         }
-        let d = tempfile::tempdir().unwrap();
-        let held = d.path().join("held").display().to_string();
-        write(
-            d.path().join("Main.java"),
-            "class Main { public static void main(String[] a) throws Exception { System.in.read(); System.exit(0); } }",
-        );
-        let mut jvm = Command::new("java")
-            .args(["-Xmx64m", "Main.java"])
-            .current_dir(d.path())
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        // Only that one: this machine may have others.
-        let arm = ARM.replace("/proc/[0-9]*", &format!("/proc/{}", jvm.id()));
-        assert_ne!(arm, ARM);
-        let sh = |script: &str, args: &[&str]| {
-            let r = Command::new("sh")
-                .args(["-c", script, "sh"])
-                .args(args)
-                .output()
+        // Also when it can't even write that it waits (a full disk; here a folder that is read-only).
+        for writable in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let held = d.path().join("held");
+            write(
+                d.path().join("Main.java"),
+                "class Main { public static void main(String[] a) throws Exception { System.in.read(); System.exit(0); } }",
+            );
+            let jvm = Command::new("java")
+                .args(["-Xmx64m", "Main.java"])
+                .current_dir(d.path())
+                .stdin(Stdio::piped())
+                .spawn()
                 .unwrap();
-            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
-            String::from_utf8(r.stdout).unwrap()
+            let mut jvm = Killed(jvm);
+            // Only that one: this machine may have others.
+            let arm = ARM.replace("/proc/[0-9]*", &format!("/proc/{}", jvm.0.id()));
+            assert_ne!(arm, ARM);
+            let sh = |script: &str, arg: &str| {
+                let r = Command::new("sh")
+                    .args(["-c", script, "sh"])
+                    .args([held.as_os_str(), arg.as_ref()])
+                    .output()
+                    .unwrap();
+                assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+                String::from_utf8(r.stdout).unwrap().trim().to_owned()
+            };
+            sh(&arm, HOLD);
+            // Once is enough.
+            sh(&arm, "no Java");
+            assert_eq!(sh(LOOK, "1"), "runs");
+            sh(ASK, "");
+            assert_eq!(sh(LOOK, "1"), "asked");
+            let mode = |of: &Path, mode| {
+                std::fs::set_permissions(of, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            if !writable {
+                mode(&held.join("time"), 0o400);
+                mode(&held, 0o500);
+            }
+            let start = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+            drop(jvm.0.stdin.take());
+            if writable {
+                let ago: u64 = sh(LOOK, "300").parse().unwrap();
+                assert!(ago < 30, "{ago}");
+                let since = std::fs::read_to_string(held.join("stopped")).unwrap();
+                assert!(since.trim().parse::<u64>().unwrap() >= start.as_secs(), "{since}");
+            } else {
+                std::thread::sleep(Duration::from_millis(1500));
+                mode(&held, 0o700);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let ended = jvm.0.try_wait().unwrap();
+            assert!(ended.is_none(), "{ended:?}");
+        }
+    }
+
+    /// A program that ends with the test, also with one that fails.
+    #[cfg(target_os = "linux")]
+    struct Killed(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_stopped_server_waits_as_long_as_is_said() {
+        assert!(HOLD.contains(&format!("SECONDS = {};", KEPT.as_secs())));
+    }
+
+    /// As a server is that an earlier `--stop` stopped `ago` seconds before.
+    fn stopped(t: &TestEnv, ago: u64) {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let held = t.engine.guest_tmp("i-1").join("propel-box-hold");
+        write(held.join("asked"), "");
+        write(held.join("stopped"), format!("{}\n", now.as_secs() - ago));
+    }
+
+    #[test]
+    fn a_stopped_server_is_seen_without_stop_too() {
+        let t = with_box();
+        stopped(&t, 300);
+        let (code, out, err) = t.run(&["snapshot", "lab", "--json"]);
+        assert_eq!(code, 0, "{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["stopped"], true);
+        assert!(lines(&t).is_empty(), "its console is gone: {:?}", lines(&t));
+        let (code, _, err) = t.run(&["snapshot", "lab", "-y"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("Its server had stopped before"), "{err}");
+        assert_eq!(t.engine.instances().len(), 1, "nobody asked to remove it");
+    }
+
+    #[test]
+    fn what_is_said_of_the_server_is_true() {
+        // It was told to stop, by another command.
+        let t = with_box();
+        let asked = t.engine.guest_tmp("i-1").join("propel-box-hold/asked");
+        write(&asked, "");
+        let busy = store(&t).begin("i-1", "lab").unwrap();
+        let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+        assert_eq!(code, 13, "{err}");
+        assert!(
+            err.contains("The server of lab was told to stop. Once it has"),
+            "{err}"
+        );
+        assert!(!err.contains("goes on running"), "{err}");
+        let (_, _, err) = t.run(&["snapshot", "lab", "--stop", "--json"]);
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error"]["details"]["server"], "stopping", "{v}");
+        drop(busy);
+        // It has ended, while its worlds were saved.
+        let t = with_box();
+        for _ in 0..3 {
+            t.engine.script_once(EXEC, Reply::pass());
+        }
+        t.engine.script(
+            EXEC,
+            Reply::status(404, "not_found", "running instance i-1 (crashed) not found"),
+        );
+        t.engine.edit_instance("i-1", &json!({"state": "crashed"}));
+        for args in [&["snapshot", "lab"][..], &["snapshot", "lab", "--stop"]] {
+            let (code, _, err) = t.run(args);
+            assert_eq!(code, 14, "{err}");
+            assert!(err.contains("lab has ended, and what was in it is gone"), "{err}");
+            assert!(
+                !err.contains("goes on running") && !err.contains("save-on"),
+                "{err}"
+            );
+        }
+        // It doesn't answer.
+        t.engine.edit_instance("i-1", &json!({"state": "ready"}));
+        let (_, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+        assert!(err.contains("lab doesn't say what its server does now"), "{err}");
+    }
+
+    #[test]
+    fn a_full_tmp_after_the_stop_is_no_end() {
+        let t = with_box();
+        stopped(&t, 0);
+        let tmp = "case \"$*\" in */i-1/tmp/*) echo 'write error' >&2; exit 2;; esac\ntar \"$@\"";
+        tool(&t, "tar", tmp);
+        // Not if the kernel might end the server for it.
+        tool(&t, "grep", "echo 'MemAvailable: 0 kB'");
+        let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+        assert_eq!(code, 14, "{err}");
+        assert!(err.contains("lab has only 0 B left in its memory"), "{err}");
+        let last = err.trim_end().lines().last().unwrap();
+        assert!(
+            last.contains("its files stay in the box for another 1")
+                && last.contains("'propel box cp lab:FOLDER .'"),
+            "{err}"
+        );
+        tool(&t, "grep", "echo 'MemAvailable: 100000 kB'");
+        assert_eq!(t.run(&["snapshot", "lab", "--stop"]).0, 0);
+        assert_eq!(
+            std::fs::read_dir(t.engine.guest_tmp("i-1").with_file_name("run"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_copy_whose_recipe_can_not_be_used_replaces_nothing() {
+        let t = with_box();
+        let keep = |eula| {
+            let text = format!("[server]\ntype = \"paper@1.21.4\"\neula = {eula}\n");
+            store(&t).keep_recipe("box-paper-1", &text);
         };
-        sh(&arm, &[&held, HOLD]);
-        // Once is enough.
-        sh(&arm, &[&held, "no Java"]);
-        assert_eq!(sh(WAIT, &[&held, "1"]), "", "it runs");
-        drop(jvm.stdin.take());
-        let ago: u64 = sh(WAIT, &[&held, "300"]).trim().parse().unwrap();
-        assert!(ago < 30, "{ago}");
-        std::thread::sleep(Duration::from_millis(500));
-        let ended = jvm.try_wait().unwrap();
-        jvm.kill().unwrap();
-        jvm.wait().unwrap();
-        assert!(ended.is_none(), "{ended:?}");
+        keep(true);
+        assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+        let was = store(&t).mark("lab");
+        keep(false);
+        let (code, _, err) = t.run(&["snapshot", "lab", "-y"]);
+        assert_eq!(code, 14, "{err}");
+        assert!(err.contains("The recipe of this copy can't be used: "), "{err}");
+        assert_eq!(store(&t).mark("lab"), was);
+    }
+
+    #[test]
+    fn another_name_that_is_being_read_holds_up_nothing() {
+        let t = with_box();
+        assert_eq!(t.run(&["snapshot", "lab", "--name", "b"]).0, 0);
+        let (_, held) = store(&t).get("b").unwrap();
+        assert!(held.is_some());
+        let start = Instant::now();
+        assert_eq!(t.run(&["snapshot", "lab", "--name", "new"]).0, 0);
+        assert!(start.elapsed() < Duration::from_secs(30));
+        drop(held);
     }
 
     #[test]
@@ -1023,7 +1201,7 @@ mod shell {
             (&v["removed"][0]["name"], &v["removed"][0]["saved"]),
             (&json!("net"), &json!(true))
         );
-        assert!(store(&t).list().is_empty());
+        assert!(store(&t).list().unwrap().is_empty());
         // Nobody else has to run for it.
         assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
         t.engine_cli_fails();

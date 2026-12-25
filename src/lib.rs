@@ -172,7 +172,10 @@ fn renamed(e: &clap::Error) -> Option<Error> {
 fn report(out: &Out<'_>, e: &Error) -> u8 {
     let e = engine::remedy(e.clone(), out.ctx.os);
     if e.code == error::code::CANCELLED && !out.json {
-        out.ui().cancelled();
+        let mut ui = out.ui();
+        ui.cancelled();
+        // What it means for a box, if that is known.
+        e.detail.iter().chain(&e.hint).for_each(|l| ui.detail(l));
     } else {
         ui::print_error(&out.ctx.stderr, out.ctx.style(), out.json, &e);
     }

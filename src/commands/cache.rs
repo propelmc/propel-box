@@ -301,7 +301,7 @@ pub fn ls(out: &Out<'_>) -> Result<u8> {
     let (boxes, mut rest): (Vec<&Instance>, Vec<&Instance>) = cache.instances.iter().partition(|i| is_box(i));
     rest.retain(|i| i.is_live());
     let snaps: Vec<&Snapshot> = cache.snaps.iter().filter(|s| is_box_snapshot(s)).collect();
-    let saved = Store::of(out.ctx).map_or_else(|_| Vec::new(), |s| s.list());
+    let saved = Store::of(out.ctx)?.list()?;
     if out.json {
         out.json_out(&json!({
             "instances": boxes.iter().map(|i| super::instance_json(i)).collect::<Vec<_>>(),
@@ -744,7 +744,7 @@ pub fn prune(out: &Out<'_>, a: &PruneArgs) -> Result<u8> {
         ui.status(&format!("Removed what {left} interrupted snapshot(s) left"));
     }
     if a.all {
-        for s in store.iter().flat_map(Store::list) {
+        for s in store.iter().filter_map(|s| s.list().ok()).flatten() {
             ui.status(&format!(
                 "Kept the saved server {}: 'propel box prune {}' removes it",
                 s.name, s.name

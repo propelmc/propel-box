@@ -16,10 +16,10 @@
 //! whole one: what goes is called `.new.…` first ([`Store::discard`]). What a killed one left goes with
 //! the next `snapshot` or `prune` ([`Store::tidy`]).
 //!
-//! **Three locks,** which end with the program: `.lock` as long as one is written or removed, shared;
-//! `.box.ID` as long as that box is saved, as two would turn its saving on and off across each other;
-//! `.names` for the moment in which folders are renamed, and shared while a server's files are read for a
-//! start.
+//! **Three locks,** which end with the program: `.lock`, shared, by all that work here, but for
+//! [`Store::tidy`], which has it alone and removes the files of the other two; `.box.ID` as long as that
+//! box is saved, as two would turn its saving on and off across each other; `.name.NAME` for the moment in
+//! which that server's folder gets another name, and shared while its files are read for a start.
 //!
 //! **They may hold secrets** (a database's password in a plugin's configuration): only this user can
 //! read them.
@@ -34,6 +34,7 @@ use crate::recipe::{PREFIX, RECIPE};
 use crate::tree;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -45,9 +46,10 @@ const ABOUT: &str = "saved.json";
 const NEW: &str = ".new.";
 const OLD: &str = ".old.";
 const BOX: &str = ".box.";
+const NAME: &str = ".name.";
 
 /// How long another program may read a saved server that is to be replaced.
-const NAMES_WAIT: Duration = Duration::from_secs(60);
+const NAME_WAIT: Duration = Duration::from_secs(60);
 
 /// How long the recipe of a box is kept after its last start.
 const RECIPE_AGE: Duration = Duration::from_secs(90 * 86_400);
@@ -166,16 +168,20 @@ impl Store {
     }
 
     /// What is in the folder, by name.
-    fn entries(&self) -> Vec<String> {
-        let read = fs::read_dir(&self.saved).into_iter().flatten().flatten();
-        let mut names: Vec<String> = read.filter_map(|e| e.file_name().into_string().ok()).collect();
+    fn entries(&self) -> Result<Vec<String>> {
+        let read = match fs::read_dir(&self.saved) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            read => read.map_err(|e| Error::io(self.saved.display(), &e))?,
+        };
+        let names = read.flatten().filter_map(|e| e.file_name().into_string().ok());
+        let mut names: Vec<String> = names.collect();
         names.sort();
-        names
+        Ok(names)
     }
 
     /// The saved servers, by name.
-    pub fn list(&self) -> Vec<Saved> {
-        let mut names: Vec<String> = self.entries();
+    pub fn list(&self) -> Result<Vec<Saved>> {
+        let mut names = self.entries()?;
         for n in &mut names {
             if let Some(old) = n.strip_prefix(OLD) {
                 *n = old.to_owned();
@@ -183,7 +189,7 @@ impl Store {
         }
         names.sort();
         names.dedup();
-        names.iter().filter_map(|n| self.find(n)).collect()
+        Ok(names.iter().filter_map(|n| self.find(n)).collect())
     }
 
     fn old(&self, name: &str) -> PathBuf {
@@ -199,9 +205,10 @@ impl Store {
         // Killed after the old one had gone, and before the new one was there; or that is now.
         if !dir.exists()
             && self.old(name).exists()
-            && let Ok(_names) = self.names()
+            && let Ok(_held) = self.hold(name)
         {
-            self.bring_back(name);
+            // If that can't be, it is found there ([`Store::place`]).
+            let _ = self.bring_back(name);
         }
         let about = self.mark(name)?;
         // Whoever renamed or copied the folder means that one.
@@ -222,31 +229,39 @@ impl Store {
         })
     }
 
-    /// Only with [`Store::names`].
-    fn bring_back(&self, name: &str) {
-        if !self.dir(name).exists() {
-            let _ = fs::rename(self.old(name), self.dir(name));
+    /// Gives the old one its name again if there is no new one. Only with [`Store::hold`].
+    fn bring_back(&self, name: &str) -> Result<()> {
+        let (dir, old) = (self.dir(name), self.old(name));
+        if dir.exists() || !old.exists() {
+            return Ok(());
         }
+        fs::rename(&old, &dir).map_err(|e| Error::io(old.display(), &e))
+    }
+
+    /// Where the saved server `name` is now.
+    fn place(&self, name: &str) -> PathBuf {
+        let (dir, old) = (self.dir(name), self.old(name));
+        if !dir.exists() && old.exists() { old } else { dir }
     }
 
     /// What tells the saved server `name` from one that comes in its place: its `saved.json`, empty if
     /// that can't be read. `None`: there is no such folder.
     pub fn mark(&self, name: &str) -> Option<Vec<u8>> {
-        let dir = self.dir(name);
+        let dir = self.place(name);
         dir.exists()
             .then(|| fs::read(dir.join(ABOUT)).unwrap_or_default())
     }
 
     /// The one called `name`, to start from, and what keeps it as it is until that is dropped (none in a
     /// home that can't be written to); or the error that there is none.
-    pub fn get(&self, name: &str) -> Result<(Saved, Option<Lock>)> {
+    pub fn get(&self, name: &str) -> Result<(Saved, Option<[Lock; 2]>)> {
         let mut saved = self.find(name);
         let mut held = None;
         if saved.is_some()
-            && let Ok(names) = self.open(".names")
+            && let Ok(files) = self.both(name)
         {
-            wait(|| names.0.try_lock_shared())?;
-            held = Some(names);
+            wait(|| files[1].0.try_lock_shared())?;
+            held = Some(files);
             saved = self.find(name);
         }
         match saved {
@@ -260,7 +275,7 @@ impl Store {
             Some(s) => Ok((s, held)),
             None => {
                 let e = Error::not_found(format!("No saved server is called {name:?}"));
-                let all: Vec<String> = self.list().into_iter().map(|s| s.name).collect();
+                let all: Vec<String> = self.list()?.into_iter().map(|s| s.name).collect();
                 Err(e.with_hint(if all.is_empty() {
                     format!("'propel box snapshot BOX --name {name}' saves a running box")
                 } else {
@@ -278,11 +293,20 @@ impl Store {
         o.open(&path).map(Lock).map_err(|e| Error::io(path.display(), &e))
     }
 
-    /// Held while folders get other names.
-    fn names(&self) -> Result<Lock> {
-        let names = self.open(".names")?;
-        wait(|| names.0.try_lock())?;
-        Ok(names)
+    /// `.lock`, taken, and the one of `name`, not yet: [`Store::tidy`] removes no file that is in use.
+    fn both(&self, name: &str) -> Result<[Lock; 2]> {
+        let lock = self.open(".lock")?;
+        lock.0
+            .lock_shared()
+            .map_err(|e| Error::io(self.saved.display(), &e))?;
+        Ok([lock, self.open(&format!("{NAME}{name}"))?])
+    }
+
+    /// Held while the folder of `name` gets another one.
+    fn hold(&self, name: &str) -> Result<[Lock; 2]> {
+        let files = self.both(name)?;
+        wait(|| files[1].0.try_lock())?;
+        Ok(files)
     }
 
     /// A new, empty folder for the box `id`, which people call `handle`.
@@ -318,8 +342,8 @@ impl Store {
         let text = serde_json::to_string_pretty(about).map_err(|e| Error::internal(e.to_string()))?;
         fs::write(&file, text).map_err(|e| Error::io(file.display(), &e))?;
         close(&new.dir)?;
-        let _names = self.names()?;
-        self.bring_back(name);
+        let _held = self.hold(name)?;
+        self.bring_back(name)?;
         self.same(name, over)?;
         self.swap(name, &new.dir)
     }
@@ -371,9 +395,8 @@ impl Store {
     /// Removes the saved server `name`, if it is what `over` says.
     pub fn remove(&self, name: &str, over: &Over) -> Result<()> {
         let io = |e: std::io::Error| Error::io(self.dir(name).display(), &e);
-        let lock = self.open(".lock")?;
-        lock.0.lock_shared().map_err(io)?;
-        let _names = self.names()?;
+        let _held = self.hold(name)?;
+        self.bring_back(name)?;
         self.same(name, over)?;
         // One that it replaced, or else that comes back.
         if self.old(name).exists() {
@@ -388,14 +411,22 @@ impl Store {
         if lock.0.try_lock().is_err() {
             return 0;
         }
-        // Brings back what was only on its way.
-        self.list();
-        let left = self.entries();
-        for lock in left.iter().filter(|n| n.starts_with(BOX)) {
+        let left = self.entries().unwrap_or_default();
+        for lock in left.iter().filter(|n| n.starts_with(BOX) || n.starts_with(NAME)) {
             let _ = fs::remove_file(self.saved.join(lock));
         }
-        let left = left.iter().filter(|n| n.starts_with(NEW) || n.starts_with(OLD));
-        left.filter(|n| fs::remove_dir_all(self.saved.join(n)).is_ok())
+        // An old one was only on its way if there is no new one: it may be the only copy.
+        let gone = |n: &&String| match n.strip_prefix(OLD) {
+            Some(name) => {
+                let there = self.dir(name).exists();
+                let _ = self.bring_back(name);
+                there
+            }
+            None => n.starts_with(NEW),
+        };
+        left.iter()
+            .filter(gone)
+            .filter(|n| fs::remove_dir_all(self.saved.join(n)).is_ok())
             .count()
     }
 
@@ -429,7 +460,7 @@ impl Store {
 
 /// Takes a lock that others hold only for a moment.
 fn wait(lock: impl Fn() -> Result<(), TryLockError>) -> Result<()> {
-    let end = Instant::now() + NAMES_WAIT;
+    let end = Instant::now() + NAME_WAIT;
     loop {
         match lock() {
             Ok(()) => return Ok(()),
@@ -555,10 +586,14 @@ mod tests {
     fn a_new_one_takes_the_place_of_the_old_only_when_whole() {
         let t = TestEnv::new();
         let s = store(&t);
-        assert!(s.list().is_empty() && s.find("a").is_none());
+        assert!(s.list().unwrap().is_empty() && s.find("a").is_none());
+        fs::create_dir_all(s.saved.parent().unwrap()).unwrap();
+        fs::write(&s.saved, "").unwrap();
+        assert!(s.list().is_err(), "what can't be read isn't empty");
+        fs::remove_file(&s.saved).unwrap();
         save(&s, "b", "one");
         save(&s, "a", "one");
-        let names = |s: &Store| s.list().into_iter().map(|s| s.name).collect::<Vec<_>>();
+        let names = |s: &Store| s.list().unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(&s), ["a", "b"]);
         // One that is given up leaves nothing, and the old one stays.
         drop(s.begin("i", "i").unwrap());
@@ -567,7 +602,7 @@ mod tests {
         assert_eq!(s.find("a").unwrap().from, "two");
         assert_eq!(fs::read_to_string(s.recipe("a")).unwrap(), "two");
         s.tidy();
-        assert_eq!(s.entries(), [".lock", ".names", "a", "b"]);
+        assert_eq!(s.entries().unwrap(), [".lock", "a", "b"]);
         s.remove("a", &Over::Any).unwrap();
         assert!(s.remove("a", &Over::Any).is_err());
         assert_eq!(names(&s), ["b"]);
@@ -600,7 +635,7 @@ mod tests {
         // One that can't be read is there, too.
         fs::write(s.dir("a").join(ABOUT), "{}").unwrap();
         fs::create_dir(s.dir("half")).unwrap();
-        let all = s.list();
+        let all = s.list().unwrap();
         assert!(all.len() == 2 && all.iter().all(|s| s.damaged), "{all:?}");
         let e = s.get("a").unwrap_err();
         assert!(e.message.contains("can't be read"), "{}", e.message);
@@ -639,14 +674,14 @@ mod tests {
         assert!(s.find("a").is_none());
         // While one is replaced, the old one isn't brought back.
         save(&s, "a", "one");
-        let names = s.names().unwrap();
+        let held = s.hold("a").unwrap();
         fs::rename(s.dir("a"), s.old("a")).unwrap();
         std::thread::scope(|scope| {
             let found = scope.spawn(|| store(&t).find("a"));
             std::thread::sleep(Duration::from_millis(200));
             assert!(!s.dir("a").exists());
             fs::rename(s.old("a"), s.dir("a")).unwrap();
-            drop(names);
+            drop(held);
             assert_eq!(found.join().unwrap().unwrap().from, "one");
         });
     }
@@ -676,8 +711,15 @@ mod tests {
         fs::write(left.join(ABOUT), "{}").unwrap();
         // Killed when the old one had gone and the new one wasn't there.
         fs::rename(s.dir("a"), s.saved.join(".old.a")).unwrap();
-        assert_eq!(s.list().len(), 1, "it is back");
+        assert_eq!(s.list().unwrap().len(), 1, "it is back");
         assert!(s.dir("a").exists());
+        // The same for tidying, which doesn't look for it first.
+        fs::rename(s.dir("a"), s.old("a")).unwrap();
+        fs::create_dir(s.saved.join(".new.2")).unwrap();
+        fs::remove_dir_all(&left).unwrap();
+        assert_eq!(s.tidy(), 1);
+        assert!(s.dir("a").exists() && !s.old("a").exists());
+        fs::create_dir(&left).unwrap();
         // Not while one is at work.
         let new = s.begin("i", "i").unwrap();
         assert_eq!(s.tidy(), 0);
@@ -691,12 +733,39 @@ mod tests {
             err.contains("Removed what 2 interrupted snapshot(s) left"),
             "{err}"
         );
-        assert_eq!(s.entries(), [".lock", ".names", "a"]);
+        assert_eq!(s.entries().unwrap(), [".lock", "a"]);
         assert_eq!(s.find("a").unwrap().from, "one");
         // The same, and then its name is removed: that doesn't bring back the old one.
         fs::create_dir(s.old("a")).unwrap();
         assert_eq!(t.run(&["prune", "a", "-y"]).0, 0);
-        assert!(s.list().is_empty() && !s.old("a").exists());
+        assert!(s.list().unwrap().is_empty() && !s.old("a").exists());
+    }
+
+    /// Whatever keeps it from getting its name back.
+    #[cfg(unix)]
+    #[test]
+    fn the_only_copy_is_never_tidied_away() {
+        let t = TestEnv::new();
+        let s = store(&t);
+        save(&s, "a", "one");
+        save(&s, "b", "one");
+        fs::rename(s.dir("a"), s.old("a")).unwrap();
+        // While another one is read.
+        let (_, held) = s.get("b").unwrap();
+        s.tidy();
+        assert!(s.old("a").exists());
+        drop(held);
+        // Something is in the way that is no folder.
+        std::os::unix::fs::symlink("nowhere", s.dir("a")).unwrap();
+        assert_eq!(t.run(&["prune"]).0, 0);
+        assert_eq!(fs::read_to_string(s.old("a").join(RECIPE)).unwrap(), "one");
+        assert_eq!(s.find("a").unwrap().from, "one", "it is still known");
+        let new = s.begin("i", "i").unwrap();
+        assert!(s.put(&new, &about("a", "two"), &Over::Any).is_err());
+        assert!(s.old("a").exists());
+        fs::remove_file(s.dir("a")).unwrap();
+        assert_eq!(s.find("a").unwrap().from, "one");
+        assert!(s.dir("a").exists());
     }
 
     #[test]

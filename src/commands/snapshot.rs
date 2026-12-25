@@ -26,9 +26,11 @@
 //!
 //! **Nothing is stopped or replaced before it is known to work.** With `--stop` all is done once with
 //! the running server first ([`How::Trial`]): that finds what doesn't fit, names that this disk can't
-//! have, and a recipe that can't be built. Each copy's recipe is built here before it gets its name. If
-//! something fails after the stop all the same, the box stays, and the same command works again for
-//! [`KEPT`] ([`Down`]); the archive may then wait in `/run`, too, where the server no longer writes.
+//! have, and a recipe that can't be used. Each copy's recipe is read here before it gets its name. If
+//! something fails after the stop all the same, the box stays for [`KEPT`], and the same command goes on
+//! from there, with `--stop` or without ([`look`]). The archive may then wait in `/run`, too, where the
+//! server no longer writes ([`Guest::packed`]). An error says what is true of the box then: it is asked
+//! ([`explain`]).
 //!
 //! **What isn't in it is said:** what [`crate::tree::unpack`] leaves out, and programs, as the runtime
 //! makes no file of a recipe executable. Files that a recipe can't have, or beyond the [`MAX_FILES`] that
@@ -36,10 +38,10 @@
 //! ([`saved::LEFT_OUT`]).
 //!
 //! `--json`: `{name, box, server, path, files, bytes, saved_at, stopped, warnings}`. An error's `details`
-//! have `server` (`running`, `stopping`, `stopped`), once stopped `files_kept_s`, and
-//! `saving: "off"` when that couldn't be turned on again.
+//! have `server` (`running`, `stopping`, `stopped` or `gone`; none if the box doesn't answer), once
+//! stopped `files_kept_s`, and `saving: "off"` when that couldn't be turned on again.
 
-use super::cp::{Guest, STEP, Scratch, Stage, WORK, broke_off, failed, full, on_archive};
+use super::cp::{Guest, Packed, RUN, Room, STEP, Scratch, TMP_MEASURED, broke_off, on_archive};
 use super::{Out, find_box};
 use crate::api::{ExecRequest, Snapshot};
 use crate::cli::SnapshotArgs;
@@ -47,7 +49,6 @@ use crate::error::{Error, Result, code, exit};
 use crate::recipe::{self, Layers, MAX_FILES, RECIPE, SERVER_JAR};
 use crate::saved::{self, LEFT_OUT, Over, SERVER, Saved, Store};
 use crate::tree::{self, Sum};
-use crate::ui::Ui;
 use crate::units;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -74,7 +75,8 @@ const MARK: &str = "/tmp/propel-box-save-off";
 
 /// Loads [`HOLD`], $2, into the server's JVM, by way of the folder $1; once is enough.
 const ARM: &str = r#"[ ! -e "$1/armed" ] || exit 0
-rm -rf -- "$1"; mkdir -m 700 -- "$1" && cd -- "$1" && printf %s "$2" > Hold.java || exit
+rm -rf -- "$1"; mkdir -m 700 -- "$1" && cd -- "$1" && printf %s "$2" > Hold.java &&
+echo 0000000000 > time || exit
 PATH=$PATH:/opt/jdk/bin
 small='-J-Xmx64m -J-XX:+UseSerialGC -J-XX:TieredStopAtLevel=1'
 javac $small Hold.java && echo 'Agent-Class: Hold' > manifest &&
@@ -85,18 +87,23 @@ done
 said=$(jcmd $small "$pid" JVMTI.agent_load "$1/hold.jar" "$1")
 case $said in *"return code: 0"*) : > armed ;; *) printf '%s\n' "$said" >&2; exit 1; esac"#;
 
-/// Waits up to $2 tenths of a second for the file `stopped` in the folder $1, where [`HOLD`] writes when
-/// the server had stopped. Says how many seconds ago that was, or nothing.
-const WAIT: &str = r#"n=0
+/// Notes in the folder $1 that the server is told to stop.
+const ASK: &str = r#": > "$1/asked""#;
+
+/// What the server does ([`Server`]), waiting up to $2 tenths of a second for it to have stopped: that is
+/// when [`HOLD`] writes since when into the folder $1. Says how many seconds ago that was; else `asked` if
+/// it was told to stop, or `runs`.
+const LOOK: &str = r#"n=0
 until [ -e "$1/stopped" ]; do
-  [ "$n" -lt "$2" ] || exit 0
+  if [ "$n" -ge "$2" ]; then
+    if [ -e "$1/asked" ]; then echo asked; else echo runs; fi
+    exit
+  fi
   n=$((n + 1)); sleep 0.1
 done
-now=$(date +%s); at=$(cat "$1/stopped"); echo $((now - ${at:-$now}))"#;
-
-/// Notes in the folder $1 that the server is told to stop; and says `asked` if it was.
-const ASK: &str = r#": > "$1/asked""#;
-const ASKED: &str = r#"[ ! -e "$1/asked" ] || echo asked"#;
+now=$(date +%s); read -r at < "$1/stopped"
+[ "${at:-0}" -gt 0 ] || at=$now
+echo $((now - at))"#;
 
 /// Which Fabric loader is there.
 const LOADER: &str = "ls libraries/net/fabricmc/fabric-loader 2>/dev/null; :";
@@ -105,11 +112,10 @@ const LOADER: &str = "ls libraries/net/fabricmc/fabric-loader 2>/dev/null; :";
 const SET_MARK: &str = r#"if [ -e "$1" ]; then echo there; else : > "$1"; fi"#;
 const NO_MARK: &str = r#"rm -f -- "$1""#;
 
-/// Packs the server directory, without what is made again and what the recipe has. $1: the server jar,
-/// or empty: not that; $2: `measure` to say only how large the archive is. Exits 1 when files changed
-/// meanwhile.
+/// Packs the server directory, without what is made again and what the recipe has. With an $1 it says only
+/// how large the archive is. $2: the server jar, or empty: not that. Exits 1 when files changed meanwhile.
 const PACK: &str = on_archive!(
-    r#"jar=$1 measure=$2; shift 2
+    r#"measure=$1 jar=$2; shift 2
 for f in * .[!.]*; do
   if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi
   case $f in
@@ -180,26 +186,26 @@ pub fn snapshot(out: &Out<'_>, a: &SnapshotArgs) -> Result<u8> {
         job: "Saving",
         spinner: ui.spin(&format!("{what} {}", inst.handle())),
     };
-    let mut state = State::default();
+    let mut saving_off = false;
     let of = Of {
         store: &store,
         name,
         snap: &snap,
         kept: kept.as_ref(),
     };
-    let took = take(&guest, &of, &over, a.stop, &mut state);
+    let took =
+        take(&guest, &of, &over, a.stop, &mut saving_off).map_err(|e| explain(&guest, a.stop, saving_off, e));
     guest.spinner.finish();
-    let mut took = match took {
-        Ok(took) => took,
-        Err(e) => return Err(state.explain(out, &mut ui, inst.handle(), a.stop, e)),
-    };
-    if state.saving_off {
-        let (what, help) = saving_off(inst.handle());
-        took.warnings.push(format!("{what}: {help}"));
+    let mut took = took?;
+    if saving_off {
+        took.warnings.push(still_off(inst.handle()));
     }
     if a.stop {
         let what = if took.lost {
-            Some("some of its files aren't here".to_owned())
+            Some(format!(
+                "it has files that aren't here, for {} after its stop",
+                units::human_duration(KEPT)
+            ))
         } else {
             super::manage::end(&client, &inst).err().map(|e| e.message)
         };
@@ -212,7 +218,7 @@ pub fn snapshot(out: &Out<'_>, a: &SnapshotArgs) -> Result<u8> {
     if out.json {
         out.json_out(&json!({
             "name": s.name, "box": s.from, "server": s.server, "path": dir, "files": s.files,
-            "bytes": s.bytes, "saved_at": s.saved_at, "stopped": a.stop, "warnings": took.warnings,
+            "bytes": s.bytes, "saved_at": s.saved_at, "stopped": took.stopped, "warnings": took.warnings,
         }));
         return Ok(exit::PASS);
     }
@@ -229,7 +235,12 @@ pub fn snapshot(out: &Out<'_>, a: &SnapshotArgs) -> Result<u8> {
         ),
         Some(started.elapsed()),
     );
-    if !a.stop {
+    if took.stopped && !a.stop {
+        ui.detail(&format!(
+            "Its server had stopped before, so all is as the plugins left it. The box ends by itself, {} after the stop",
+            units::human_duration(KEPT)
+        ));
+    } else if !a.stop {
         ui.detail("Plugin data is as the plugins last wrote it; with --stop they write all they have first");
     }
     ui.detail(&format!(
@@ -263,6 +274,8 @@ struct Took {
     warnings: Vec<String>,
     /// Whether a file isn't in it that is in the box.
     lost: bool,
+    /// Whether the server had stopped.
+    stopped: bool,
 }
 
 /// What is saved: the box's snapshot and kept recipe, and as what.
@@ -273,79 +286,96 @@ struct Of<'a> {
     kept: Option<&'a Table>,
 }
 
-/// What the box is like now, for when something fails.
-#[derive(Default)]
-struct State {
-    /// Set once `stop` is sent.
-    down: Option<Down>,
-    /// Its saving couldn't be turned on again.
-    saving_off: bool,
-}
-
-/// A server that was told to stop.
-enum Down {
+/// What the box's server does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Server {
+    Runs,
+    /// It was told to stop, and hasn't yet.
     Stopping,
-    /// It had stopped `ago` before `seen`.
-    Stopped {
-        ago: Duration,
-        seen: Instant,
-    },
+    /// It stopped that long ago, and [`HOLD`] keeps its files.
+    Stopped(Duration),
 }
 
-impl State {
-    /// `e` with what it means for the box, which people read first.
-    fn explain(&self, out: &Out<'_>, ui: &mut Ui, name: &str, stop: bool, mut e: Error) -> Error {
-        if self.saving_off {
-            let (what, help) = saving_off(name);
-            ui.warning(&what);
-            ui.detail(&help);
-            e = e.add_details(json!({"saving": "off"}));
-            if out.json {
-                e.hint = Some(format!("{what}: {help}"));
-            }
+/// Asks the box ([`LOOK`]), for up to `most` until the server has stopped.
+fn look(guest: &Guest<'_>, most: Duration) -> Result<Server> {
+    let tenths = (most.as_millis() / 100).to_string();
+    let said = guest.done("look at its server", LOOK, [HELD.to_owned(), tenths], STEP)?;
+    match said.trim() {
+        "runs" => Ok(Server::Runs),
+        "asked" => Ok(Server::Stopping),
+        ago => {
+            let ago = ago.parse().map_err(|_| broke_off())?;
+            Ok(Server::Stopped(Duration::from_secs(ago)))
         }
-        let again = "run the same command again";
-        let (what, help, details) = match &self.down {
-            None if !stop => return e,
-            None => {
-                let what = format!("{name} goes on running: nothing was stopped or changed");
-                return e.with_detail(what).add_details(json!({"server": "running"}));
-            }
-            Some(Down::Stopping) => (
-                format!("The server of {name} is stopping, and nothing is saved yet"),
-                format!(
-                    "Its files stay for {} once it has stopped: {again}",
-                    units::human_duration(KEPT)
-                ),
-                json!({"server": "stopping"}),
-            ),
-            Some(Down::Stopped { ago, seen }) => {
-                let left = KEPT.saturating_sub(*ago + seen.elapsed()).as_secs();
-                (
-                    format!("The server of {name} has stopped, and nothing is saved yet"),
-                    format!(
-                        "Its files stay for another {}: {again}",
-                        units::human_age(Duration::from_secs(left))
-                    ),
-                    json!({"server": "stopped", "files_kept_s": left}),
-                )
-            }
-        };
-        ui.warning(&what);
-        ui.detail(&help);
-        if out.json {
-            e.hint = Some(format!("{what}. {help}"));
-        }
-        e.add_details(details)
     }
 }
 
+/// `e` with what is true of the box now: asked, not concluded from what was done to it. Last of all, and in
+/// the hint for programs too, where the files of a stopped server are.
+fn explain(guest: &Guest<'_>, stop: bool, saving_off: bool, mut e: Error) -> Error {
+    if e.code == code::ENV_UNSUPPORTED {
+        return e; // It can't be asked, nor was anything done.
+    }
+    let name = guest.name;
+    // After a stop signal, too.
+    let (server, live) = guest.client.calmly(|| {
+        let server = look(guest, Duration::ZERO).ok();
+        let gone = || match guest.client.instance(guest.id) {
+            Ok(i) => !i.is_live(),
+            Err(e) => e.code == code::NOT_FOUND,
+        };
+        (server, server.is_some() || !gone())
+    });
+    let ways = format!(
+        "run the same command again, or take them out folder by folder with 'propel box cp {name}:FOLDER .'"
+    );
+    let (help, details) = match server {
+        Some(Server::Runs) => {
+            if stop {
+                e = e.with_detail(format!("{name} goes on running: nothing was stopped or changed"));
+            }
+            (None, json!({"server": "running"}))
+        }
+        Some(Server::Stopping) => (
+            Some(format!(
+                "The server of {name} was told to stop. Once it has, its files stay in the box for {}: {ways}",
+                units::human_duration(KEPT)
+            )),
+            json!({"server": "stopping"}),
+        ),
+        Some(Server::Stopped(ago)) => {
+            let left = KEPT.saturating_sub(ago);
+            (
+                Some(format!(
+                    "The server of {name} has stopped, and its files stay in the box for another {}: {ways}",
+                    units::human_age(left)
+                )),
+                json!({"server": "stopped", "files_kept_s": left.as_secs()}),
+            )
+        }
+        None if live => {
+            e = e.with_detail(format!("{name} doesn't say what its server does now"));
+            (None, json!({}))
+        }
+        None => {
+            e = e.with_detail(format!("{name} has ended, and what was in it is gone"));
+            (None, json!({"server": "gone"}))
+        }
+    };
+    e = e.add_details(details);
+    let off = saving_off && live && !matches!(server, Some(Server::Stopping | Server::Stopped(_)));
+    if off {
+        e = e.add_details(json!({"saving": "off"}));
+    }
+    let hints = [e.hint.take(), off.then(|| still_off(name)), help];
+    let hints: Vec<String> = hints.into_iter().flatten().collect();
+    e.hint = Some(hints.join(". ")).filter(|h| !h.is_empty());
+    e
+}
+
 /// That automatic saving is off, and how to turn it on.
-fn saving_off(name: &str) -> (String, String) {
-    (
-        format!("Automatic saving of {name} is still off"),
-        format!("'propel box exec {name} save-on' turns it on"),
-    )
+fn still_off(name: &str) -> String {
+    format!("Automatic saving of {name} is still off: 'propel box exec {name} save-on' turns it on")
 }
 
 /// How a box is copied.
@@ -360,43 +390,43 @@ enum How {
 }
 
 /// Saves the box.
-fn take(guest: &Guest<'_>, of: &Of<'_>, over: &Over, stop: bool, state: &mut State) -> Result<Took> {
+fn take(guest: &Guest<'_>, of: &Of<'_>, over: &Over, stop: bool, saving_off: &mut bool) -> Result<Took> {
     of.store.tidy();
     // Before the box is touched: whether there is a place for it.
     let new = of.store.begin(guest.id, guest.name)?;
-    let how = if stop { How::Stopped } else { How::Running };
-    if stop {
-        // An earlier one of these may have stopped it already, or it is just stopping.
-        let asked = guest.done("look at its server", ASKED, [HELD.to_owned()], STEP)?;
-        if asked.trim().is_empty() || !goes_down(guest, state, SAVE)? {
-            state.down = None;
-            guest.spinner.substatus("trying it first");
-            let flushed = console(guest, "save-all flush", Some(SAVED), TRIAL_SAVE);
-            if let Err(e) = flushed
-                && !unsaid(&e)
-            {
-                return Err(e);
-            }
-            let trial = new.dir.join("trial");
-            let took = copy(guest, of, &trial, How::Trial, state)?;
-            if took.lost {
-                let mut e = Error::invalid("This disk can't have some of its files");
-                e.detail = took.warnings;
-                return Err(
-                    e.with_hint("Give them other names, or save it without --stop: then the box stays")
-                );
-            }
-            std::fs::remove_dir_all(&trial).map_err(|e| Error::io(trial.display(), &e))?;
-            stop_server(guest, state)?;
+    // An earlier one of these may have stopped it already, or it is just stopping.
+    let mut down = match look(guest, Duration::ZERO)? {
+        Server::Runs => false,
+        Server::Stopping => goes_down(guest, SAVE)?,
+        Server::Stopped(_) => true,
+    };
+    if stop && !down {
+        guest.spinner.substatus("trying it first");
+        let flushed = console(guest, "save-all flush", Some(SAVED), TRIAL_SAVE);
+        if let Err(e) = flushed
+            && !unsaid(&e)
+        {
+            return Err(e);
         }
+        let trial = new.dir.join("trial");
+        let took = copy(guest, of, &trial, How::Trial, saving_off)?;
+        if took.lost {
+            let mut e = Error::invalid("This disk can't have some of its files");
+            e.detail = took.warnings;
+            return Err(e.with_hint("Give them other names, or save it without --stop: then the box stays"));
+        }
+        std::fs::remove_dir_all(&trial).map_err(|e| Error::io(trial.display(), &e))?;
+        stop_server(guest)?;
+        down = true;
     }
-    let took = copy(guest, of, &new.dir, how, state)?;
+    let how = if down { How::Stopped } else { How::Running };
+    let took = copy(guest, of, &new.dir, how, saving_off)?;
     of.store.put(&new, &took.saved, over)?;
     Ok(took)
 }
 
 /// Copies the box into the folder `dir`, as a saved server but for its `saved.json`.
-fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, state: &mut State) -> Result<Took> {
+fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, saving_off: &mut bool) -> Result<Took> {
     let mut warnings = Vec::new();
     let props = guest.done("read its server.properties", "cat server.properties", [], STEP)?;
     let props = properties(&props);
@@ -406,7 +436,7 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, state: &mut State)
     };
     if of.kept.is_none() {
         warnings.push(format!(
-            "The recipe that {} was started with isn't here: its server, memory and server.properties \
+            "The recipe that {} was started with isn't here, or can't be read: its server, memory and server.properties \
              are saved, but no Java options or other settings",
             guest.name
         ));
@@ -418,11 +448,13 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, state: &mut State)
     let (scratch, f) = Scratch::new(guest.ctx)?;
     {
         let packed = if how == How::Running {
-            quietly(guest, state, || pack(guest, jar.is_some(), how))?
+            quietly(guest, saving_off, || pack(guest, jar.is_some(), how))?
         } else {
             pack(guest, jar.is_some(), how)?
         };
-        warnings.extend(packed.note);
+        if packed.said.status == 1 {
+            warnings.push(changed(&packed.said.stderr));
+        }
         guest.receive(&packed.stage, f, packed.len)?;
     }
     let server = dir.join(SERVER);
@@ -493,13 +525,13 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, state: &mut State)
         of.name, guest.name
     );
     std::fs::write(&file, text).map_err(|e| Error::io(file.display(), &e))?;
-    guest.spinner.substatus("looking whether a server starts from it");
+    guest.spinner.substatus("checking its recipe");
     let layers = Layers {
         recipe: Some(file),
         ..Layers::default()
     };
     recipe::build(&layers, &guest.ctx.temp).map_err(|mut e| {
-        e.message = format!("No server would start from this copy: {}", e.message);
+        e.message = format!("The recipe of this copy can't be used: {}", e.message);
         e
     })?;
     guest.ctx.check_stopped()?;
@@ -516,91 +548,38 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, state: &mut State)
         saved,
         warnings,
         lost: unpacked.lost,
+        stopped: how == How::Stopped,
     })
 }
 
-/// An archive that waits in the box.
-struct Packed<'g, 'a> {
-    stage: Stage<'g, 'a>,
-    len: u64,
-    /// What to say about it.
-    note: Option<String>,
-}
-
 /// Packs the server directory in the box, with the server's jar if `jar`.
-fn pack<'g, 'a>(guest: &'g Guest<'a>, jar: bool, how: How) -> Result<Packed<'g, 'a>> {
+fn pack<'g>(guest: &'g Guest<'_>, jar: bool, how: How) -> Result<Packed<'g, 'g>> {
     let what = format!("pack the files of {}", guest.name);
     let jar = if jar { SERVER_JAR } else { "" };
-    let args = |stage: &Stage<'_, '_>, measure: &str| [stage.dir.clone(), jar.to_owned(), measure.to_owned()];
-    let hint = "Copy its folders one at a time with 'propel box cp', or remove what is large and can be made \
-                again. A new box can have more room: tmp_mib under [vm] in its recipe (default 256)";
-    if how == How::Trial {
-        let stage = Stage::new(guest, None);
-        let free = stage.open()?.tmp;
-        let need = guest.done(&what, PACK, args(&stage, "measure"), WORK)?;
-        let need: u64 = need.trim().parse().map_err(|_| broke_off())?;
-        // It may write a little more until it has stopped.
-        if let Some(free) = free
-            && need + need / 8 > free
-        {
-            return Err(Error::invalid(format!(
-                "Packed, its files take {}, and {} has {} for that in its /tmp",
-                units::human_bytes(need),
-                guest.name,
-                units::human_bytes(free)
-            ))
-            .with_hint(hint));
-        }
-    }
-    // The server that has stopped writes nothing to /run any more.
-    let places: &[&str] = if how == How::Stopped {
-        &["/tmp", "/run"]
-    } else {
-        &["/tmp"]
+    let rooms: &[Room] = match how {
+        // Its server goes on writing to /run.
+        How::Running | How::Trial => &[TMP_MEASURED],
+        How::Stopped => &[TMP_MEASURED, RUN],
     };
-    let mut tried = places.iter();
-    loop {
-        let stage = Stage::at(guest, tried.next().copied().unwrap_or("/tmp"));
-        stage.open()?;
-        let r = guest.run(&what, PACK, args(&stage, ""), WORK)?;
-        if full(&r) {
-            if tried.len() > 0 {
-                continue;
-            }
-            return Err(failed(&what, &r).with_hint(hint));
-        }
-        let len = match (r.status, r.stdout.trim().parse::<u64>()) {
-            (0 | 1, Ok(len)) => len,
-            (0, Err(_)) => return Err(broke_off()),
-            _ => return Err(failed(&what, &r)),
-        };
-        let note = (r.status == 1).then(|| changed(&r.stderr));
-        return Ok(Packed { stage, len, note });
-    }
-}
-
-/// Whether the server's files wait for us, for up to `most`.
-fn stopped(guest: &Guest<'_>, most: Duration) -> Result<Option<Down>> {
-    let tenths = (most.as_millis() / 100).to_string();
-    let said = guest.done("look at its server", WAIT, [HELD.to_owned(), tenths], STEP)?;
-    if said.trim().is_empty() {
-        return Ok(None);
-    }
-    let ago = said.trim().parse().map_err(|_| broke_off())?;
-    Ok(Some(Down::Stopped {
-        ago: Duration::from_secs(ago),
-        seen: Instant::now(),
-    }))
+    guest
+        .packed(&what, PACK, &[jar.to_owned()], rooms)
+        .map_err(|mut e| {
+            // Of too little room. Where it has stopped, [`explain`] says what helps.
+            e.hint = e.hint.filter(|_| how != How::Stopped).map(|_| {
+                "Copy its folders one at a time with 'propel box cp', or remove what is large and can be \
+                 made again. A new box can have more room: tmp_mib under [vm] in its recipe (default 256)"
+                    .to_owned()
+            });
+            e
+        })
 }
 
 /// Whether the server that was told to stop has done so `within` that time.
-fn goes_down(guest: &Guest<'_>, state: &mut State, within: Duration) -> Result<bool> {
+fn goes_down(guest: &Guest<'_>, within: Duration) -> Result<bool> {
     guest.spinner.substatus("the server is stopping");
-    state.down = Some(Down::Stopping);
     let end = Instant::now() + within;
     loop {
-        if let Some(down) = stopped(guest, Duration::from_secs(3))? {
-            state.down = Some(down);
+        if matches!(look(guest, Duration::from_secs(3))?, Server::Stopped(_)) {
             return Ok(true);
         }
         guest.ctx.check_stopped()?;
@@ -611,17 +590,16 @@ fn goes_down(guest: &Guest<'_>, state: &mut State, within: Duration) -> Result<b
 }
 
 /// Ends the server in the ordinary way, but keeps the box.
-fn stop_server(guest: &Guest<'_>, state: &mut State) -> Result<()> {
+fn stop_server(guest: &Guest<'_>) -> Result<()> {
     let what = "get ready to keep the files of a stopped server";
     guest.spinner.substatus("getting ready");
     guest.done(what, ARM, [HELD.to_owned(), HOLD.to_owned()], STEP)?;
-    guest.done(what, ASK, [HELD.to_owned()], STEP)?;
     guest.ctx.check_stopped()?;
-    state.down = Some(Down::Stopping);
+    guest.done(what, ASK, [HELD.to_owned()], STEP)?;
     let asked = console(guest, "stop", None, SAVE);
     // Without an answer it may be stopping all the same.
     let within = if asked.is_ok() { SAVE } else { Duration::ZERO };
-    if goes_down(guest, state, within)? {
+    if goes_down(guest, within)? {
         return Ok(());
     }
     asked?;
@@ -655,8 +633,8 @@ fn console(guest: &Guest<'_>, line: &str, expect: Option<&str>, within: Duration
 }
 
 /// Does `work` while the worlds' files stay as they are, saved just before. Saving goes on afterwards as
-/// it was, whatever happened; `state` says if it doesn't.
-fn quietly<T>(guest: &Guest<'_>, state: &mut State, work: impl FnOnce() -> Result<T>) -> Result<T> {
+/// it was, whatever happened; `saving_off` says if it doesn't.
+fn quietly<T>(guest: &Guest<'_>, saving_off: &mut bool, work: impl FnOnce() -> Result<T>) -> Result<T> {
     let marked = guest.done("take a note", SET_MARK, [MARK.to_owned()], STEP)?;
     let said = console(guest, "save-off", None, SAVE);
     // Off by someone else, unless one of these was killed. Without an answer it may be off now.
@@ -679,7 +657,7 @@ fn quietly<T>(guest: &Guest<'_>, state: &mut State, work: impl FnOnce() -> Resul
     guest.client.calmly(|| {
         if was_on && console(guest, "save-on", None, SAVE).is_err() {
             // The mark stays, for the next one to turn it on.
-            state.saving_off = true;
+            *saving_off = true;
         } else {
             let _ = guest.done("remove a note", NO_MARK, [MARK.to_owned()], STEP);
         }
@@ -781,7 +759,8 @@ fn unescaped(s: &str) -> String {
 }
 
 /// The value `v` as a recipe has it: the runtime writes it into the file as it is, so what means
-/// something else there has its `\`.
+/// something else there has its `\`, and what isn't ASCII too: 1.19.4, say, reads the
+/// file as Latin-1.
 fn escaped(v: &str) -> String {
     let mut out = String::new();
     for c in v.chars() {
@@ -792,7 +771,12 @@ fn escaped(v: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\x0c' => out.push_str("\\f"),
             ' ' if out.is_empty() => out.push_str("\\ "),
-            c => out.push(c),
+            c if c.is_ascii() => out.push(c),
+            c => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
         }
     }
     out
@@ -816,7 +800,11 @@ fn settings(props: &BTreeMap<String, String>, warnings: &mut Vec<String>) -> Tab
             "server-port" => Some("Propel gives every server its port"),
             "level-name" if level(props) != v => Some("that is no folder's name"),
             // The runtime writes a key as it is, too.
-            _ if k.is_empty() || k.contains(['=', ':', '\\', '\n', '\r']) || k.contains(BLANK) => {
+            _ if k.is_empty()
+                || !k.is_ascii()
+                || k.contains(['=', ':', '\\', '\n', '\r'])
+                || k.contains(BLANK) =>
+            {
                 Some("a recipe can't name it")
             }
             _ => None,
@@ -825,7 +813,15 @@ fn settings(props: &BTreeMap<String, String>, warnings: &mut Vec<String>) -> Tab
             warnings.push(format!("Left out {k}={v} of server.properties: {why}"));
             continue;
         }
-        out.insert(k.clone(), recipe::prop_value(&escaped(v)));
+        let mut value = escaped(v);
+        if k == "level-name" && value != *v {
+            // The runtime puts the world into the folder of just that name.
+            value.clone_from(v);
+            warnings.push(format!(
+                "An older Minecraft (1.19.4, say) reads level-name={v} as another name, and starts with a new world"
+            ));
+        }
+        out.insert(k.clone(), recipe::prop_value(&value));
     }
     out
 }
@@ -892,13 +888,8 @@ fn own_jar(guest: &Guest<'_>, server: &Path, jar: &Path, base: &Table) -> Result
         return Ok(());
     }
     let sha = base.get("server").and_then(|s| s.get("sha256")?.as_str());
-    let same = jar.is_absolute()
-        && sha.is_some()
-        && crate::inputs::sha256_file(jar)
-            .ok()
-            .map(|(sha, _)| sha)
-            .as_deref()
-            == sha;
+    let here = jar.is_absolute() && jar.exists();
+    let same = here && Some(crate::inputs::sha256_file(jar)?.0.as_str()) == sha;
     if !same {
         return Err(Error::not_found(format!(
             "{} runs a server jar of your own, and it isn't in the box any more",
