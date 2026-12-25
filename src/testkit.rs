@@ -1523,6 +1523,7 @@ impl TestEnv {
         let signal: &'static AtomicI32 = Box::leak(Box::new(AtomicI32::new(0)));
         Ctx {
             env: Env::from_pairs([("PROPEL_ENGINE", "/opt/propel/bin/propel-engine"), ("PATH", "")]),
+            dir: self.dir.path().join("work"),
             stdout: self.out.clone(),
             stderr: self.err.clone(),
             stdout_tty: false,

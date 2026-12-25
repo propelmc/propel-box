@@ -63,6 +63,7 @@ use crate::inputs::{self, Input, Slot};
 use crate::plugins::{self, Verdict};
 use crate::{tree, world};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use toml::{Table, Value};
 
@@ -204,6 +205,8 @@ impl Spec {
 pub struct Layers {
     pub spec: Option<Spec>,
     pub recipe: Option<PathBuf>,
+    /// The project's own plugin, by name: it is among `plugins`, so the recipe's is left out.
+    pub own: Option<String>,
     pub eula: bool,
     /// Host paths (a jar or a directory of jars), or `modrinth:<project>@<version>`.
     pub plugins: Vec<String>,
@@ -247,6 +250,8 @@ pub struct Built {
     pub without_join: Option<String>,
     /// Where the recipe would have put a file that a `--file` puts there now.
     pub replaced: Vec<String>,
+    /// What the recipe says of the project's own plugin ([`Layers::own`]), left out.
+    pub left_out: Vec<String>,
     /// Kept until the world is uploaded.
     _world: Option<world::Packed>,
 }
@@ -311,7 +316,7 @@ fn is_jar_name(name: &str) -> bool {
 
 /// A path plugin's jars: the file, or every `*.jar` directly in the directory (sorted, hidden
 /// skipped), each with its name.
-fn jars(path: &Path, what: &str, inside: Option<&Path>) -> Result<Vec<(PathBuf, String)>> {
+pub fn jars(path: &Path, what: &str, inside: Option<&Path>) -> Result<Vec<(PathBuf, String)>> {
     let meta =
         std::fs::metadata(path).map_err(|e| Error::invalid(format!("{what} {}: {e}", path.display())))?;
     let name_of = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
@@ -615,6 +620,53 @@ fn forget_if_missing(t: &mut Table) {
     }
 }
 
+/// The software of the server that `l` names, by its spec or else its recipe.
+pub fn software(l: &Layers) -> Result<String> {
+    if let Some(s) = &l.spec {
+        return Ok(s.software.clone());
+    }
+    let t = l.recipe.as_deref().map(load).transpose()?;
+    let kind = t
+        .as_ref()
+        .and_then(|(t, ..)| t.get("server")?.get("type")?.as_str());
+    kind.map(software_of)
+        .ok_or_else(|| recipe_invalid("server.type: missing"))
+}
+
+/// Takes the plugin called `own` out of the recipe's list, as dev does: the project's built one is
+/// there already. The jars that are gone, and the jars to skip in a directory that has others too.
+fn leave_out(t: &mut Table, dir: &Path, own: &str) -> (Vec<String>, BTreeSet<PathBuf>) {
+    let (mut gone, mut skip) = (Vec::new(), BTreeSet::new());
+    let Some(list) = t.get_mut("plugins").and_then(Value::as_array_mut) else {
+        return (gone, skip);
+    };
+    list.retain(|p| {
+        // A path that isn't there is `base_inputs`' to refuse.
+        let Some(rel) = plugin_path(p) else { return true };
+        let Ok(full) = confine(dir, rel, "") else {
+            return true;
+        };
+        let Ok(all) = jars(&full, "", None) else {
+            return true;
+        };
+        let (mine, others): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|(jar, _)| plugins::describe(jar).is_some_and(|d| d.name == own));
+        if mine.is_empty() {
+            return true;
+        }
+        if full.is_dir() {
+            let rel = rel.trim_end_matches('/');
+            gone.extend(mine.iter().map(|(_, name)| format!("{rel}/{name}")));
+        } else {
+            gone.push(rel.to_owned());
+        }
+        skip.extend(mine.into_iter().map(|(jar, _)| jar));
+        !others.is_empty()
+    });
+    (gone, skip)
+}
+
 /// The path of a `path` plugin entry (a shorthand string or a `source = "path"` table).
 fn plugin_path(v: &Value) -> Option<&str> {
     match v {
@@ -632,6 +684,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     let cli_dests = check_files(&files)?;
     let mut inputs = Vec::new();
     let mut replaced = Vec::new();
+    let mut left_out = Vec::new();
     let (mut t, base_name, lock, origin, base_dir) = match &l.recipe {
         Some(p) => {
             let (mut t, dir, file) = load(p)?;
@@ -652,7 +705,11 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
                     kept
                 });
             }
-            base_inputs(&t, &dir, &mut inputs)?;
+            let mut skip = BTreeSet::new();
+            if let Some(own) = &l.own {
+                (left_out, skip) = leave_out(&mut t, &dir, own);
+            }
+            base_inputs(&t, &dir, &skip, &mut inputs)?;
             forget_if_missing(&mut t);
             let name = t.get("name").and_then(Value::as_str).map(str::to_owned);
             let lock = std::fs::read_to_string(dir.join("propel.lock")).ok();
@@ -865,6 +922,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         auto_no_join,
         without_join,
         replaced,
+        left_out,
         _world: packed,
     })
 }
@@ -956,8 +1014,8 @@ fn single_boot(t: &Table, software: &str, inputs: &[Input]) -> std::result::Resu
     Ok(true)
 }
 
-/// The base recipe's local inputs, confined to its directory.
-fn base_inputs(t: &Table, dir: &Path, out: &mut Vec<Input>) -> Result<()> {
+/// The base recipe's local inputs, confined to its directory, without the plugin jars in `skip`.
+fn base_inputs(t: &Table, dir: &Path, skip: &BTreeSet<PathBuf>, out: &mut Vec<Input>) -> Result<()> {
     let base = dir
         .canonicalize()
         .map_err(|e| recipe_invalid(format!("the recipe's directory {}: {e}", dir.display())))?;
@@ -978,6 +1036,9 @@ fn base_inputs(t: &Table, dir: &Path, out: &mut Vec<Input>) -> Result<()> {
                 .map(str::to_owned);
             let single = full.is_file();
             for (path, name) in jars(&full, &what, Some(&base))? {
+                if skip.contains(&path) {
+                    continue;
+                }
                 let name = match &written {
                     Some(w) if single && is_jar_name(w) => w.clone(),
                     _ if single => {

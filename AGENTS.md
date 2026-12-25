@@ -41,7 +41,8 @@ stdout/stderr, platform, the engine CLI runner, the signal flag).
   socket or TCP), `api.rs` (request and response shapes), `recipe.rs` (spec + `--recipe` +
   flags → `propel.toml`), `inputs.rs` (hash and upload host files), `tree.rs` (a folder as a
   deterministic tar, and out of an untrusted one), `world.rs` (`--world`), `plugins.rs` (jar
-  descriptors, for the automatic `bake = false`), `logscan.rs` (plugin failures in a log),
+  descriptors, for the automatic `bake = false`, and which plugin it is), `project.rs` (`--project`:
+  a project's recipe and built plugin), `logscan.rs` (plugin failures in a log),
   `commands/` (`run`/`start`, `exec`/`reset`/`logs`/`stop`, `cp`, `ls`/`prune`, `--doctor`),
   `ui.rs`, `signals.rs`, `units.rs`, `error.rs`.
 
@@ -90,6 +91,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
 - **The common options mean the same everywhere** (`cli.rs`): `--json`, `-q`, `-v`, `--host`,
   `--help` and `--version`, before and after the command. No other option has a short form, but `-f` of
   `logs`.
+- **What was found is said, and an old plugin is never taken for a new one** (`project.rs`): the
+  recipe and the jar that nobody named are printed with path and age, and a choice that isn't clear
+  is an error with the names. Propel Box builds nothing.
 - **Others' servers are shown, never touched** (`commands/cache.rs::others`): `ls` says what else
   takes room and how to end it.
 

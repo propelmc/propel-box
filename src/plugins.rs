@@ -31,6 +31,46 @@ pub enum Verdict {
     Unknown(String),
 }
 
+/// Which plugin a jar is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Descriptor {
+    /// As the server calls it: with `_` for each space.
+    pub name: String,
+    pub version: Option<String>,
+}
+
+/// The plugin that `jar` is, or `None` when it is none that a server can load: no descriptor with a
+/// name, or no main class (a jar of the sources has the descriptor, too).
+pub fn describe(jar: &Path) -> Option<Descriptor> {
+    let mut z = zip::ZipArchive::new(std::fs::File::open(jar).ok()?).ok()?;
+    let text = ["paper-plugin.yml", "plugin.yml"].iter().find_map(|name| {
+        let mut text = String::new();
+        let entry = z.by_name(name).ok()?;
+        entry.take(LIMIT).read_to_string(&mut text).ok()?;
+        Some(text)
+    })?;
+    let class = scalar(&text, "main").map(|m| format!("{}.class", m.replace('.', "/")));
+    if class.is_some_and(|c| z.index_for_name(&c).is_none()) {
+        return None;
+    }
+    Some(Descriptor {
+        name: scalar(&text, "name")?.replace(' ', "_"),
+        version: scalar(&text, "version"),
+    })
+}
+
+/// The value of a descriptor's top-level `key`, one plain or quoted word on its line.
+fn scalar(yaml: &str, key: &str) -> Option<String> {
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
+    let value = yaml.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim_end().trim_matches(['"', '\'']) == key && !l.starts_with([' ', '\t'])).then_some(v)
+    })?;
+    let value = value.split(" #").next().unwrap_or_default().trim();
+    let value = value.trim_matches(['"', '\'']);
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 /// Reads `jar`'s `paper-plugin.yml` (else `plugin.yml`).
 pub fn inspect(jar: &Path) -> Verdict {
     let f = match std::fs::File::open(jar) {

@@ -84,12 +84,14 @@ use crate::cli::{self, RunArgs, ServerArgs, StartArgs, Step};
 use crate::client::{Client, Removal};
 use crate::ctx::Env;
 use crate::error::{Error, Result, code, exit};
+use crate::project::{self, Project};
 use crate::recipe::{self, Built, Layers, Spec};
 use crate::ui::{self, Ui};
 use crate::{engine, inputs, logscan, signals, units};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Log lines shown under a failure.
@@ -99,6 +101,8 @@ const TAIL: usize = 15;
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub layers: Layers,
+    /// Whose recipe and plugin those have.
+    pub project: Option<Project>,
     pub meta: Option<Value>,
     pub name: Option<String>,
     pub wait_capacity: Duration,
@@ -112,8 +116,9 @@ pub struct Plan {
 
 impl Plan {
     /// `players`: whether something will log in (else no warmup join).
-    pub fn from_args(s: &ServerArgs, players: bool, env: &Env) -> Result<Plan> {
-        let cache_max = env
+    pub fn from_args(s: &ServerArgs, players: bool, ctx: &crate::ctx::Ctx) -> Result<Plan> {
+        let cache_max = ctx
+            .env
             .non_empty("PROPEL_BOX_CACHE_MAX")
             .map(|v| {
                 units::parse_bytes(v)
@@ -122,15 +127,26 @@ impl Plan {
             .transpose()?
             .unwrap_or(cache::CACHE_MAX);
         let spec = s.server.as_deref().map(Spec::parse).transpose()?;
-        if spec.is_none() && s.recipe.is_none() {
-            return Err(Error::invalid(
-                "Name a server (paper@1.21.4) or a recipe (--recipe propel.toml)",
-            ));
-        }
+        let dir = match &s.project {
+            Some(d) => {
+                // `.` is where it is already.
+                let parts = d.iter().flat_map(|d| d.components());
+                let parts = parts.filter(|c| *c != Component::CurDir);
+                Some(parts.fold(ctx.dir.clone(), |dir, c| dir.join(c)))
+            }
+            // Told nothing, it is the project here.
+            None if spec.is_none() && s.recipe.is_none() => {
+                if !ctx.dir.join("propel.toml").is_file() {
+                    return Err(nothing_named(&ctx.dir));
+                }
+                Some(ctx.dir.clone())
+            }
+            None => None,
+        };
         let files = s
             .files
             .iter()
-            .map(|f| cli::pair(f, "--file").map(|(d, p)| (d, std::path::PathBuf::from(p))))
+            .map(|f| cli::pair(f, "--file").map(|(d, p)| (d, PathBuf::from(p))))
             .collect::<Result<Vec<_>>>()?;
         let props = s
             .props
@@ -156,20 +172,24 @@ impl Plan {
             (_, true) => Some(false),
             _ => None,
         };
+        let mut layers = Layers {
+            spec,
+            recipe: s.recipe.clone(),
+            own: None,
+            eula: s.eula,
+            plugins: s.plugins.clone(),
+            files,
+            props,
+            world: s.world.clone(),
+            mem_mib: s.mem.as_deref().map(units::parse_mib).transpose()?,
+            bake,
+            players,
+            no_cache: s.no_cache,
+        };
+        let project = dir.map(|d| project::find(&d, &mut layers, ctx.os)).transpose()?;
         Ok(Plan {
-            layers: Layers {
-                spec,
-                recipe: s.recipe.clone(),
-                eula: s.eula,
-                plugins: s.plugins.clone(),
-                files,
-                props,
-                world: s.world.clone(),
-                mem_mib: s.mem.as_deref().map(units::parse_mib).transpose()?,
-                bake,
-                players,
-                no_cache: s.no_cache,
-            },
+            layers,
+            project,
             meta,
             name: s.name.clone(),
             wait_capacity: units::parse_duration(&s.wait_capacity)?,
@@ -179,6 +199,18 @@ impl Plan {
             snapshot_clock: s.snapshot_clock,
             cache_max,
         })
+    }
+}
+
+/// Neither a server nor a recipe, and no project in `dir`.
+fn nothing_named(dir: &Path) -> Error {
+    let e = Error::invalid("Name a server (paper@1.21.4) or a recipe (--recipe propel.toml)");
+    match project::above(dir) {
+        Some(p) => e.with_hint(format!(
+            "Or run it in {}, where the project's propel.toml is",
+            p.display()
+        )),
+        None => e.with_hint("In a folder with a propel.toml it is that project's"),
     }
 }
 
@@ -227,12 +259,21 @@ impl<'c> Session<'c> {
     /// Recipe → runtime → uploads → snapshot → server → plugin check.
     fn up(&mut self, ui: &mut Ui) -> Result<()> {
         let ctx = self.out.ctx;
+        if let Some(p) = &self.plan.project {
+            p.show(ui);
+            self.summary["project"] = p.json();
+        }
         let sp = ui.spin("Preparing the recipe");
         let built = recipe::build(&self.plan.layers, &ctx.temp);
         sp.finish();
         let built = built?;
         for d in &built.replaced {
             ui.status(&format!("--file replaces the recipe's {d}"));
+        }
+        for p in &built.left_out {
+            ui.status(&format!(
+                "{p} in the recipe is this project's own plugin: left out, as it is there already"
+            ));
         }
         if self.out.verbose > 0 {
             for l in built.toml.lines() {
@@ -921,7 +962,7 @@ fn run_and_clean_up(out: &Out<'_>, args: &RunArgs, m: &ArgMatches, report: &mut 
     let steps = cli::steps(m, args)?;
     let follows = steps.is_empty() && args.command.is_empty();
     let players = steps.is_empty() || !args.command.is_empty();
-    let plan = Plan::from_args(&args.server, players, &out.ctx.env)?;
+    let plan = Plan::from_args(&args.server, players, out.ctx)?;
     if follows && !out.ctx.stdin_tty && !out.ctx.stderr_tty {
         return Err(
             Error::invalid("Nothing to check, and no terminal to follow the server's log on")
@@ -1096,7 +1137,7 @@ fn show_ports(ui: &mut Ui, inst: &Instance) {
 
 /// The command's program. On Windows `Command` finds only `.exe` files on `PATH`, and `npm`,
 /// `npx` or `gradlew` are `.cmd`/`.bat`: a bare name is looked up with `PATHEXT`, as a shell would.
-fn program(ctx: &crate::ctx::Ctx, name: &str) -> std::path::PathBuf {
+fn program(ctx: &crate::ctx::Ctx, name: &str) -> PathBuf {
     let p = std::path::Path::new(name);
     if ctx.os != crate::ctx::Os::Windows || p.extension().is_some() || p.components().count() != 1 {
         return p.into();
@@ -1243,7 +1284,7 @@ fn follow(out: &Out<'_>, client: &Client<'_>, inst: &Instance, ui: &mut Ui) -> R
 
 /// `propel box start`.
 pub fn start(out: &Out<'_>, args: &StartArgs) -> Result<u8> {
-    let plan = Plan::from_args(&args.server, true, &out.ctx.env)?;
+    let plan = Plan::from_args(&args.server, true, out.ctx)?;
     let mut ui = out.progress();
     ui.header(&out.ctx.version);
     let mut s = Session::new(out, plan);

@@ -6,12 +6,15 @@ A `propel` module: `propel box …`, and `propel run …` for short.
 ```bash
 propel install box
 
-# A throwaway server: run console commands, check their output, clean up.
-propel run paper@1.21.4 --eula --plugin build/libs/MyPlugin.jar \
-  --exec "myplugin status" --expect "ready"
+# In your plugin's project: a throwaway server with the plugin you built. Run console commands,
+# check their output, clean up.
+propel run --exec "myplugin status" --expect "ready"
 
 # Your test suite against a fresh server (its exit code is ours).
-propel run purpur@1.21.4 --eula --plugin build/libs/MyPlugin.jar -- npm test
+propel run -- npm test
+
+# Anywhere else, or with another server: say what it is.
+propel run purpur@1.21.4 --eula --plugin build/libs/MyPlugin.jar --exec "myplugin status"
 
 # One to poke at: join it, then stop it.
 propel box start paper@1.21.4 --eula --name lab
@@ -74,6 +77,7 @@ makes a new snapshot; `paper@1.21.4#232` stays on that one.
 |---|---|
 | `SERVER` | `paper@1.21.4`, `purpur@1.21.4#2400`, `folia@…`, `velocity@…`, `fabric@…` |
 | `--recipe PATH` | start from a `propel.toml` (a `SERVER` replaces its `[server]`) |
+| `--project [DIR]` | the [project](#in-a-project) in `DIR`, or here: its `propel.toml` and the plugin it built. Meant anyway when neither a `SERVER` nor `--recipe` is given and there is a `propel.toml` here |
 | `--eula` | accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) (never implied) |
 | `--plugin PATH` | a jar, a directory of jars, or `modrinth:<project>@<version>` (repeatable) |
 | `--file DEST=PATH` | a file in the server directory, or a folder: each file in it goes to the same place under `DEST` (repeatable). It takes the place of one that the recipe puts there |
@@ -101,6 +105,33 @@ The server is always removed at the end, also after an error or Ctrl-C.
 didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable;
 `13` Propel's runtime is unavailable or full; `14` a configuration, argument or EULA problem;
 `130`/`143` interrupted before the end.
+
+## In a project
+
+In a folder with a `propel.toml` (`propel dev init` writes one), `propel run` and `propel box start`
+take its server and the plugin that the project built, and say which:
+
+```
+  ➜  Recipe  propel.toml (this project's, changed 2d3h ago)
+  ➜  Plugin  build/libs/MyPlugin.jar (this project's, built 4m10s ago)
+```
+
+Propel Box doesn't build the plugin: do that before, in CI in the step before
+(`./gradlew build && propel run --exec "myplugin status" --expect "ready"`). If a source file is newer
+than the jar, it says so and goes on.
+
+- **Which jar:** the one that `propel dev`'s last build named, else the one plugin jar in `build/libs`
+  (Maven: `target`). One with everything in it (`-all`, `-shaded`) goes before the plain one. If
+  there is none, or if it isn't clear which, that is an error; no older one is taken instead.
+- **Another server:** `propel run purpur@1.21.4 --project` runs the plugin on that one, with the rest of
+  the recipe. Without `--project`, a `SERVER` is a clean server. `--recipe PATH --project` takes that
+  recipe and the project's plugin.
+- **More plugins:** `--plugin` adds to the project's. If it is the same plugin (by its name), it takes
+  the place of the project's, and so does the project's for one in the recipe.
+- **Several projects in one build:** name the one with the plugin,
+  `propel run --recipe propel.toml --project paper`, or `--project paper` if it has its own `propel.toml`.
+- **Only the folder itself counts.** Below it, a command names the project above but doesn't take it.
+- Fabric mods and Velocity plugins: name the jar, `--recipe propel.toml --plugin JAR`.
 
 ## Options of every command
 
