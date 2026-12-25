@@ -22,6 +22,9 @@ fn on_a_terminal(t: &TestEnv) -> crate::ctx::Ctx {
     ctx
 }
 
+/// What `run` says before the log it follows.
+const FOLLOWING: &str = "Following the server log";
+
 /// Stops `ctx` with `sig` after `ms`.
 fn stop_later(flag: &'static std::sync::atomic::AtomicI32, sig: i32, ms: u64) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -211,7 +214,7 @@ fn a_run_with_nothing_to_check_needs_a_terminal() {
     // `run … 2>&1 | tee run.log` in one: Ctrl-C comes from stdin's.
     ctx.stdin_tty = true;
     ctx.signal = t.ctx().signal;
-    let h = stop_later(ctx.signal, 2, 300);
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
     let (code, _, err) = t.run_with(&ctx, &PAPER);
     h.join().unwrap();
     assert_eq!(code, 0, "{err}");
@@ -557,7 +560,7 @@ fn start_leaves_it_running() {
 fn interactive_follows_the_log_until_stopped() {
     let t = TestEnv::new();
     let ctx = on_a_terminal(&t);
-    let h = stop_later(ctx.signal, 2, 300);
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
     let (code, _, err) = t.run_with(&ctx, &PAPER);
     h.join().unwrap();
     assert_eq!(code, 0, "Ctrl-C is how it ends: {err}");
@@ -811,17 +814,7 @@ fn extra_ports_are_shown() {
     );
     // One that follows the log is stopped once it has.
     let ctx = on_a_terminal(&t);
-    let (signal, said) = (ctx.signal, t.err.clone());
-    let h = std::thread::spawn(move || {
-        let last = |b: Vec<u8>| String::from_utf8_lossy(&b).contains("Port 8200");
-        for _ in 0..2000 {
-            if last(said.lock().unwrap().clone()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        signal.store(2, Ordering::SeqCst);
-    });
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
     let (code, _, err) = t.run_with(&ctx, &["run", "--recipe", &recipe]);
     h.join().unwrap();
     assert_eq!(code, 0, "{err}");
@@ -1657,7 +1650,7 @@ fn retention_never_fails_a_run_nor_follows_a_stop() {
     cached(&t, "snp_dead", "box-dead-1", 2, 1);
     t.engine.edit_snapshot("snp_dead", &json!({"eligible": false}));
     let ctx = on_a_terminal(&t);
-    let h = stop_later(ctx.signal, 2, 300);
+    let h = t.stop_once_said(&ctx, 2, FOLLOWING);
     let (code, _, _) = t.run_with(&ctx, &PAPER);
     h.join().unwrap();
     assert_eq!(code, 0);

@@ -1558,6 +1558,23 @@ impl TestEnv {
         self.run_with(&self.ctx(), args)
     }
 
+    /// Sends `sig` to the next run on `ctx` once it has printed `text`, however long that takes.
+    pub fn stop_once_said(&self, ctx: &Ctx, sig: i32, text: &'static str) -> std::thread::JoinHandle<()> {
+        let sinks = [self.out.clone(), self.err.clone()];
+        for b in &sinks {
+            b.lock().expect("a sink").clear(); // what the run before said
+        }
+        let signal = ctx.signal;
+        std::thread::spawn(move || {
+            let said = |b: &Buf| String::from_utf8_lossy(&b.lock().expect("a sink")).contains(text);
+            let give_up = std::time::Instant::now() + Duration::from_secs(60);
+            while !sinks.iter().any(said) && std::time::Instant::now() < give_up {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            signal.store(sig, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+
     /// A file under the test directory.
     pub fn path(&self, rel: &str) -> PathBuf {
         self.dir.path().join(rel)

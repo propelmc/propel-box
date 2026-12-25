@@ -336,23 +336,14 @@ mod tests {
         let t = TestEnv::new();
         with_box(&t);
         let ctx = t.ctx();
-        let flag = ctx.signal;
-        let h = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            flag.store(2, std::sync::atomic::Ordering::SeqCst);
-        });
+        let h = t.stop_once_said(&ctx, 2, "three");
         let (code, out, _) = t.run_with(&ctx, &["logs", "b1", "--follow", "--tail", "1"]);
         h.join().unwrap();
         assert_eq!(code, 0, "Ctrl-C is how it ends");
         assert_eq!(out, "three\n");
         // Nothing to print yet: said before it waits. A SIGTERM isn't its normal end.
         let ctx = t.ctx();
-        ctx.signal.store(0, std::sync::atomic::Ordering::SeqCst);
-        let flag = ctx.signal;
-        let h = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            flag.store(15, std::sync::atomic::Ordering::SeqCst);
-        });
+        let h = t.stop_once_said(&ctx, 15, "Nothing logged since");
         let (code, _, err) = t.run_with(&ctx, &["logs", "b2", "--follow"]);
         h.join().unwrap();
         assert_eq!(code, 143);
