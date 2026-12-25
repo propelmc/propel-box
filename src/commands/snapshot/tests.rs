@@ -750,13 +750,13 @@ mod shell {
         assert!(err.contains("isn't in the box any more"), "{err}");
         assert!(err.contains("Put it back to "), "{err}");
         // For programs both hints: what is wrong, and where the files are.
-        stopped(&t, 60);
+        stopped(&t, 90);
         let (_, _, err) = t.run(&["snapshot", "lab", "-y", "--json"]);
         let v: Value = serde_json::from_str(&err).unwrap();
         let hint = v["error"]["hint"].as_str().unwrap();
         assert!(
             hint.starts_with("Put it back to ")
-                && hint.contains("for another 14m")
+                && hint.contains("for another 13m")
                 && hint.contains("propel box cp"),
             "{hint}"
         );
