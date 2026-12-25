@@ -226,8 +226,6 @@ pub struct Layers {
     /// Whether anything will log in (a `-- <COMMAND>`, or interactive): else no warmup join.
     pub players: bool,
     pub no_cache: bool,
-    /// Every plugin starts with the server.
-    pub no_layers: bool,
 }
 
 /// The recipe to build, and what it needs.
@@ -924,7 +922,6 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         table(&mut t, "vm")?.insert("memory_mib".into(), Value::Integer(i64::from(m)));
     }
 
-    let write = |t: &Table| toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")));
     let mut kept = t.clone();
     kept.retain(|k, _| !["name", "plugins", "mods", "files", "world"].contains(&k));
     if let Some(jar) = inputs.iter().find(|i| i.slot == Slot::ServerJar) {
@@ -971,7 +968,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         }
     }
 
-    let mut toml = write(&t)?;
+    let toml = write(&t)?;
     let label = label(&server_type, &t);
     let what = base_name.unwrap_or_else(|| server_type.replace(['@', '#', '+'], "-"));
     let cached_name = |toml: &str| {
@@ -988,12 +985,6 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         let without = joinless.as_ref().map(write).transpose()?;
         (cached_name(&toml), without.as_deref().map(cached_name))
     };
-    // After the names: it says how to build, not what. So the runtime takes the snapshot that is there, unless
-    // plugins were loaded late into it, and what it builds now is any later run's too.
-    if l.no_layers {
-        table(&mut t, "snapshot")?.insert("layers".into(), Value::Boolean(false));
-        toml = write(&t)?;
-    }
     Ok(Built {
         toml,
         kept,
@@ -1012,6 +1003,24 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         published,
         _world: packed,
     })
+}
+
+/// The same recipe (`propel.toml` text), whose every plugin starts with the server. It says how to build, not
+/// what, so [`Built::name`] stays. The runtime takes the snapshot of that name then, unless plugins were loaded
+/// late into it, and what it builds now is any later run's too.
+pub fn as_a_whole(toml: &str) -> Result<String> {
+    let mut t = parse(toml)?;
+    table(&mut t, "snapshot")?.insert("layers".into(), Value::Boolean(false));
+    write(&t)
+}
+
+fn parse(toml: &str) -> Result<Table> {
+    toml.parse()
+        .map_err(|e| Error::internal(format!("read the recipe: {e}")))
+}
+
+fn write(t: &Table) -> Result<String> {
+    toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")))
 }
 
 /// `<prefix><what>-<tag>`, at most 63 characters.

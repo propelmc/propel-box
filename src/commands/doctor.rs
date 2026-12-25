@@ -147,7 +147,7 @@ pub fn checks(out: &Out<'_>) -> Vec<Check> {
                     // What an update can bring, and what this backend never has.
                     let (lacking, never): (Vec<_>, Vec<_>) = crate::client::FLAG_NEEDS
                         .iter()
-                        .filter(|n| !has(n.feature))
+                        .filter(|n| !has(n.feature) && !n.needless_on(h.backend.as_deref()))
                         .partition(|n| n.possible_on(h.backend.as_deref()));
                     let inputs = crate::client::LOCAL_INPUTS;
                     let c = if !has(inputs.feature) {
@@ -343,9 +343,8 @@ mod tests {
             v["checks"][2]["summary"],
             "This runtime can't take --replay-random"
         );
-        t.set_features(&crate::testkit::features_without(
-            crate::client::SNAPSHOT_CLOCK.feature,
-        ));
+        // Nor does anybody miss `--no-layers` there: every server is built as a whole.
+        t.set_features(&["blobs", "instances.metadata", "guest.renew_entropy"]);
         let (_, out, _) = t.run(&["--doctor", "--json"]);
         assert_eq!(statuses(&out)[2].1, "pass");
         let v: Value = serde_json::from_str(&out).unwrap();

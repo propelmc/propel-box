@@ -33,7 +33,7 @@
 //! **How a new snapshot got its plugins** is a line too ([`how_built`]): that only the changed ones were
 //! loaded, or why the server started with all of them. `--json` has the runtime's own `layering` in
 //! `snapshot`. `--no-layers` has it start with all ([`crate::client::LAYERS`]; 13 on a runtime without
-//! that). The snapshot goes by the same name then, as it is the same server.
+//! that, but on gVisor, where it is always so). The snapshot goes by the same name then, as it is the same server.
 //!
 //! **A plugin failure** shows the log from the first failing line on, without what every server
 //! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
@@ -128,6 +128,8 @@ pub struct Plan {
     pub allow_plugin_errors: bool,
     pub replay_random: bool,
     pub snapshot_clock: bool,
+    /// Every plugin starts with the server.
+    pub no_layers: bool,
     /// The box snapshots' disk budget (`PROPEL_BOX_CACHE_MAX`; `0`: none).
     pub cache_max: u64,
 }
@@ -231,7 +233,6 @@ impl Plan {
             bake,
             players,
             no_cache: s.no_cache,
-            no_layers: s.no_layers,
         };
         let project = dir.map(|d| project::find(&d, &mut layers, ctx.os)).transpose()?;
         Ok(Plan {
@@ -246,6 +247,7 @@ impl Plan {
             allow_plugin_errors: s.allow_plugin_errors,
             replay_random: s.replay_random,
             snapshot_clock: s.snapshot_clock,
+            no_layers: s.no_layers,
             cache_max,
         })
     }
@@ -325,7 +327,11 @@ impl<'c> Session<'c> {
         }
         self.summary["server"] = json!({ "label": built.label, "type": built.software });
         self.client = Some(self.out.connect(ui)?);
-        let built = self.without_published(built, ui)?;
+        let mut built = self.without_published(built, ui)?;
+        // On gVisor it is always so, and an older runtime doesn't know the key.
+        if self.plan.no_layers && self.client().takes(crate::client::LAYERS)? {
+            built.toml = recipe::as_a_whole(&built.toml)?;
+        }
         let place = self.plan.from.as_ref().map_or("the recipe", |s| &s.name);
         let own = self.plan.project.as_ref().and_then(Project::plugin);
         for (p, name) in &built.left_out {
@@ -346,7 +352,6 @@ impl<'c> Session<'c> {
             (self.plan.meta.is_some(), crate::client::META),
             (self.plan.replay_random, crate::client::REPLAY_RANDOM),
             (self.plan.snapshot_clock, crate::client::SNAPSHOT_CLOCK),
-            (self.plan.layers.no_layers, crate::client::LAYERS),
         ] {
             if wanted {
                 client.require(need)?;
@@ -501,9 +506,11 @@ impl<'c> Session<'c> {
     /// How the plugins got into the new snapshot ([`how_built`]).
     fn show_how_built(&self, ui: &mut Ui, layering: &Value) {
         let verbose = self.out.verbose > 0;
-        // `--bake` asks for a start, and a saved server has the `help.yml` that a server reads only then.
+        // Whoever wants a bake asked for a start, and a saved server has the `help.yml` that is read only then.
+        let recipe = &self.built.as_ref().expect("built").toml;
+        let bakes = in_snapshot(recipe, "bake") == Some(true.into());
         let expected = [
-            (self.plan.layers.bake == Some(true)).then_some("needs_bake"),
+            bakes.then_some("needs_bake"),
             self.plan.from.as_ref().map(|_| "server_files"),
         ];
         let expected: Vec<&str> = expected.into_iter().flatten().collect();
@@ -513,12 +520,13 @@ impl<'c> Session<'c> {
         }
         for d in how_built::differs(layering, verbose) {
             ui.status(&format!(
-                "A server built as a whole (--no-layers) may differ: {d}"
+                "Noticed while loading, and maybe not so in a server built as a whole (--no-layers): {d}"
             ));
         }
         let detail = layering["detail"].as_str().unwrap_or_default();
-        if verbose && !line.ends_with(detail) {
-            detail.lines().for_each(|l| ui.detail(l));
+        if verbose {
+            let more = detail.lines().filter(|l| !line.ends_with(l));
+            more.for_each(|l| ui.detail(l));
         }
     }
 
@@ -569,21 +577,25 @@ impl<'c> Session<'c> {
             },
             force: self.plan.layers.no_cache,
             // A day, unless the recipe says how long itself.
-            max_age_s: (!has_max_age(&built.toml)).then_some(86_400),
+            max_age_s: in_snapshot(&built.toml, "max_age").is_none().then_some(86_400),
             lock: built.lock.clone(),
             origin: built.origin.clone(),
             inputs: (!built.inputs.is_empty()).then(|| inputs::uploaded(&built.inputs)),
             wait_capacity_ms: None,
             fail_on_log: self.fail_on_log()?,
         };
-        let mut again = None;
+        let mut told = Told::default();
         let wait = self.plan.wait_capacity;
-        let r = build_snapshot(self.out.ctx, self.client(), req, wait, &sp, &mut again);
+        let r = build_snapshot(self.out.ctx, self.client(), req, wait, &sp, &mut told);
         let animated = sp.animated();
         sp.finish();
         // Off a terminal it is a line already.
-        if let Some(why) = again.filter(|_| animated) {
+        if let Some(why) = told.again.filter(|_| animated) {
             ui.status(&why);
+        }
+        // Else the snapshot says it.
+        if let Some(why) = told.whole.filter(|_| r.is_err() && self.out.verbose > 0) {
+            ui.detail(&why);
         }
         let (snap, waited) = r.map_err(|e| self.build_failure(e))?;
         self.summary["snapshot"] = json!({
@@ -862,12 +874,12 @@ fn build_snapshot(
     mut req: api::CreateSnapshotRequest,
     wait: Duration,
     sp: &ui::Spinner,
-    again: &mut Option<String>,
+    told: &mut Told,
 ) -> Result<(Snapshot, Duration)> {
     let native = !wait.is_zero() && client.has(crate::client::SNAPSHOT_WAIT)?;
     req.wait_capacity_ms = native.then(|| units::millis(wait));
     let mut waits = Waits::default();
-    let mut told = false;
+    let mut waiting = false;
     // From the first refusal on, as the wait itself is counted.
     let mut deadline = None;
     loop {
@@ -875,7 +887,10 @@ fn build_snapshot(
         let r = client.build(&req, &mut |phase, msg| {
             waits.heard(msg);
             if let Some(why) = msg.strip_prefix(AGAIN) {
-                *again = Some(format!("Building again: {why}"));
+                told.again = Some(format!("Building again: {why}"));
+            }
+            if msg.starts_with(how_built::WHOLE) {
+                told.whole = Some(msg.to_owned());
             }
             if !how_built::TOLD_LATER.iter().any(|t| msg.starts_with(t)) {
                 sp.substatus(&format!("{phase}: {msg}"));
@@ -894,12 +909,21 @@ fn build_snapshot(
             return Err(out_of_room(e, waits.total(), "build"));
         }
         // One line off a terminal; on one, the latest numbers.
-        if !told || sp.animated() {
+        if !waiting || sp.animated() {
             sp.substatus(&waiting_for(&e));
-            told = true;
+            waiting = true;
         }
         ctx.pause(retry_after(&e).max(ctx.poll).min(left))?;
     }
+}
+
+/// What a build's progress said that is worth a line of its own.
+#[derive(Default)]
+struct Told {
+    /// Why it builds a snapshot that is there.
+    again: Option<String>,
+    /// Why all plugins start with the server, in the runtime's words.
+    whole: Option<String>,
 }
 
 /// How long something took, what it waited for room apart.
@@ -1000,12 +1024,10 @@ fn retry_after(e: &Error) -> Duration {
     Duration::from_secs(e.details["retry_after_s"].as_u64().unwrap_or(1))
 }
 
-/// Whether a recipe sets `snapshot.max_age`.
-fn has_max_age(toml: &str) -> bool {
-    toml.parse::<toml::Table>()
-        .ok()
-        .and_then(|t| t.get("snapshot")?.get("max_age").cloned())
-        .is_some()
+/// What a recipe has as `snapshot.<key>`.
+fn in_snapshot(toml: &str, key: &str) -> Option<toml::Value> {
+    let t = toml.parse::<toml::Table>().ok()?;
+    t.get("snapshot")?.get(key).cloned()
 }
 
 /// Our own server answering `not_found` mid-run: it exited (the runtime forgets an exited

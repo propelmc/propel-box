@@ -1998,7 +1998,8 @@ fn how_a_new_snapshot_got_its_plugins() {
         json!({"used": true, "base": "snp_01", "late": ["Shop"], "problems": ["Shop is late", "so"]});
     t.engine.set_layering(layered.clone());
     let only = "Only Shop was loaded anew, into a snapshot of the rest";
-    let differs = "A server built as a whole (--no-layers) may differ: Shop is late";
+    let differs =
+        "Noticed while loading, and maybe not so in a server built as a whole (--no-layers): Shop is late";
     let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -2032,13 +2033,26 @@ fn how_a_new_snapshot_got_its_plugins() {
         "{err}"
     );
     assert!(fresh(&["-v"]).contains(why));
-    t.engine
-        .set_layering(json!({"used": false, "reason": "needs_start", "detail": "Shop: it starts early"}));
-    assert_eq!(fresh(&["-v"]).matches("Shop: it starts early").count(), 1);
+    t.engine.set_layering(
+        json!({"used": false, "reason": "needs_start", "detail": "Shop: it starts early\nin 2 ways"}),
+    );
+    let err = fresh(&["-v"]);
+    assert_eq!(err.matches("Shop: it starts early").count(), 1, "{err}");
+    assert!(err.contains("in 2 ways") && !fresh(&[]).contains("in 2 ways"));
     t.engine
         .set_layering(json!({"used": false, "reason": "needs_bake", "detail": "asks for a start"}));
     assert!(fresh(&[]).contains("Built as a whole: asks for a start"));
     assert!(!fresh(&["--bake"]).contains("Built as a whole"));
+    // The recipe asks for it.
+    let recipe = t.path("propel.toml");
+    let toml = "[server]\ntype = \"paper@1.21.4\"\neula = true\n[snapshot]\nbake = ";
+    let from = |bake: &str| {
+        std::fs::write(&recipe, format!("{toml}{bake}\n")).unwrap();
+        t.run(&["run", "--recipe", &recipe.display().to_string(), "--exec", "list"])
+            .2
+    };
+    assert!(!from("true").contains("Built as a whole"));
+    assert!(from("false").contains("Built as a whole"));
 }
 
 #[test]
@@ -2058,6 +2072,19 @@ fn what_the_answer_says_of_the_plugins_is_no_progress() {
         err.contains("boot: booting") && !err.contains("no base") && !err.contains("is late"),
         "{err}"
     );
+    // Without a snapshot no answer has it: -v says it then, once.
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&[
+            r#"{"event":"progress","phase":"boot","msg":"whole build: Shop didn't load: boom"}"#,
+            r#"{"event":"error","error":{"code":"boot_failed","message":"it didn't start","retryable":false}}"#,
+        ]),
+    );
+    let why = "whole build: Shop didn't load: boom";
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(code == 11 && !err.contains(why), "{err}");
+    let (code, _, err) = t.run(&args(&["--exec", "list", "-v"]));
+    assert!(code == 11 && err.matches(why).count() == 1, "{err}");
 }
 
 #[test]
@@ -2088,4 +2115,11 @@ fn no_layers_is_the_same_server_built_as_a_whole() {
         "{err}"
     );
     assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), posts.len());
+    // On gVisor every server is built so. An older runtime doesn't know the key, so it isn't sent.
+    t.set_backend("gvisor");
+    let (code, _, err) = t.run(&["start", "paper@1.21.4", "--eula", "--no-layers"]);
+    assert_eq!(code, 0, "{err}");
+    let posts = t.engine.seen_of("POST /v1/snapshots");
+    let sent = posts.last().unwrap().body["recipe"].as_str().unwrap();
+    assert!(!sent.contains("layers"), "{sent}");
 }
