@@ -21,6 +21,9 @@ use std::time::Duration;
 /// `run --help` and `start --help`'s notes.
 pub const RUN_NOTES: &str = "\
 Plugins load and run onEnable() once, when the snapshot is built, not on every restore.
+From the second change of a plugin on, only that one is loaded, with those that need it or changed
+shortly before, into a snapshot of the rest that was made in the background after an earlier build. --no-layers starts the server with all plugins
+again, for example to see whether one minds being loaded late (README: Building after a change).
 Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
 state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
 generator) is the same in every restore.
@@ -35,7 +38,8 @@ may fail (README: The clock).
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
 A build takes about twice the server's memory (about once, and more time, when no more is free),
 and so does a running server (servers on one snapshot share half of it): 6 GiB of free memory run
-one 2 GiB server at a time, and two 1 GiB ones side by side. What doesn't fit waits
+one 2 GiB server at a time, and two 1 GiB ones side by side. 1 GiB is enough for a plain Paper
+server with one player; with plugins, start with 1280 MiB. What doesn't fit waits
 (--wait-capacity); a smaller --mem fits more at once. On Windows the memory is WSL's (memory= in
 %UserProfile%\\.wslconfig). A Mac never refuses for memory, it swaps: there a build waits only for
 a free place among the servers, or for disk space, about the server's memory.
@@ -194,6 +198,9 @@ pub struct ServerArgs {
     /// Never: build the snapshot from the first start (plugins get no network then)
     #[arg(long, overrides_with = "bake")]
     pub no_bake: bool,
+    /// Build the server as a whole, also when only a plugin changed (see below)
+    #[arg(long)]
+    pub no_layers: bool,
     /// Build a fresh snapshot, and remove it afterwards
     #[arg(long)]
     pub no_cache: bool,

@@ -8,8 +8,8 @@
 //! - **Errors are the engine's** (`{"error": {...}}`), put in `propel` terms with a hint for their
 //!   code ([`crate::engine::from_engine`], [`crate::engine::remedy`]).
 //! - **Features gate what isn't everywhere** ([`Client::require`], [`Client::has`]): each [`Need`]
-//!   (local inputs, `--meta`, `--replay-random`, `--snapshot-clock`; [`FLAG_NEEDS`] those only a
-//!   flag needs, for `--doctor`), and `snapshots.wait_capacity` for a build that waits for room
+//!   (local inputs, `--meta`, `--replay-random`, `--snapshot-clock`, `--no-layers`; [`FLAG_NEEDS`]
+//!   those only a flag needs, for `--doctor`), and `snapshots.wait_capacity` for a build that waits for room
 //!   itself. They come from `connect --json`, else `GET /v1/health`.
 //! - **A build's keepalives are not progress:** the engine repeats the latest phase without `msg`
 //!   every 2 s; [`Client::build`] passes on only events with a `msg`.
@@ -54,14 +54,29 @@ use std::time::Duration;
 pub struct Need {
     pub feature: &'static str,
     pub what: &'static str,
-    /// No gVisor runtime has it, however new.
-    pub not_on_gvisor: bool,
+    pub gvisor: Gvisor,
+}
+
+/// What a [`Need`] is on gVisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gvisor {
+    /// As elsewhere.
+    Same,
+    /// No such runtime has it, however new.
+    Never,
+    /// None has it, as all there is as it asks for anyway.
+    Needless,
 }
 
 impl Need {
     /// Whether updating a runtime on `backend` can bring it.
     pub fn possible_on(&self, backend: Option<&str>) -> bool {
-        !(self.not_on_gvisor && backend == Some("gvisor"))
+        self.gvisor == Gvisor::Same || backend != Some("gvisor")
+    }
+
+    /// Whether there is nothing to need on `backend`.
+    pub fn needless_on(&self, backend: Option<&str>) -> bool {
+        self.gvisor == Gvisor::Needless && backend == Some("gvisor")
     }
 }
 
@@ -69,29 +84,35 @@ impl Need {
 pub const LOCAL_INPUTS: Need = Need {
     feature: "blobs",
     what: "local plugins, files or worlds",
-    not_on_gvisor: false,
+    gvisor: Gvisor::Same,
 };
 /// `--meta`.
 pub const META: Need = Need {
     feature: "instances.metadata",
     what: "--meta",
-    not_on_gvisor: false,
+    gvisor: Gvisor::Same,
 };
 /// `--replay-random`: `inject_entropy: false` keeps the snapshot's random state only where a
 /// restore would renew it.
 pub const REPLAY_RANDOM: Need = Need {
     feature: "guest.renew_entropy",
     what: "--replay-random",
-    not_on_gvisor: false,
+    gvisor: Gvisor::Same,
 };
 /// `--snapshot-clock`: `clock_from: "snapshot"`.
 pub const SNAPSHOT_CLOCK: Need = Need {
     feature: "instances.clock_from",
     what: "--snapshot-clock",
-    not_on_gvisor: true,
+    gvisor: Gvisor::Never,
+};
+/// `--no-layers`: `snapshot.layers` in a recipe, and `layering` in a snapshot.
+pub const LAYERS: Need = Need {
+    feature: "snapshots.layers",
+    what: "--no-layers",
+    gvisor: Gvisor::Needless,
 };
 /// What only a flag needs (`--doctor` warns about each one missing that an update can bring).
-pub const FLAG_NEEDS: [Need; 3] = [META, REPLAY_RANDOM, SNAPSHOT_CLOCK];
+pub const FLAG_NEEDS: [Need; 4] = [META, REPLAY_RANDOM, SNAPSHOT_CLOCK, LAYERS];
 /// A build that waits for room itself (`CreateSnapshotRequest.wait_capacity_ms`).
 pub const SNAPSHOT_WAIT: &str = "snapshots.wait_capacity";
 /// `owner` on `POST /v1/instances` ([`crate::api::CreateInstanceRequest::owner`]).
@@ -281,6 +302,14 @@ impl<'c> Client<'c> {
     /// Whether the runtime has `feature`.
     pub fn has(&self, feature: &str) -> Result<bool> {
         Ok(self.features()?.iter().any(|f| f == feature))
+    }
+
+    /// Whether the runtime has what `need` names, `false` where that isn't needed. Else fails.
+    pub fn takes(&self, need: Need) -> Result<bool> {
+        if need.needless_on(self.runtime()?.backend.as_deref()) {
+            return Ok(false);
+        }
+        self.require(need).map(|()| true)
     }
 
     /// Fails unless the runtime has what `need` names.

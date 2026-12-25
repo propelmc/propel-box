@@ -210,6 +210,8 @@ pub struct Snapshot {
     pub artifacts: Artifacts,
     /// A `broken` listing's reason.
     pub error: Option<String>,
+    /// How its plugins got into it, for `--json` as it is. Absent without any, and from an older runtime.
+    pub layering: Option<Value>,
 }
 
 impl Snapshot {

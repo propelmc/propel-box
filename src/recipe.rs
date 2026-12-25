@@ -922,7 +922,6 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         table(&mut t, "vm")?.insert("memory_mib".into(), Value::Integer(i64::from(m)));
     }
 
-    let write = |t: &Table| toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")));
     let mut kept = t.clone();
     kept.retain(|k, _| !["name", "plugins", "mods", "files", "world"].contains(&k));
     if let Some(jar) = inputs.iter().find(|i| i.slot == Slot::ServerJar) {
@@ -1004,6 +1003,24 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         published,
         _world: packed,
     })
+}
+
+/// The same recipe (`propel.toml` text), whose every plugin starts with the server. It says how to build, not
+/// what, so [`Built::name`] stays. The runtime takes the snapshot of that name then, unless plugins were loaded
+/// late into it, and what it builds now is any later run's too.
+pub fn as_a_whole(toml: &str) -> Result<String> {
+    let mut t = parse(toml)?;
+    table(&mut t, "snapshot")?.insert("layers".into(), Value::Boolean(false));
+    write(&t)
+}
+
+fn parse(toml: &str) -> Result<Table> {
+    toml.parse()
+        .map_err(|e| Error::internal(format!("read the recipe: {e}")))
+}
+
+fn write(t: &Table) -> Result<String> {
+    toml::to_string(t).map_err(|e| Error::internal(format!("write the recipe: {e}")))
 }
 
 /// `<prefix><what>-<tag>`, at most 63 characters.
