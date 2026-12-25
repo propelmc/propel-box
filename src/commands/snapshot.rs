@@ -14,7 +14,9 @@
 //!
 //! **While it runs** ([`quietly`]): `save-off` and `save-all flush`, so that the worlds are whole and
 //! stay so while they are packed in the box, then `save-on`; only then they are fetched. If saving
-//! was off before, it stays off. Killed in between (SIGKILL), it leaves saving off and a mark in the
+//! was off before, it stays off. A stop signal doesn't cut `save-off` short, only what comes after it, so
+//! that `save-on` is always the later one. Where that isn't sure (a second signal, no answer), the last
+//! line says that saving may be off. Killed in between (SIGKILL), it leaves saving off and a mark in the
 //! box: the next `snapshot` of that box turns it on again, as does `propel box reset`. What a plugin has
 //! only in memory isn't in the files. A database that is open is mostly copied well (LuckPerms' H2 and
 //! CoreProtect's SQLite were), but it may be halfway through a change, so it is named.
@@ -39,7 +41,7 @@
 //!
 //! `--json`: `{name, box, server, path, files, bytes, saved_at, stopped, warnings}`. An error's `details`
 //! have `server` (`running`, `stopping`, `stopped` or `gone`; none if the box doesn't answer), once
-//! stopped `files_kept_s`, and `saving: "off"` when that couldn't be turned on again.
+//! stopped `files_kept_s`, and `saving: "off"` when it may still be off.
 
 use super::cp::{Guest, Packed, RUN, Room, STEP, Scratch, TMP_MEASURED, broke_off, on_archive};
 use super::{Out, find_box};
@@ -60,6 +62,11 @@ use toml::{Table, Value};
 const SAVE: Duration = Duration::from_secs(120);
 /// The same before it is stopped, which saves them anyway.
 const TRIAL_SAVE: Duration = Duration::from_secs(30);
+/// How long to listen to what it says to `save-off` and `save-on`: a server that logs all the time is
+/// listened to until then.
+const SWITCH: Duration = Duration::from_secs(10);
+// Its answer comes before a request gives up that a stop signal doesn't cut short.
+const _: () = assert!(SWITCH.as_secs() < crate::client::CalmWait::REAL.silent.as_secs());
 
 /// How long [`HOLD`] keeps the files of a stopped server.
 const KEPT: Duration = Duration::from_secs(15 * 60);
@@ -319,12 +326,17 @@ fn explain(guest: &Guest<'_>, stop: bool, saving_off: bool, mut e: Error) -> Err
     let name = guest.name;
     // After a stop signal, too.
     let (server, live) = guest.client.calmly(|| {
-        let server = look(guest, Duration::ZERO).ok();
-        let gone = || match guest.client.instance(guest.id) {
+        let server = match look(guest, Duration::ZERO) {
+            Ok(s) => return (Some(s), true),
+            // Nobody there to ask again.
+            Err(e) if e.runtime_down() || e.code == code::CANCELLED => return (None, true),
+            Err(_) => None,
+        };
+        let gone = match guest.client.instance(guest.id) {
             Ok(i) => !i.is_live(),
             Err(e) => e.code == code::NOT_FOUND,
         };
-        (server, server.is_some() || !gone())
+        (server, !gone)
     });
     let ways = format!(
         "run the same command again, or take them out folder by folder with 'propel box cp {name}:FOLDER .'"
@@ -373,9 +385,9 @@ fn explain(guest: &Guest<'_>, stop: bool, saving_off: bool, mut e: Error) -> Err
     e
 }
 
-/// That automatic saving is off, and how to turn it on.
+/// That automatic saving may be off, and how to turn it on.
 fn still_off(name: &str) -> String {
-    format!("Automatic saving of {name} is still off: 'propel box exec {name} save-on' turns it on")
+    format!("Automatic saving of {name} may still be off: 'propel box exec {name} save-on' turns it on")
 }
 
 /// How a box is copied.
@@ -595,8 +607,11 @@ fn stop_server(guest: &Guest<'_>) -> Result<()> {
     guest.spinner.substatus("getting ready");
     guest.done(what, ARM, [HELD.to_owned(), HOLD.to_owned()], STEP)?;
     guest.ctx.check_stopped()?;
-    guest.done(what, ASK, [HELD.to_owned()], STEP)?;
-    let asked = console(guest, "stop", None, SAVE);
+    // Both or neither, also after a stop signal: else the note would say for good that it is stopping.
+    let asked = guest.client.calmly(|| -> Result<_> {
+        guest.done(what, ASK, [HELD.to_owned()], STEP)?;
+        Ok(console(guest, "stop", None, SWITCH))
+    })?;
     // Without an answer it may be stopping all the same.
     let within = if asked.is_ok() { SAVE } else { Duration::ZERO };
     if goes_down(guest, within)? {
@@ -633,13 +648,18 @@ fn console(guest: &Guest<'_>, line: &str, expect: Option<&str>, within: Duration
 }
 
 /// Does `work` while the worlds' files stay as they are, saved just before. Saving goes on afterwards as
-/// it was, whatever happened; `saving_off` says if it doesn't.
+/// it was, whatever happened; `saving_off` says if that isn't certain.
 fn quietly<T>(guest: &Guest<'_>, saving_off: &mut bool, work: impl FnOnce() -> Result<T>) -> Result<T> {
-    let marked = guest.done("take a note", SET_MARK, [MARK.to_owned()], STEP)?;
-    let said = console(guest, "save-off", None, SAVE);
+    // Waited for after a stop signal, too: the runtime carries out a request whose client has gone, and
+    // `save-on` could overtake it.
+    let (marked, said) = guest.client.calmly(|| -> Result<_> {
+        let marked = guest.done("take a note", SET_MARK, [MARK.to_owned()], STEP)?;
+        Ok((marked, console(guest, "save-off", None, SWITCH)))
+    })?;
     // Off by someone else, unless one of these was killed. Without an answer it may be off now.
     let off = |said: &Vec<String>| said.iter().any(|l| l.contains("Saving is already turned off"));
     let was_on = marked.trim() == "there" || !said.as_ref().is_ok_and(off);
+    let answered = said.is_ok();
     let done = said
         .and_then(|_| console(guest, "save-all flush", Some(SAVED), SAVE))
         .map_err(|mut e| {
@@ -655,7 +675,9 @@ fn quietly<T>(guest: &Guest<'_>, saving_off: &mut bool, work: impl FnOnce() -> R
         .and_then(|_| work());
     // After a stop signal, too.
     guest.client.calmly(|| {
-        if was_on && console(guest, "save-on", None, SAVE).is_err() {
+        // Without an answer `save-off` may still come, unless this turned on what it had turned off.
+        let on = |now: &Vec<String>| answered || now.iter().any(|l| l.contains("saving is now enabled"));
+        if was_on && !console(guest, "save-on", None, SWITCH).is_ok_and(|now| on(&now)) {
             // The mark stays, for the next one to turn it on.
             *saving_off = true;
         } else {

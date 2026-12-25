@@ -210,6 +210,14 @@ pub struct Seen {
     pub body: Value,
 }
 
+/// See [`FakeEngine::stop_at`].
+struct Stop {
+    part: String,
+    signal: &'static AtomicI32,
+    number: i32,
+    after: Duration,
+}
+
 #[derive(Default)]
 struct State {
     features: Vec<String>,
@@ -238,6 +246,7 @@ struct State {
     next: u32,
     spawn_delay: Duration,
     shell_delay: Duration,
+    stops: Vec<Stop>,
     lose_spawns: usize,
     clock: Option<std::time::SystemTime>,
     /// Where each instance's stand-in for its guest is ([`guest_dir`]).
@@ -376,6 +385,18 @@ impl FakeEngine {
 
     pub fn set_spawn_delay(&self, d: Duration) {
         self.st().spawn_delay = d;
+    }
+
+    /// Once, as an `exec` with `part` in it arrives: the signal `number` comes, and the box gets the request
+    /// `after` that. As with the engine, it does so too if whoever sent it has gone meanwhile, and the
+    /// requests that come later don't wait for it.
+    pub fn stop_at(&self, part: &str, signal: &'static AtomicI32, number: i32, after: Duration) {
+        self.st().stops.push(Stop {
+            part: part.to_owned(),
+            signal,
+            number,
+            after,
+        });
     }
 
     /// Has each program run in a guest take `d` longer.
@@ -671,6 +692,9 @@ fn serve(state: &Arc<Mutex<State>>, mut r: impl BufRead, mut w: impl Write, tcp:
                 return;
             }
             if authorized {
+                if target.ends_with("/exec") {
+                    held_up(state, &String::from_utf8_lossy(&body));
+                }
                 route(state, &method, &target, &body, sha.as_deref())
             } else {
                 unauthorized()
@@ -754,6 +778,19 @@ fn refusal(st: &Arc<Mutex<State>>, method: &str, target: &str) -> Option<Reply> 
         body: Value::Null,
     });
     Some(reply)
+}
+
+/// [`FakeEngine::stop_at`] for the `exec` with this body.
+fn held_up(st: &Arc<Mutex<State>>, body: &str) {
+    let stop = {
+        let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = s.stops.iter().position(|x| body.contains(&x.part));
+        at.map(|i| s.stops.remove(i))
+    };
+    if let Some(s) = stop {
+        s.signal.store(s.number, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(s.after);
+    }
 }
 
 /// The answer to one request.
@@ -1565,6 +1602,10 @@ impl TestEnv {
             store_wait: crate::client::StoreWait {
                 request: Duration::from_millis(400),
                 retention: Duration::from_millis(150),
+            },
+            calm_wait: crate::client::CalmWait {
+                silent: Duration::from_secs(30),
+                hurried: Duration::from_millis(300),
             },
             temp: self.dir.path().join("tmp"),
             version: "0.1.0".into(),
