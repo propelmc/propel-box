@@ -591,6 +591,11 @@ mod tests {
         (ctx, dir)
     }
 
+    /// `path` as a hint has it; where Windows' tests are, it needs quotes.
+    fn hinted(path: &Path) -> String {
+        typed(path, Os::Linux)
+    }
+
     /// The recipe that the last build was asked for, and its uploads' names.
     fn asked(t: &TestEnv) -> String {
         let posts = t.engine.seen_of("POST /v1/snapshots");
@@ -707,7 +712,7 @@ mod tests {
         };
         // In a folder below: none is taken, but named.
         ctx.dir = dir.join("src/main");
-        let top = dir.display().to_string();
+        let top = hinted(&dir);
         let err = start(&ctx, &["start"]);
         assert!(
             err.contains("Name a server") && err.contains(&format!("the project above: --project {top}\n")),
@@ -718,12 +723,8 @@ mod tests {
         assert!(err.contains(&format!("above it: --project {top}")), "{err}");
         put(&ctx.dir.join("build.gradle"), "", 0);
         let err = start(&ctx, &["start", "--project"]);
-        let recipe = under(Path::new(&top), "propel.toml");
-        let hint = format!(
-            "above it: --recipe {} --project {}\n",
-            recipe.display(),
-            ctx.dir.display()
-        );
+        let recipe = hinted(&dir.join("propel.toml"));
+        let hint = format!("above it: --recipe {} --project {}\n", recipe, hinted(&ctx.dir));
         assert!(err.contains(&hint), "{err}");
         // Nowhere.
         std::fs::remove_file(dir.join("propel.toml")).unwrap();
@@ -763,10 +764,10 @@ mod tests {
         plugin(&dir.join("paper/build/libs/shop.jar"), "Shop", "1.0", 0);
         let err = start();
         let (toml, paper) = (dir.join("propel.toml"), dir.join("paper"));
-        let hint = format!("--recipe {} --project {}", toml.display(), paper.display());
+        let hint = format!("--recipe {} --project {}", hinted(&toml), hinted(&paper));
         assert!(err.contains(&hint), "{err}");
-        let args = hint.split(' ');
-        let args: Vec<&str> = ["start"].into_iter().chain(args).collect();
+        let (toml, project) = (toml.to_str().unwrap(), paper.to_str().unwrap());
+        let args = ["start", "--recipe", toml, "--project", project];
         assert_eq!(t.run_with(&ctx, &args).0, 0, "and that works");
         // The jar that dev's build names, but which isn't there: no older one in its place.
         plugin(&dir.join("build/libs/shop-1.0.jar"), "Shop", "1.0", 240);
@@ -925,7 +926,7 @@ mod tests {
             assert!(e.message.contains(&at), "{e}");
             let hint = e.hint.unwrap_or_default();
             let toml = dir.join("propel.toml");
-            let name = format!("--recipe {} --plugin JAR", toml.display());
+            let name = format!("--recipe {} --plugin JAR", hinted(&toml));
             assert!(
                 hint.contains("'./gradlew build'") && hint.contains(&name),
                 "{hint}"
@@ -1058,7 +1059,7 @@ mod tests {
         std::fs::remove_file(meta).unwrap();
         let (code, _, err) = t.run_with(&ctx, &args);
         let toml = dir.join("propel.toml");
-        let hint = format!("Name it: --recipe {} --plugin JAR", toml.display());
+        let hint = format!("Name it: --recipe {} --plugin JAR", hinted(&toml));
         assert!(code == 14 && err.contains(&hint), "{err}");
     }
 
@@ -1225,6 +1226,10 @@ mod tests {
         assert_eq!(typed(p("my plugin's"), Os::MacOs), r"'my plugin'\''s'");
         assert_eq!(typed(p(r"..\paper"), Os::Windows), r"..\paper");
         assert_eq!(typed(p(r"C:\my plugin"), Os::Windows), r#""C:\my plugin""#);
+
+        // Short from where the user is, whatever that folder is called in full.
+        assert_eq!(upwards(p(""))[..3], [p(""), p(".."), &under(p(".."), "..")]);
+        assert_eq!(upwards(p("src"))[..3], [p("src"), p(""), p("..")]);
 
         let t = TestEnv::new();
         let mut ctx = t.ctx();
