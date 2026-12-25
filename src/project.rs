@@ -9,9 +9,9 @@
 //! above it, but an error names it. In a build of several projects it is the one with the plugin;
 //! where only the folder above has a `propel.toml`, `--recipe propel.toml --project paper` takes both.
 //!
-//! **Which jar** ([`pick`]): the one that `build/propel/metadata.json` names, which `propel dev`'s
-//! builds write, else the one plugin in `build/libs` (Maven: `target`). Of a plain jar and the one
-//! with everything in it (`-all`, `-shaded`; Maven's `original-…`), the latter.
+//! **Which jar** ([`pick`]): the one that `build/propel/metadata.json` names, which `propel dev`
+//! itself writes with each build, else the one plugin in `build/libs` (Maven: `target`). Of a plain jar
+//! and the one with everything in it (`-all`, `-shaded`; Maven's `original-…`), the latter.
 //!
 //! **An old plugin is never taken for a new one.** The jar that was picked is compared with all
 //! others there, and with the sources and scripts of the whole build ([`newer`]):
