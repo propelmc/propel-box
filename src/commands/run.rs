@@ -40,6 +40,10 @@
 //! also with `-q` and each time that the snapshot is used. `--json` has the runtime's own `warmup_join`
 //! in `snapshot`.
 //!
+//! **Too little memory** ([`Session::more_memory`]): the runtime says to set `memory_mib` in a
+//! `propel.toml`. Where `--mem` is meant, a line beside that says so. That a server has hardly any left once
+//! it is up is a warning, as it may end when somebody plays.
+//!
 //! **A plugin failure** shows the log from the first failing line on, without what every server
 //! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
 //! when the log looks like the plugin wanted the network ([`logscan::wanted_network`]).
@@ -526,6 +530,7 @@ impl<'c> Session<'c> {
         let line = how_built::line(layering, expected).unwrap_or_default();
         if !line.is_empty() {
             ui.status(&line);
+            self.more_memory(&line).iter().for_each(|l| ui.status(l));
         }
         if let Some(next) = how_built::next(layering) {
             ui.status(&next);
@@ -603,6 +608,10 @@ impl<'c> Session<'c> {
         if let Some(why) = told.again {
             ui.status(&why);
         }
+        if let Some(what) = told.short {
+            ui.warning(&what);
+            self.more_memory(&what).iter().for_each(|l| ui.detail(l));
+        }
         // Else the snapshot says it.
         if let Some(why) = told.whole.filter(|_| r.is_err() && self.out.verbose > 0) {
             ui.detail(&why);
@@ -631,8 +640,9 @@ impl<'c> Session<'c> {
         if let Some(l) = snap.layering.as_ref().filter(|_| !snap.cached) {
             self.show_how_built(ui, l);
         }
-        if let Some(why) = snap.warmup_join.as_ref().and_then(how_built::unjoined) {
-            ui.warning(&why);
+        if let Some((what, todo)) = snap.warmup_join.as_ref().and_then(how_built::unjoined) {
+            ui.warning(&what);
+            ui.detail(&todo);
         }
         self.snapshot = Some(snap);
         Ok(Took {
@@ -757,6 +767,18 @@ impl<'c> Session<'c> {
         self.built.as_ref().is_some_and(|b| b.auto_no_bake)
     }
 
+    /// What to do when `said`, the runtime's words, tell to set a larger `memory_mib` in a `propel.toml`, but
+    /// the memory is from `--mem`, or there is no such file of the user's.
+    fn more_memory(&self, said: &str) -> Option<String> {
+        let layers = &self.plan.layers;
+        let theirs = layers.recipe.is_some() && !layers.saved;
+        match layers.mem_mib {
+            _ if !said.contains("`memory_mib`") => None,
+            Some(mib) => Some(format!("Give the server more than {mib} MiB with --mem")),
+            None => (!theirs).then(|| "Give the server more memory with --mem".to_owned()),
+        }
+    }
+
     /// A build error: a plugin failure when its log tail says so. A warmup that didn't get its line,
     /// or a step that took too long, is no `--expect` of the user's: there is no server.
     fn build_failure(&mut self, mut e: Error) -> Error {
@@ -770,7 +792,10 @@ impl<'c> Session<'c> {
         let log = server_lines(&e.detail).join("\n");
         let found = logscan::failures(&log);
         if found.is_empty() || self.plan.allow_plugin_errors {
-            return e;
+            return match self.more_memory(&e.message) {
+                Some(hint) if e.hint.is_none() => e.with_hint(hint),
+                _ => e,
+            };
         }
         plugin_failure(
             "A plugin failed while the snapshot was built",
@@ -910,6 +935,9 @@ fn build_snapshot(
             if let Some(why) = msg.strip_prefix(AGAIN) {
                 told.again = Some(format!("Building again: {why}"));
             }
+            if let Some(what) = msg.strip_prefix(SHORT) {
+                told.short = Some(format!("The server is short of memory: {what}"));
+            }
             if msg.starts_with(how_built::WHOLE) {
                 told.whole = Some(msg.to_owned());
             }
@@ -943,6 +971,8 @@ struct Told {
     again: Option<String>,
     /// Why all plugins start with the server, in the runtime's words.
     whole: Option<String>,
+    /// That the server has hardly any memory left.
+    short: Option<String>,
 }
 
 /// How long something took, what it waited for room apart.
@@ -970,6 +1000,9 @@ const READ_BACK: Duration = Duration::from_millis(250);
 
 /// How the runtime starts the progress line that says why it builds a snapshot that is there.
 const AGAIN: &str = "building again: ";
+
+/// How it starts the one that says that a server has hardly any memory left before anybody plays.
+const SHORT: &str = "short of memory: ";
 
 /// The least wait worth a word.
 const NOTABLE: Duration = Duration::from_secs(1);

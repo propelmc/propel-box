@@ -1414,6 +1414,15 @@ mod shell {
             !kept.contains_key("files") && !kept.contains_key("snapshot"),
             "{kept}"
         );
+        // Its propel.toml is no file of the user's: more memory is a matter of --mem.
+        let failed = json!({"event": "error", "error": {"code": "boot_failed", "retryable": false,
+            "message": "out of memory; set a larger `memory_mib` under [vm] in propel.toml"}});
+        t.engine.script_once(
+            "POST /v1/snapshots",
+            crate::testkit::Reply::stream(&[&failed.to_string()]),
+        );
+        let (_, _, err) = t.run(&["start", "--from", "net"]);
+        assert!(err.contains("Give the server more memory with --mem"), "{err}");
         // What isn't there, and what can't be meant.
         let (code, _, err) = t.run(&["start", "--from", "nte"]);
         assert_eq!(code, 14);

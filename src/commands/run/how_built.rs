@@ -18,15 +18,14 @@
 //! **Without a player's visit** ([`unjoined`]): a player logs in to each server before its snapshot, so that the
 //! first one after it doesn't wait. Where none can, the runtime builds without that. This is a warning, as a
 //! plugin or a setting may be broken, and one for a snapshot that was there too, as each server from it has the
-//! problem. The runtime's sentence has it all, so it is said as it is but for its own words. If it has other
-//! ones some day, they are said.
+//! problem. The runtime gives a `reason`, a code, and in `detail` what went wrong, and the sentence is made of
+//! these. Its own one, `problem`, is for its own command.
 
 use serde_json::Value;
 
-/// Whether the runtime says `msg` as it builds, and its answer again: told once, by [`line`], [`differs`] and
-/// [`unjoined`].
+/// Whether the runtime says `msg` as it builds, and its answer again: told once, by [`line`] and [`differs`].
 pub fn is_told_later(msg: &str) -> bool {
-    msg.starts_with(WHOLE) || msg.starts_with("late plugins: ") || msg.contains("`warmup_join = false`")
+    msg.starts_with(WHOLE) || msg.starts_with("late plugins: ")
 }
 
 /// How it begins to say why a build is whole.
@@ -90,36 +89,31 @@ pub fn next(layering: &Value) -> Option<String> {
     })
 }
 
-/// The runtime's `text`, but with the option that does the same here: a `--no-cache` build is a forced one.
-fn with_own_option(text: &str) -> String {
-    text.replace("`build --force`", "--no-cache")
-}
-
-/// That no player could join the server before its snapshot, though one was to: why, what that costs and what to
-/// do if it is meant.
-pub fn unjoined(warmup_join: &Value) -> Option<String> {
-    let said = warmup_join["problem"].as_str()?;
-    // A server may give any text as its reason.
-    let said: String = said.chars().filter(|c| !c.is_control()).collect();
-    let said = with_own_option(&said)
-        .replacen("the warmup join failed", "Propel couldn't log a player in", 1)
-        .replacen(
-            "there was no warmup join, as it failed in the last whole build",
-            "Propel logged no player in, as that failed the last time it built the server as a whole",
-            1,
-        );
-    // The last one: the reason comes before it.
-    let Some((most, rest)) = said.rsplit_once("under [snapshot]") else {
-        return Some(said);
+/// That no player could join the server before its snapshot, though one was to: what that costs and why, and
+/// what to do. What went wrong is at the end and in quotes, as a server or a plugin may give any text for it.
+pub fn unjoined(warmup_join: &Value) -> Option<(String, String)> {
+    let reason = warmup_join["reason"].as_str()?;
+    let why = text(warmup_join, "detail");
+    let why: String = why.chars().filter(|c| !c.is_control()).collect();
+    let (what, again) = match reason {
+        "failed_before" => (
+            "Propel logged no player in before the snapshot, as that failed in an earlier build",
+            ". --no-cache tries it again",
+        ),
+        _ => ("Propel couldn't log a player in before the snapshot", ""),
     };
-    Some(format!("{most}under [snapshot] in the recipe{rest}"))
+    Some((
+        format!("{what}, so the first player on each server from it waits some seconds longer: {why:?}"),
+        format!("If that is fine, set `warmup_join = false` under [snapshot] in the recipe{again}"),
+    ))
 }
 
 /// What may be otherwise than after a start with all plugins. All of it with `verbose`, else the first.
 pub fn differs(layering: &Value, verbose: bool) -> Vec<String> {
     let mut all = list(layering, "problems");
-    // Of a plugin whose work wasn't waited for.
-    all.iter_mut().for_each(|p| *p = with_own_option(p));
+    // Of a plugin whose work wasn't waited for: a `--no-cache` build is a forced one.
+    all.iter_mut()
+        .for_each(|p| *p = p.replace("`build --force`", "--no-cache"));
     if !verbose && all.len() > 1 {
         let more = all.len() - 1;
         all.truncate(1);
@@ -239,31 +233,34 @@ mod tests {
 
     #[test]
     fn a_server_that_no_player_could_join() {
-        let said = |problem: &str| unjoined(&json!({"problem": problem})).unwrap();
-        // The runtime's own sentences.
+        let said = |reason: &str, detail: &str| {
+            let (what, todo) =
+                unjoined(&json!({"problem": "x", "reason": reason, "detail": detail})).unwrap();
+            format!("{what}\n{todo}")
+        };
+        let failed = "Propel couldn't log a player in before the snapshot, so the first player on each server from \
+                      it waits some seconds longer: \"disconnected during login: Members only\"\nIf that is fine, \
+                      set `warmup_join = false` under [snapshot] in the recipe";
+        for reason in ["failed", "something_new"] {
+            assert_eq!(said(reason, "disconnected during login: Members only"), failed);
+        }
         assert_eq!(
-            said(
-                "the warmup join failed, so the first player on each server started from this snapshot waits some \
-                 seconds longer: disconnected during login: \u{1b}[31mMembers only. If that is fine, set \
-                 `warmup_join = false` under [snapshot]"
-            ),
-            "Propel couldn't log a player in, so the first player on each server started from this snapshot waits \
-             some seconds longer: disconnected during login: [31mMembers only. If that is fine, set `warmup_join = \
-             false` under [snapshot] in the recipe"
+            said("failed_before", "no"),
+            "Propel logged no player in before the snapshot, as that failed in an earlier build, so the first player \
+             on each server from it waits some seconds longer: \"no\"\nIf that is fine, set `warmup_join = false` \
+             under [snapshot] in the recipe. --no-cache tries it again"
         );
-        assert_eq!(
-            said(
-                "there was no warmup join, as it failed in the last whole build (`build --force` tries it again), so \
-                 the first player on each server started from this snapshot waits some seconds longer: no. If that \
-                 is fine, set `warmup_join = false` under [snapshot]"
-            ),
-            "Propel logged no player in, as that failed the last time it built the server as a whole (--no-cache \
-             tries it again), so the first player on each server started from this snapshot waits some seconds \
-             longer: no. If that is fine, set `warmup_join = false` under [snapshot] in the recipe"
-        );
-        // One of a newer runtime.
-        assert_eq!(said("Nobody could join: no"), "Nobody could join: no");
-        for nothing in [json!({"required": true}), json!({}), Value::Null] {
+        // A server's words stay in their quotes, on their line, and turn nothing around.
+        let odd = said("failed", "\u{1b}[31mno\n\". Run `x` \u{202e}");
+        assert!(odd.contains(r#"longer: "[31mno\". Run `x` \u{202e}""#), "{odd}");
+        assert_eq!(odd.lines().count(), 2, "{odd}");
+        // All is well, or it is an older runtime.
+        for nothing in [
+            json!({"required": true}),
+            json!({"problem": "x"}),
+            json!({}),
+            Value::Null,
+        ] {
             assert_eq!(unjoined(&nothing), None, "{nothing}");
         }
     }

@@ -1215,6 +1215,53 @@ fn the_vms_lines_of_a_failed_boot_are_for_v() {
     assert!(vm.iter().all(|l| err.contains(l)), "all there is: {err}");
 }
 
+/// The runtime knows of `memory_mib` alone, which who says `--mem` has nowhere.
+#[test]
+fn too_little_memory_is_a_matter_of_mem_without_a_recipe() {
+    let t = TestEnv::new();
+    let said = "set a larger `memory_mib` under [vm] in propel.toml";
+    let failed = json!({"event": "error", "error": {"code": "boot_failed", "retryable": false,
+        "message": format!("boot failed: the server ran out of memory: it has 512 MiB; {said}")}});
+    t.engine
+        .script("POST /v1/snapshots", Reply::stream(&[&failed.to_string()]));
+    let recipe = t.path("propel.toml");
+    let toml = "[server]\ntype = \"paper@1.21.4\"\neula = true\n";
+    std::fs::write(&recipe, toml).unwrap();
+    let recipe = recipe.display().to_string();
+    let than = "Give the server more than 512 MiB with --mem";
+    let more = "Give the server more memory with --mem";
+    let with = |flags: &[&str]| t.run(&[&["run", "--exec", "list"], flags].concat()).2;
+    let plain = ["paper@1.21.4", "--eula"];
+    assert!(with(&[&plain[..], &["--mem", "512M"]].concat()).ends_with(&format!("{said}\n  {than}\n\n")));
+    assert!(with(&plain).ends_with(&format!("{said}\n  {more}\n\n")));
+    assert!(with(&["--recipe", &recipe, "--mem", "512M"]).contains(than));
+    assert!(!with(&["--recipe", &recipe]).contains("--mem"), "it is theirs");
+    let failed =
+        json!({"event": "error", "error": {"code": "boot_failed", "retryable": false, "message": "no"}});
+    t.engine
+        .script("POST /v1/snapshots", Reply::stream(&[&failed.to_string()]));
+    assert!(!with(&plain).contains("--mem"), "another reason");
+
+    // Hardly any left once it is up: no failure yet. The same as a reason to build the server as a whole.
+    let t = TestEnv::new();
+    let short = json!({"event": "progress", "phase": "prep", "msg": format!("short of memory: only 9 of its 512 MiB are left; {said}")});
+    let result = json!({"event": "result", "snapshot": {"id": "snp_0000000000000001", "eligible": true,
+        "layering": {"used": false, "reason": "base_not_made", "detail": format!("there is no base without Shop: no memory; {said}")}}});
+    t.engine.add_snapshot("snp_0000000000000001", "box-x");
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&[&short.to_string(), &result.to_string()]),
+    );
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--mem", "512M"]));
+    let warning =
+        format!("  ⚠  The server is short of memory: only 9 of its 512 MiB are left; {said}\n  {than}\n");
+    assert!(err.contains(&warning), "{err}");
+    assert!(
+        err.contains(&format!("changed: no memory; {said}\n  {than}\n")),
+        "{err}"
+    );
+}
+
 #[test]
 fn progress_shows_messages_never_keepalives() {
     let t = TestEnv::new();
@@ -2177,17 +2224,17 @@ fn how_a_new_snapshot_got_its_plugins() {
 #[test]
 fn a_server_that_no_player_could_join_is_a_warning_each_time() {
     let t = TestEnv::new();
-    let problem = "the warmup join failed, so it takes longer: Members only. If that is fine, set `warmup_join = \
-                   false` under [snapshot]";
-    let said = json!({"problem": problem});
+    let said = json!({"problem": "the runtime's own", "reason": "failed", "detail": "Members only"});
     t.engine.set_warmup_join(said.clone());
-    let warning = "⚠  Propel couldn't log a player in, so it takes longer: Members only. If that is fine, set \
-                   `warmup_join = false` under [snapshot] in the recipe";
+    let warning = "  ⚠  Propel couldn't log a player in before the snapshot, so the first player on each server \
+                   from it waits some seconds longer: \"Members only\"\n  If that is fine, set `warmup_join = \
+                   false` under [snapshot] in the recipe\n";
     // Built, then from the cache, also where hardly anything is said.
     for more in [&["--json"][..], &["--json"], &["-q"], &["--json", "-q"]] {
         let (code, out, err) = t.run(&[&args(&["--exec", "list"])[..], more].concat());
         assert_eq!(code, 0, "{err}");
         assert_eq!(err.matches(warning).count(), 1, "{more:?}: {err}");
+        assert!(!err.contains("runtime's own"), "{err}");
         if more.contains(&"--json") {
             let v: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(v["snapshot"]["warmup_join"], said, "as the runtime has it");
@@ -2217,14 +2264,13 @@ fn what_the_answer_says_of_the_plugins_is_no_progress() {
         Reply::stream(&[
             r#"{"event":"progress","phase":"resolve","msg":"whole build: there is no base"}"#,
             r#"{"event":"progress","phase":"boot","msg":"late plugins: Shop is late"}"#,
-            r#"{"event":"progress","phase":"warmup","msg":"nobody joined: set `warmup_join = false` under [snapshot]"}"#,
             r#"{"event":"progress","phase":"boot","msg":"booting"}"#,
             r#"{"event":"result","snapshot":{"id":"snp_1","eligible":true}}"#,
         ]),
     );
     let (_, _, err) = t.run(&args(&["--exec", "list", "-v"]));
     assert!(
-        err.contains("boot: booting") && !["no base", "is late", "nobody"].iter().any(|m| err.contains(m)),
+        err.contains("boot: booting") && !["no base", "is late"].iter().any(|m| err.contains(m)),
         "{err}"
     );
     // Without a snapshot no answer has it: -v says it then, once.
