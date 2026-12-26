@@ -90,7 +90,7 @@ fn runs_checks_and_cleans_up() {
 fn what_runs_is_said() {
     let t = TestEnv::new();
     let (_, out, err) = t.run(&args(&["--exec", "list", "--json"]));
-    assert!(err.contains("boot: booting"), "how far it is: {err}");
+    assert!(err.contains("Building paper@1.21.4"), "how far it is: {err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["server"]["label"], "paper@1.21.4");
     assert_eq!(v["server"]["memory_mib"], 2048);
@@ -554,7 +554,7 @@ fn a_stopped_start_leaves_the_box_that_has_the_name() {
     // From the same snapshot, stopped before the runtime can refuse the name.
     t.engine.set_spawn_delay(Duration::from_secs(20));
     let ctx = t.ctx();
-    let h = t.stop_once_said(&ctx, 2, "Starting the server");
+    let h = t.stop_once_said(&ctx, 2, "\u{279c}  Server");
     let (code, _, err) = t.run_with(&ctx, &lab);
     h.join().unwrap();
     assert_eq!(code, 130, "{err}");
@@ -1049,6 +1049,8 @@ fn a_rebuild_and_a_slow_restore_say_why() {
     t.engine.script_once("POST /v1/instances$", spawned(1900.0));
     let (_, _, err) = t.run(&args(&["--exec", "list"]));
     assert_eq!(err.to_lowercase().matches("building again: ").count(), 1, "{err}");
+    let (_, _, all) = t.run(&args(&["--exec", "list", "-v"]));
+    assert_eq!(all.to_lowercase().matches("building again: ").count(), 1, "{all}");
     assert!(
         err.contains("2.3s restore (its memory was read back from disk)"),
         "{err}"
@@ -1108,10 +1110,88 @@ fn no_room_of(retry_after_s: u64, available: u64) -> Reply {
     ])
 }
 
+/// What a script's log is for: what was done, and how long it took.
+#[test]
+fn a_log_has_the_runtimes_own_words_only_with_v() {
+    let t = TestEnv::new();
+    let jar = t.jar("p/A.jar", "name: A\nmain: a.A\nversion: 1\n");
+    let jar = jar.to_str().unwrap();
+    let (code, _, err) = t.run(&args(&["--exec", "list", "--plugin", jar, "--no-cache"]));
+    assert_eq!(code, 0, "{err}");
+    for own in [
+        "resolve: ",
+        "bake: ",
+        "boot: ",
+        "commit: ",
+        "Preparing",
+        "A.jar\n",
+    ] {
+        assert!(!err.contains(&format!("  {own}")), "{own}: {err}");
+    }
+    let marks = [
+        "Uploaded ",
+        "Building paper@1.21.4",
+        "Ready \u{b7} built in ",
+        "> list",
+    ];
+    let at: Vec<usize> = marks.iter().map(|m| err.find(m).expect(m)).collect();
+    assert!(at.is_sorted(), "{err}");
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--plugin", jar, "--no-cache", "-v"]));
+    assert!(err.contains("boot: booting the snapshot VM"), "{err}");
+}
+
+/// A server that ends while it starts: its last words, and the VM's only if there are no others.
+#[test]
+fn the_vms_lines_of_a_failed_boot_are_for_v() {
+    let t = TestEnv::new();
+    let fail = |tail: &[&str]| {
+        Reply::stream(&[&json!({"event": "error", "error": {"code": "boot_failed",
+            "message": "the server ran out of memory", "retryable": false,
+            "details": {"log_tail": tail}}})
+        .to_string()])
+    };
+    let vm = [
+        "fc: vcpu: IO write @ 0xcf8:0x4 failed",
+        "serial: reboot: Restarting system",
+    ];
+    let server = [
+        "paper: [propel-renew] random generators are renewed after a restore",
+        "paper: [12:00:01 INFO]: Remapping server...",
+        "paper: java.lang.OutOfMemoryError: Java heap space",
+        "paper: \tat net.minecraft.Blocks.<clinit>(Blocks.java:7297)",
+        "paper: \t... 6 more",
+    ];
+    t.engine
+        .script("POST /v1/snapshots", fail(&[&vm[..], &server].concat()));
+    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    assert_eq!(code, 11, "{err}");
+    let want = "ran out of memory\n  [12:00:01 INFO]: Remapping server...\n  \
+                java.lang.OutOfMemoryError: Java heap space\n\n";
+    assert!(err.ends_with(want), "{err}");
+    let (_, _, err) = t.run(&args(&["--exec", "list", "-v"]));
+    assert!(vm.iter().chain(&server).all(|l| err.contains(l)), "{err}");
+    let (_, out, _) = t.run(&args(&["--exec", "list", "--json"]));
+    assert!(out.contains("0xcf8"), "all of it: {out}");
+    // Only the last ones of many.
+    let many: Vec<String> = (0..40)
+        .map(|i| format!("paper: [12:00:01 INFO]: line {i}."))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    t.engine.script("POST /v1/snapshots", fail(&many));
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(
+        err.contains("line 25.") && err.contains("line 39.") && !err.contains("line 24."),
+        "{err}"
+    );
+    t.engine.script("POST /v1/snapshots", fail(&vm));
+    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    assert!(vm.iter().all(|l| err.contains(l)), "all there is: {err}");
+}
+
 #[test]
 fn progress_shows_messages_never_keepalives() {
     let t = TestEnv::new();
-    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    let (code, _, err) = t.run(&args(&["--exec", "list", "-v"]));
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("  boot: booting the snapshot VM\n"), "{err}");
     for bare in ["resolve", "bake", "boot", "warmup", "snapshot", "commit"] {
@@ -1127,7 +1207,7 @@ fn progress_shows_messages_never_keepalives() {
             r#"{"event":"result","snapshot":{"id":"snp_0000000000000001","eligible":true}}"#,
         ]),
     );
-    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    let (code, _, err) = t.run(&args(&["--exec", "list", "-v"]));
     assert_eq!(code, 0, "{err}");
     assert_eq!(err.matches("settle: settling 3 s").count(), 1, "{err}");
 }
@@ -1376,7 +1456,7 @@ fn a_build_refused_for_room_is_sent_again() {
     let t = TestEnv::new();
     t.engine.script_once("POST /v1/snapshots", no_room_of(0, 1280));
     t.engine.script_once("POST /v1/snapshots", no_room_of(0, 1312));
-    let (code, _, err) = t.run(&args(&["--exec", "list"]));
+    let (code, _, err) = t.run(&args(&["--exec", "list", "-v"]));
     assert_eq!(code, 0, "{err}");
     let builds = t.engine.seen_of("POST /v1/snapshots");
     assert_eq!(builds.len(), 3);
@@ -1437,6 +1517,8 @@ fn a_build_waits_only_until_the_deadline() {
     // retry_after_s 1, cut to what is left: twice.
     assert_eq!(t.engine.seen_of("POST /v1/snapshots").len(), 2);
     assert!(t.engine.seen_of("POST /v1/instances").is_empty());
+
+    assert_eq!(err.matches("waiting for room").count(), 1, "a log says so: {err}");
 
     // 0: today's instant failure.
     let (code, _, err) = t.run(&args(&["--exec", "list", "--wait-capacity", "0"]));
@@ -2103,7 +2185,7 @@ fn what_the_answer_says_of_the_plugins_is_no_progress() {
             r#"{"event":"result","snapshot":{"id":"snp_1","eligible":true}}"#,
         ]),
     );
-    let (_, _, err) = t.run(&args(&["--exec", "list"]));
+    let (_, _, err) = t.run(&args(&["--exec", "list", "-v"]));
     assert!(
         err.contains("boot: booting") && !["no base", "is late", "nobody"].iter().any(|m| err.contains(m)),
         "{err}"

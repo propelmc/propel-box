@@ -43,24 +43,21 @@ impl<'c> Out<'c> {
 
     /// The human view, on stderr.
     pub fn ui(&self) -> Ui {
-        Ui::new(
-            self.ctx.stderr.clone(),
-            self.ctx.style(),
-            self.mode(),
-            self.ctx.stderr_tty,
-        )
+        self.ui_in(self.mode())
     }
 
     /// [`Out::ui`] of `run` and `start`, which take a while: with `--json` too it says how far they
     /// are.
     pub fn progress(&self) -> Ui {
         let mode = if self.quiet { Mode::Quiet } else { Mode::Human };
-        Ui::new(
-            self.ctx.stderr.clone(),
-            self.ctx.style(),
-            mode,
-            self.ctx.stderr_tty,
-        )
+        self.ui_in(mode)
+    }
+
+    fn ui_in(&self, mode: Mode) -> Ui {
+        let ctx = self.ctx;
+        let mut ui = Ui::new(ctx.stderr.clone(), ctx.style(), mode, ctx.stderr_tty);
+        ui.verbose = self.verbose > 0;
+        ui
     }
 
     /// A line on stdout.

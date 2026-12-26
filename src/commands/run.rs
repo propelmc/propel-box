@@ -14,12 +14,11 @@
 //! once; twice is that error (14). A busy store is waited for ([`crate::client`]).
 //!
 //! **Waiting for room:** `--wait-capacity` bounds the build's wait and then, afresh, the restore's
-//! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older
-//! one refuses it at once (`capacity_exhausted`), so it is sent again after the error's
-//! `retry_after_s` until the time is up, the spinner saying what it waits for (off a terminal one
-//! line, and not again what a refused attempt already said). Running out says how long it really
-//! waited, and the summary line keeps what was waited apart from the build's and the restore's
-//! time. `0` never waits.
+//! (`wait_capacity_ms`). A runtime with `snapshots.wait_capacity` queues the build itself; an older one
+//! refuses it at once (`capacity_exhausted`), so it is sent again after the error's `retry_after_s`
+//! until the time is up, the spinner saying what it waits for (off a terminal one line). Running out
+//! says how long it really waited, and the summary line keeps what was waited apart from the build's and
+//! the restore's time. `0` never waits.
 //!
 //! **What runs is said** before the server starts ([`Session::show_server`]): the build that a
 //! version without one came to, the memory and CPUs, which a plugin can feel, and the snapshot's age.
@@ -324,7 +323,7 @@ impl<'c> Session<'c> {
             p.show(ui);
             self.summary["project"] = p.json();
         }
-        let sp = ui.spin("Preparing the recipe");
+        let sp = ui.spin_only("Preparing the recipe");
         let built = recipe::build(&self.plan.layers, &ctx.temp);
         sp.finish();
         let built = built?;
@@ -446,7 +445,7 @@ impl<'c> Session<'c> {
         if built.published.is_empty() || !self.client().has(RESOLVE)? || self.has_snapshot(&built.name) {
             return Ok(built);
         }
-        let sp = ui.spin("Looking at the recipe's plugins");
+        let sp = ui.spin_only("Looking at the recipe's plugins");
         let jars = self.client().published(&api::ResolvePluginsRequest {
             server_type: &built.software,
             plugins: &built.published,
@@ -541,7 +540,7 @@ impl<'c> Session<'c> {
         if inputs.is_empty() {
             return Ok(());
         }
-        let sp = ui.spin("Uploading local files");
+        let sp = ui.spin_only("Uploading local files");
         let sent = inputs::upload(self.client(), inputs, &mut |i| sp.substatus(&i.name));
         sp.finish();
         let sent = sent?;
@@ -592,10 +591,8 @@ impl<'c> Session<'c> {
         let mut told = Told::default();
         let wait = self.plan.wait_capacity;
         let r = build_snapshot(self.out.ctx, self.client(), req, wait, &sp, &mut told);
-        let animated = sp.animated();
         sp.finish();
-        // Off a terminal it is a line already.
-        if let Some(why) = told.again.filter(|_| animated) {
+        if let Some(why) = told.again {
             ui.status(&why);
         }
         // Else the snapshot says it.
@@ -667,7 +664,7 @@ impl<'c> Session<'c> {
         }
         self.instance_name = Some(name.clone());
         let started = Instant::now();
-        let sp = ui.spin("Starting the server");
+        let sp = ui.spin_only("Starting the server");
         let snapshot = self.snapshot.as_ref().expect("built");
         let req = CreateInstanceRequest {
             snapshot: snapshot.id.clone(),
@@ -890,11 +887,16 @@ fn build_snapshot(
     let native = !wait.is_zero() && client.has(crate::client::SNAPSHOT_WAIT)?;
     req.wait_capacity_ms = native.then(|| units::millis(wait));
     let mut waits = Waits::default();
-    let mut waiting = false;
+    // One line off a terminal; on one, the latest numbers.
+    let waiting = std::cell::Cell::new(false);
+    let say_wait = |numbers: &str| {
+        if !waiting.replace(true) || sp.animated() {
+            sp.line(numbers);
+        }
+    };
     // From the first refusal on, as the wait itself is counted.
     let mut deadline = None;
     loop {
-        // Off a terminal, the spinner drops what a refused attempt already printed.
         let r = client.build(&req, &mut |phase, msg| {
             waits.heard(msg);
             if let Some(why) = msg.strip_prefix(AGAIN) {
@@ -903,7 +905,9 @@ fn build_snapshot(
             if msg.starts_with(how_built::WHOLE) {
                 told.whole = Some(msg.to_owned());
             }
-            if !how_built::is_told_later(msg) {
+            if msg.starts_with(WAITING) {
+                say_wait(msg);
+            } else if !how_built::is_told_later(msg) && (sp.animated() || !msg.starts_with(AGAIN)) {
                 sp.substatus(&format!("{phase}: {msg}"));
             }
         });
@@ -919,11 +923,7 @@ fn build_snapshot(
         if left.is_zero() {
             return Err(out_of_room(e, waits.total(), "build"));
         }
-        // One line off a terminal; on one, the latest numbers.
-        if !waiting || sp.animated() {
-            sp.substatus(&waiting_for(&e));
-            waiting = true;
-        }
+        say_wait(&waiting_for(&e));
         ctx.pause(retry_after(&e).max(ctx.poll).min(left))?;
     }
 }

@@ -157,7 +157,7 @@ They go before or after the command: `propel box --json ls` is `propel box ls --
 | | |
 |---|---|
 | `--json` | one JSON object on one line. A failed command prints `{"error": {"code", "message", "hint", …}}` on the last line of stderr instead (`run` its report). When `stop --all` or `prune` can't do all of it, the error's `details` have what was done and what `failed` |
-| `-q`, `-v` | print only results, warnings and errors; say more |
+| `-q`, `-v` | print only results, warnings and errors; say more. Without a terminal, as in CI, a line says what is done and how long it took, and with `-v` there is one for each step of the runtime. If a server doesn't start, its last lines are shown, and with `-v` all of them, stack traces and the virtual machine's included |
 | `--host URL` | the Propel runtime to use: `unix:PATH` or `http://HOST:PORT` (with its token in `PROPEL_API_TOKEN`), instead of `PROPEL_HOST` or this machine's |
 | `-h`, `--version` | the help; the version |
 
