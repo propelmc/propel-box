@@ -681,6 +681,40 @@ mod tests {
     }
 
     #[test]
+    fn the_dev_table_makes_no_other_server() {
+        let t = TestEnv::new();
+        let (ctx, dir) = project(&t);
+        let toml = dir.join("propel.toml");
+        let path = toml.to_str().unwrap();
+        for args in [
+            &["start"][..],
+            &["start", "--project"],
+            &["start", "--recipe", path],
+            &["start", "purpur@1.21.4", "--project"],
+            &["run", "--recipe", path, "--project", "--exec", "list"],
+        ] {
+            put(&toml, TOML, 60);
+            assert_eq!(t.run_with(&ctx, args).0, 0);
+            let without = asked(&t);
+            for dev in ["port = 25580\nmode = \"swap\"", "of_a_newer_one = [{ a = 1 }]"] {
+                put(&toml, &format!("{TOML}\n[dev]\n{dev}\n"), 60);
+                let (code, _, err) = t.run_with(&ctx, args);
+                assert_eq!(code, 0, "{args:?}: {err}");
+                assert!(err.contains("cache hit"), "{args:?}: {err}");
+                assert_eq!(asked(&t), without, "{args:?}");
+            }
+        }
+        // What `snapshot` makes a saved server's recipe of.
+        let store = crate::saved::Store::of(&ctx).unwrap();
+        let boxes = t.engine.instances();
+        assert!(!boxes.is_empty());
+        for b in boxes {
+            let kept = store.kept_recipe(b["snapshot_name"].as_str().unwrap()).unwrap();
+            assert!(!kept.contains_key("dev"), "{kept:?}");
+        }
+    }
+
+    #[test]
     fn a_server_or_a_recipe_goes_before_the_projects() {
         let t = TestEnv::new();
         let (ctx, dir) = project(&t);

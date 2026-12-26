@@ -52,6 +52,9 @@
 //! server's data; a box starts from an empty directory, where it makes no difference. So a runtime
 //! up to 0.2.0, which refuses the key, takes the recipe, and the snapshot is the same either way.
 //!
+//! **`[dev]` is dropped,** too ([`forget_dev`]): the settings of `propel dev`'s session, such as its port. The
+//! runtime refuses it, and another port is no other server. What is in it is not looked at.
+//!
 //! **Snapshot names** ([`Built::name`]) are `box-<what>-<digest>` ([`PREFIX`]): what it runs (the
 //! recipe's `name`, else the server and version) and 8 hex digits of the recipe and its inputs'
 //! digests, so a name is a cache entry and `propel box ls` / `prune` find Propel Box's own
@@ -594,9 +597,10 @@ fn load(path: &Path) -> Result<(Table, PathBuf, PathBuf)> {
     };
     let text = std::fs::read_to_string(&file)
         .map_err(|e| Error::invalid(format!("--recipe {}: {e}", file.display())))?;
-    let t: Table = text
+    let mut t: Table = text
         .parse()
         .map_err(|e: toml::de::Error| recipe_invalid(format!("{}: {}", file.display(), e.message())))?;
+    forget_dev(&mut t, &text).map_err(|e| recipe_invalid(format!("{}: {e}", file.display())))?;
     let dir = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -619,6 +623,21 @@ fn hoist(t: &mut Table, key: &str) -> Result<()> {
     }
     t.insert(key.to_owned(), list);
     Ok(())
+}
+
+/// Drops the table `dev` from the recipe `t`, which `text` is (see the module docs). Anything else of that name
+/// is a slip, said with its line.
+fn forget_dev(t: &mut Table, text: &str) -> std::result::Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct Where {
+        dev: toml::Spanned<Value>,
+    }
+    if t.remove("dev").is_none_or(|v| v.is_table()) {
+        return Ok(());
+    }
+    let at = toml::from_str::<Where>(text).map_or(0, |w| w.dev.span().start);
+    let line = text.bytes().take(at).filter(|b| *b == b'\n').count() + 1;
+    Err(format!("line {line}: dev must be a table, [dev]"))
 }
 
 /// Drops `if_missing` from the recipe's `[[files]]` (see the module docs). Anything but a bool
@@ -1819,6 +1838,25 @@ mod tests {
         // Not a bool: kept, so that the engine refuses it.
         let wrong = parse(&built("if_missing = \"yes\"\n"));
         assert_eq!(wrong["files"][0]["if_missing"].as_str(), Some("yes"));
+    }
+
+    #[test]
+    fn dev_must_be_a_table() {
+        let d = tempfile::tempdir().unwrap();
+        let server = "[server]\ntype = \"paper@1\"\neula = true\n";
+        for (text, line) in [
+            (format!("name = \"a\"\n\ndev = 25580\n{server}"), 3),
+            (format!("{server}\n[[dev]]\nport = 1\n"), 5),
+        ] {
+            let l = Layers {
+                recipe: Some(recipe(d.path(), &text)),
+                ..Layers::default()
+            };
+            let e = build(&l, d.path()).unwrap_err();
+            assert_eq!(e.code, "recipe_invalid");
+            let said = format!("propel.toml: line {line}: dev must be a table, [dev]");
+            assert!(e.message.ends_with(&said), "{e:?}");
+        }
     }
 
     #[test]
