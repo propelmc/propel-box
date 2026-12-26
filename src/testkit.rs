@@ -1106,6 +1106,10 @@ fn build(s: &mut State, req: &Value) -> Reply {
         Ok(t) => t,
         Err(e) => return Reply::status(422, "recipe_invalid", &format!("invalid recipe: {e}")),
     };
+    if recipe.contains_key("dev") {
+        // As it does with every key that it doesn't know.
+        return Reply::status(422, "recipe_invalid", "invalid recipe: unknown field `dev`");
+    }
     let ty = recipe
         .get("server")
         .and_then(|s| s.get("type"))

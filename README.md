@@ -145,6 +145,8 @@ that a file was deleted.
   version).
 - **Several projects in one build:** name the one with the plugin,
   `propel run --recipe propel.toml --project paper`, or `--project paper` if it has its own `propel.toml`.
+- **The `[dev]` table** of a `propel.toml` is for `propel dev`: Propel Box leaves it out, here as with
+  `--recipe` and `--from`, so a change in it makes no new snapshot. It uses all the rest.
 - **Only the folder itself counts.** Below it, a command names the project above but doesn't take it.
 - Fabric mods and Velocity plugins: name the jar, `--recipe propel.toml --plugin JAR`.
 

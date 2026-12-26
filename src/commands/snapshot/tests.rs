@@ -1363,6 +1363,12 @@ mod shell {
         // In a project, too, only with --project.
         let (_, _, err) = t.run(&["start", "--from", "net"]);
         assert!(!err.contains("left out"), "{err}");
+        // A saved one's recipe is a `propel.toml` like others.
+        let file = store(&t).recipe("net");
+        let text = std::fs::read_to_string(&file).unwrap();
+        write(file, format!("{text}\n[dev]\nport = 25580\n"));
+        let (code, _, err) = t.run(&["start", "--from", "net"]);
+        assert!(code == 0 && err.contains("cache hit"), "{err}");
     }
 
     #[test]
