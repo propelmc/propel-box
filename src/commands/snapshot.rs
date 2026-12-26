@@ -24,7 +24,8 @@
 //! **`--stop`** ends the server as its console's `stop` does: each plugin's `onDisable` runs, and all is
 //! saved and closed. The runtime ends a box whose JVM exits, and its files are in its memory. So a
 //! small agent ([`HOLD`]) is loaded before, with the JDK that every box has, and keeps the JVM in its
-//! shutdown until the files are out.
+//! shutdown until the files are out. It does so only from just before the `stop` on: after a stop signal
+//! in between, the box ends with its server like any other.
 //!
 //! **Nothing is stopped or replaced before it is known to work.** With `--stop` all is done once with
 //! the running server first ([`How::Trial`]): that finds what doesn't fit, names that this disk can't
@@ -78,6 +79,8 @@ const PORT: &str = "25565";
 const HOLD: &str = include_str!("Hold.java");
 /// Where it is in the box, and where the mark of [`quietly`] is.
 const HELD: &str = "/tmp/propel-box-hold";
+/// Tells [`HOLD`] to wait.
+const WAIT: &str = "/tmp/propel-box-hold/hold";
 const MARK: &str = "/tmp/propel-box-save-off";
 
 /// Loads [`HOLD`], $2, into the server's JVM, by way of the folder $1; once is enough.
@@ -635,13 +638,16 @@ fn stop_server(guest: &Guest<'_>, left: &mut Left) -> Result<()> {
     guest.spinner.substatus("getting ready");
     guest.done(what, ARM, [HELD.to_owned(), HOLD.to_owned()], STEP)?;
     guest.ctx.check_stopped()?;
+    guest.calmly(|| guest.done(what, SET_MARK, [WAIT.to_owned()], STEP))?;
     // The note comes second, and not if the runtime didn't take the `stop`: it would say for good that a
     // server is stopping that isn't. Without one, that is only not known until it has stopped.
     let asked = guest.calmly(|| {
         let asked = console(guest, "stop", None, SWITCH);
         left.asked = asked.as_ref().map_or_else(is_silent, |_| true);
         left.silent = asked.as_ref().is_err_and(Error::runtime_down);
-        if left.asked && !left.silent {
+        if !left.asked {
+            let _ = guest.done(what, NO_MARK, [WAIT.to_owned()], STEP);
+        } else if !left.silent {
             let _ = guest.done(what, ASK, [HELD.to_owned()], STEP);
         }
         asked

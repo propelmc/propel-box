@@ -4,8 +4,9 @@ import java.nio.file.StandardOpenOption;
 
 /**
  * Loaded into a server's JVM before the server is stopped. A JVM that ends takes the box and its files
- * with it. This one says when it is about to (everything is saved and closed by then), and waits.
- * Whatever goes wrong here, it waits: these files may be the only ones.
+ * with it. This one says when it is about to (everything is saved and closed by then), and waits, if the
+ * server is stopped for its files: the folder has a file "hold" then. Whatever goes wrong here, it waits:
+ * these files may be the only ones.
  */
 public class Hold {
     private static final int SECONDS = 900;
@@ -13,6 +14,9 @@ public class Hold {
     public static void agentmain(String dir) {
         Path time = Path.of(dir, "time");
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (Files.notExists(Path.of(dir, "hold"))) {
+                return;
+            }
             long end = System.nanoTime() + SECONDS * 1_000_000_000L;
             try {
                 // Over the digits that are there: a full /tmp has no room for more.

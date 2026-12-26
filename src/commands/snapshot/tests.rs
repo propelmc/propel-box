@@ -622,8 +622,34 @@ mod shell {
         t.engine.refuse_line("stop");
         let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
         assert_ne!(code, 0, "{err}");
-        assert!(!asked(&t));
+        assert!(!asked(&t) && !waits(&t));
         assert!(err.contains("lab goes on running: nothing was stopped"), "{err}");
+    }
+
+    /// Whether [`HOLD`] would keep the files of the box's server.
+    fn waits(t: &TestEnv) -> bool {
+        t.engine.guest_tmp("i-1").join("propel-box-hold/hold").exists()
+    }
+
+    #[test]
+    fn a_stop_signal_before_the_stop_leaves_a_box_that_ends_with_its_server() {
+        let t = with_box();
+        with_jdk(&t, "return code: 0");
+        tool(&t, "jcmd", "echo 'return code: 0'");
+        let ctx = t.ctx();
+        let late = Duration::from_millis(600);
+        t.engine
+            .stop_at("JVMTI.agent_load", ctx.signal, crate::signals::SIGINT, late);
+        let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab", "--stop"]);
+        assert_eq!(code, 130, "{err}");
+        // The runtime loads the agent all the same.
+        let armed = t.engine.guest_tmp("i-1").join("propel-box-hold/armed");
+        let is_armed = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            armed.exists()
+        });
+        assert!(is_armed && !waits(&t), "{err}");
+        assert!(!lines(&t).contains(&"stop".into()), "{err}");
     }
 
     /// A JDK whose `jcmd` does as if the server had stopped at once.
@@ -664,6 +690,11 @@ mod shell {
             "{err}"
         );
         assert_eq!(lines(&t), ["save-all flush", "stop"]);
+        // Told to wait before the server is told to stop, as nothing else keeps its files.
+        let seen = t.engine.seen_of(EXEC);
+        let nth = |has: &dyn Fn(&Value) -> bool| seen.iter().position(|s| has(&s.body)).unwrap();
+        let told = nth(&|b| b.to_string().contains(WAIT));
+        assert!(told < nth(&|b| b["line"] == "stop"));
         assert!(t.engine.instances().is_empty(), "the box is gone");
         assert!(store(&t).find("net").is_some());
         // Where that can't be done, the server isn't stopped.
@@ -672,6 +703,16 @@ mod shell {
         let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
         assert_eq!(code, 14, "{err}");
         assert!(err.contains("return code: 102"), "{err}");
+        assert!(err.contains("lab goes on running"), "{err}");
+        assert!(!lines(&t).contains(&"stop".into()), "{err}");
+        // Nor where the agent can't be told to wait.
+        let t = with_box();
+        tool(&t, "javac", ":");
+        tool(&t, "jar", ":");
+        let fails = "for d; do :; done; ln -s /nowhere/hold \"$d/hold\"; echo 'return code: 0'";
+        tool(&t, "jcmd", fails);
+        let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+        assert_ne!(code, 0, "{err}");
         assert!(err.contains("lab goes on running"), "{err}");
         assert!(!lines(&t).contains(&"stop".into()), "{err}");
     }
@@ -963,8 +1004,9 @@ mod shell {
             assert!(std::env::var_os("CI").is_none(), "no JDK");
             return;
         }
-        // Also when it can't even write that it waits (a full disk; here a folder that is read-only).
-        for writable in [true, false] {
+        // Also when it can't even write that it waits (a full disk; here a folder that is read-only). Only if it is
+        // to wait.
+        for (writable, waits) in [(true, true), (false, true), (true, false)] {
             let d = tempfile::tempdir().unwrap();
             let held = d.path().join("held");
             write(
@@ -994,6 +1036,9 @@ mod shell {
             // Once is enough.
             sh(&arm, "no Java");
             assert_eq!(sh(LOOK, "1"), "runs");
+            if waits {
+                write(held.join(Path::new(WAIT).file_name().unwrap()), "");
+            }
             sh(ASK, "");
             assert_eq!(sh(LOOK, "1"), "asked");
             let mode = |of: &Path, mode| {
@@ -1005,6 +1050,15 @@ mod shell {
             }
             let start = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
             drop(jvm.0.stdin.take());
+            if !waits {
+                let ended = (0..300).find_map(|_| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    jvm.0.try_wait().unwrap()
+                });
+                assert!(ended.expect("it waits").success());
+                assert_eq!(sh(LOOK, "1"), "asked", "nothing says that its files are there");
+                continue;
+            }
             if writable {
                 let ago: u64 = sh(LOOK, "300").parse().unwrap();
                 assert!(ago < 30, "{ago}");
