@@ -2056,6 +2056,41 @@ fn how_a_new_snapshot_got_its_plugins() {
 }
 
 #[test]
+fn a_server_that_no_player_could_join_is_a_warning_each_time() {
+    let t = TestEnv::new();
+    let problem = "the warmup join failed, so it takes longer: Members only. If that is fine, set `warmup_join = \
+                   false` under [snapshot]";
+    let said = json!({"problem": problem});
+    t.engine.set_warmup_join(said.clone());
+    let warning = "⚠  Propel couldn't log a player in, so it takes longer: Members only. If that is fine, set \
+                   `warmup_join = false` under [snapshot] in the recipe";
+    // Built, then from the cache, also where hardly anything is said.
+    for more in [&["--json"][..], &["--json"], &["-q"], &["--json", "-q"]] {
+        let (code, out, err) = t.run(&[&args(&["--exec", "list"])[..], more].concat());
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(err.matches(warning).count(), 1, "{more:?}: {err}");
+        if more.contains(&"--json") {
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["snapshot"]["warmup_join"], said, "as the runtime has it");
+        }
+    }
+    let (_, out, err) = t.run(&["start", "paper@1.21.4", "--eula", "--json"]);
+    assert!(err.contains(warning), "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["snapshot"]["warmup_join"], said);
+
+    // Nothing of an older runtime, nor where all is well.
+    let t = TestEnv::new();
+    let (_, out, err) = t.run(&args(&["--exec", "list", "--json"]));
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["snapshot"].get("warmup_join").is_none(), "{out}");
+    assert!(!err.contains('⚠'), "{err}");
+    t.engine.set_warmup_join(json!({"required": true}));
+    let (_, _, err) = t.run(&args(&["--exec", "list", "--no-cache"]));
+    assert!(!err.contains('⚠'), "{err}");
+}
+
+#[test]
 fn what_the_answer_says_of_the_plugins_is_no_progress() {
     let t = TestEnv::new();
     t.engine.script(
@@ -2063,13 +2098,14 @@ fn what_the_answer_says_of_the_plugins_is_no_progress() {
         Reply::stream(&[
             r#"{"event":"progress","phase":"resolve","msg":"whole build: there is no base"}"#,
             r#"{"event":"progress","phase":"boot","msg":"late plugins: Shop is late"}"#,
+            r#"{"event":"progress","phase":"warmup","msg":"nobody joined: set `warmup_join = false` under [snapshot]"}"#,
             r#"{"event":"progress","phase":"boot","msg":"booting"}"#,
             r#"{"event":"result","snapshot":{"id":"snp_1","eligible":true}}"#,
         ]),
     );
     let (_, _, err) = t.run(&args(&["--exec", "list"]));
     assert!(
-        err.contains("boot: booting") && !err.contains("no base") && !err.contains("is late"),
+        err.contains("boot: booting") && !["no base", "is late", "nobody"].iter().any(|m| err.contains(m)),
         "{err}"
     );
     // Without a snapshot no answer has it: -v says it then, once.

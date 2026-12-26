@@ -107,7 +107,7 @@ plugin minds being loaded late.
 | `--allow-plugin-errors` | go on when a plugin fails to load or enable |
 | `--replay-random` | keep the snapshot's random state, so every restore draws the same numbers (see **Randomness**) |
 | `--snapshot-clock` | let the server's clock go on from when the snapshot was built, not from now (see **The clock**) |
-| `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr. How far it is goes to stderr (not with `-q`). `snapshot.layering` is what the runtime says of [how the plugins got in](https://github.com/propelmc/engine/blob/main/docs/recipe.md#layered-builds). An option that doesn't exist has no report, only the error |
+| `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr. How far it is goes to stderr (not with `-q`). `snapshot.layering` is what the runtime says of [how the plugins got in](https://github.com/propelmc/engine/blob/main/docs/recipe.md#layered-builds), and `snapshot.warmup_join.problem` why no player could join it before. An option that doesn't exist has no report, only the error |
 
 With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. That needs a
 terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants something to check.
@@ -293,7 +293,10 @@ propel box start --from network
 - `propel box start …`: the server options of `run` (no `--exec`, no `COMMAND`); leaves the server
   running and prints its name and address. While it builds the snapshot, a player joins once, so that
   your first join is quick. A `run` with only `--exec` leaves that out when the server has a plugin, a
-  file or a world of its own, so the first `start` after it builds again.
+  file or a world of its own, so the first `start` after it builds again. If the player can't join, as with
+  a plugin that lets in members only, the server is built without that, and a warning says why each time:
+  the first player then waits some seconds longer. `warmup_join = false` under `[snapshot]` in a
+  [recipe](https://github.com/propelmc/engine/blob/main/docs/recipe.md#the-warmup-join) says that this is fine.
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`: a console command. Prints its answer, or with
   `--expect` the line that matched (exit 10 if none does).
 - `propel box reset BOX`, `propel box stop BOX | --all`.
