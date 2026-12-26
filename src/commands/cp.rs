@@ -57,6 +57,7 @@ use crate::client::Client;
 use crate::ctx::{Ctx, Os};
 use crate::error::{Error, Result, code, exit};
 use crate::recipe::server_path;
+use crate::signals::AGAIN;
 use crate::tree::{self, Steady, Sum};
 use crate::ui::Spinner;
 use crate::units;
@@ -65,6 +66,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// How much of the archive one argument carries: 120000 base64 characters, under Linux's 128 KiB.
@@ -509,7 +512,36 @@ pub(super) struct Guest<'a> {
     pub(super) spinner: Spinner,
 }
 
+/// How long [`Guest::calmly`] waits after a stop signal before it says so: mostly it is done by then.
+const PATIENCE: Duration = Duration::from_secs(1);
+
 impl Guest<'_> {
+    /// [`Client::calmly`], which says what it waits for if that takes a while after a stop signal.
+    pub(super) fn calmly<T>(&self, f: impl FnOnce() -> T) -> T {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let spinner = &self.spinner;
+        let (signal, poll) = (self.ctx.signal, self.ctx.poll);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut since = None;
+                while ended.recv_timeout(poll) == Err(RecvTimeoutError::Timeout) {
+                    match signal.load(Ordering::SeqCst) {
+                        0 => {}
+                        flag if flag & AGAIN != 0 => break,
+                        _ if since.get_or_insert_with(Instant::now).elapsed() >= PATIENCE => {
+                            spinner.substatus("waiting for the runtime; Ctrl-C again to stop waiting");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let done = self.client.calmly(f);
+            drop(end);
+            done
+        })
+    }
+
     /// Runs `script` with `args`; `what` it does, for messages (`couldn't <what>`).
     pub(super) fn run(
         &self,
@@ -960,7 +992,9 @@ impl Drop for Stage<'_, '_> {
     fn drop(&mut self) {
         // After a stop signal too, which would cut an ordinary request short.
         let args = std::iter::once(self.dir.clone()).chain(self.beside.clone());
-        let _ = (self.guest.client).calmly(|| self.guest.run("clean up", CLEAN, args, STEP));
+        let _ = self
+            .guest
+            .calmly(|| self.guest.run("clean up", CLEAN, args, STEP));
     }
 }
 

@@ -193,18 +193,17 @@ pub fn snapshot(out: &Out<'_>, a: &SnapshotArgs) -> Result<u8> {
         job: "Saving",
         spinner: ui.spin(&format!("{what} {}", inst.handle())),
     };
-    let mut saving_off = false;
+    let mut left = Left::default();
     let of = Of {
         store: &store,
         name,
         snap: &snap,
         kept: kept.as_ref(),
     };
-    let took =
-        take(&guest, &of, &over, a.stop, &mut saving_off).map_err(|e| explain(&guest, a.stop, saving_off, e));
+    let took = take(&guest, &of, &over, a.stop, &mut left).map_err(|e| explain(&guest, a.stop, &left, e));
     guest.spinner.finish();
     let mut took = took?;
-    if saving_off {
+    if left.saving_off {
         took.warnings.push(still_off(inst.handle()));
     }
     if a.stop {
@@ -285,6 +284,17 @@ struct Took {
     stopped: bool,
 }
 
+/// What a failure in between may have left.
+#[derive(Default)]
+struct Left {
+    /// Automatic saving, off.
+    saving_off: bool,
+    /// The server, told to stop.
+    asked: bool,
+    /// The runtime, silent when it was last asked for something.
+    silent: bool,
+}
+
 /// What is saved: the box's snapshot and kept recipe, and as what.
 struct Of<'a> {
     store: &'a Store,
@@ -319,17 +329,28 @@ fn look(guest: &Guest<'_>, most: Duration) -> Result<Server> {
 
 /// `e` with what is true of the box now: asked, not concluded from what was done to it. Last of all, and in
 /// the hint for programs too, where the files of a stopped server are.
-fn explain(guest: &Guest<'_>, stop: bool, saving_off: bool, mut e: Error) -> Error {
+fn explain(guest: &Guest<'_>, stop: bool, left: &Left, mut e: Error) -> Error {
+    // Whatever failed since, it was stopped.
+    if let Some(sig) = guest.ctx.stopped()
+        && e.code != code::CANCELLED
+    {
+        e = Error::cancelled(sig);
+    }
     if e.code == code::ENV_UNSUPPORTED {
         return e; // It can't be asked, nor was anything done.
     }
     let name = guest.name;
     // After a stop signal, too.
-    let (server, live) = guest.client.calmly(|| {
+    let (server, live) = guest.calmly(|| {
+        // The note may not have come through.
+        let stopping = left.asked.then_some(Server::Stopping);
+        if left.silent {
+            return (stopping, true); // It would be waited for once more.
+        }
         let server = match look(guest, Duration::ZERO) {
+            Ok(Server::Runs) => return (stopping.or(Some(Server::Runs)), true),
             Ok(s) => return (Some(s), true),
-            // Nobody there to ask again.
-            Err(e) if e.runtime_down() || e.code == code::CANCELLED => return (None, true),
+            Err(e) if is_silent(&e) => return (stopping, true),
             Err(_) => None,
         };
         let gone = match guest.client.instance(guest.id) {
@@ -375,7 +396,7 @@ fn explain(guest: &Guest<'_>, stop: bool, saving_off: bool, mut e: Error) -> Err
         }
     };
     e = e.add_details(details);
-    let off = saving_off && live && !matches!(server, Some(Server::Stopping | Server::Stopped(_)));
+    let off = left.saving_off && live && !matches!(server, Some(Server::Stopping | Server::Stopped(_)));
     if off {
         e = e.add_details(json!({"saving": "off"}));
     }
@@ -402,7 +423,7 @@ enum How {
 }
 
 /// Saves the box.
-fn take(guest: &Guest<'_>, of: &Of<'_>, over: &Over, stop: bool, saving_off: &mut bool) -> Result<Took> {
+fn take(guest: &Guest<'_>, of: &Of<'_>, over: &Over, stop: bool, left: &mut Left) -> Result<Took> {
     of.store.tidy();
     // Before the box is touched: whether there is a place for it.
     let new = of.store.begin(guest.id, guest.name)?;
@@ -421,24 +442,24 @@ fn take(guest: &Guest<'_>, of: &Of<'_>, over: &Over, stop: bool, saving_off: &mu
             return Err(e);
         }
         let trial = new.dir.join("trial");
-        let took = copy(guest, of, &trial, How::Trial, saving_off)?;
+        let took = copy(guest, of, &trial, How::Trial, left)?;
         if took.lost {
             let mut e = Error::invalid("This disk can't have some of its files");
             e.detail = took.warnings;
             return Err(e.with_hint("Give them other names, or save it without --stop: then the box stays"));
         }
         std::fs::remove_dir_all(&trial).map_err(|e| Error::io(trial.display(), &e))?;
-        stop_server(guest)?;
+        stop_server(guest, left)?;
         down = true;
     }
     let how = if down { How::Stopped } else { How::Running };
-    let took = copy(guest, of, &new.dir, how, saving_off)?;
+    let took = copy(guest, of, &new.dir, how, left)?;
     of.store.put(&new, &took.saved, over)?;
     Ok(took)
 }
 
 /// Copies the box into the folder `dir`, as a saved server but for its `saved.json`.
-fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, saving_off: &mut bool) -> Result<Took> {
+fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, left: &mut Left) -> Result<Took> {
     let mut warnings = Vec::new();
     let props = guest.done("read its server.properties", "cat server.properties", [], STEP)?;
     let props = properties(&props);
@@ -460,7 +481,7 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, saving_off: &mut b
     let (scratch, f) = Scratch::new(guest.ctx)?;
     {
         let packed = if how == How::Running {
-            quietly(guest, saving_off, || pack(guest, jar.is_some(), how))?
+            quietly(guest, left, || pack(guest, jar.is_some(), how))?
         } else {
             pack(guest, jar.is_some(), how)?
         };
@@ -602,19 +623,26 @@ fn goes_down(guest: &Guest<'_>, within: Duration) -> Result<bool> {
 }
 
 /// Ends the server in the ordinary way, but keeps the box.
-fn stop_server(guest: &Guest<'_>) -> Result<()> {
+fn stop_server(guest: &Guest<'_>, left: &mut Left) -> Result<()> {
     let what = "get ready to keep the files of a stopped server";
     guest.spinner.substatus("getting ready");
     guest.done(what, ARM, [HELD.to_owned(), HOLD.to_owned()], STEP)?;
     guest.ctx.check_stopped()?;
-    // Both or neither, also after a stop signal: else the note would say for good that it is stopping.
-    let asked = guest.client.calmly(|| -> Result<_> {
-        guest.done(what, ASK, [HELD.to_owned()], STEP)?;
-        Ok(console(guest, "stop", None, SWITCH))
-    })?;
+    // The note comes second, and not if the runtime didn't take the `stop`: it would say for good that a
+    // server is stopping that isn't. Without one, that is only not known until it has stopped.
+    let asked = guest.calmly(|| {
+        let asked = console(guest, "stop", None, SWITCH);
+        left.asked = asked.as_ref().map_or_else(is_silent, |_| true);
+        left.silent = asked.as_ref().is_err_and(Error::runtime_down);
+        if left.asked && !left.silent {
+            let _ = guest.done(what, ASK, [HELD.to_owned()], STEP);
+        }
+        asked
+    });
     // Without an answer it may be stopping all the same.
     let within = if asked.is_ok() { SAVE } else { Duration::ZERO };
     if goes_down(guest, within)? {
+        left.silent = false;
         return Ok(());
     }
     asked?;
@@ -632,6 +660,11 @@ fn stop_server(guest: &Guest<'_>) -> Result<()> {
 /// What the server says once its worlds are saved.
 const SAVED: &str = "Saved the game";
 
+/// Whether the runtime didn't answer, or wasn't waited for any longer.
+fn is_silent(e: &Error) -> bool {
+    e.runtime_down() || e.code == code::CANCELLED
+}
+
 /// Whether the server just didn't say what was expected.
 fn unsaid(e: &Error) -> bool {
     matches!(e.code.as_str(), code::EXPECT_NOT_MATCHED | code::TIMEOUT)
@@ -648,11 +681,11 @@ fn console(guest: &Guest<'_>, line: &str, expect: Option<&str>, within: Duration
 }
 
 /// Does `work` while the worlds' files stay as they are, saved just before. Saving goes on afterwards as
-/// it was, whatever happened; `saving_off` says if that isn't certain.
-fn quietly<T>(guest: &Guest<'_>, saving_off: &mut bool, work: impl FnOnce() -> Result<T>) -> Result<T> {
+/// it was, whatever happened; `left` says if that isn't certain.
+fn quietly<T>(guest: &Guest<'_>, left: &mut Left, work: impl FnOnce() -> Result<T>) -> Result<T> {
     // Waited for after a stop signal, too: the runtime carries out a request whose client has gone, and
     // `save-on` could overtake it.
-    let (marked, said) = guest.client.calmly(|| -> Result<_> {
+    let (marked, said) = guest.calmly(|| -> Result<_> {
         let marked = guest.done("take a note", SET_MARK, [MARK.to_owned()], STEP)?;
         Ok((marked, console(guest, "save-off", None, SWITCH)))
     })?;
@@ -674,12 +707,18 @@ fn quietly<T>(guest: &Guest<'_>, saving_off: &mut bool, work: impl FnOnce() -> R
         })
         .and_then(|_| work());
     // After a stop signal, too.
-    guest.client.calmly(|| {
-        // Without an answer `save-off` may still come, unless this turned on what it had turned off.
-        let on = |now: &Vec<String>| answered || now.iter().any(|l| l.contains("saving is now enabled"));
-        if was_on && !console(guest, "save-on", None, SWITCH).is_ok_and(|now| on(&now)) {
+    guest.calmly(|| {
+        // Without an answer `save-off` may still come, unless this turned on what it had turned off. With a
+        // mark that was there before, that may have been an earlier one's.
+        let proof = |l: &String| marked.trim() != "there" && l.contains("saving is now enabled");
+        let on = was_on.then(|| console(guest, "save-on", None, SWITCH));
+        if on
+            .as_ref()
+            .is_some_and(|on| !on.as_ref().is_ok_and(|now| answered || now.iter().any(proof)))
+        {
             // The mark stays, for the next one to turn it on.
-            *saving_off = true;
+            left.saving_off = true;
+            left.silent = on.is_some_and(|on| on.is_err_and(|e| is_silent(&e)));
         } else {
             let _ = guest.done("remove a note", NO_MARK, [MARK.to_owned()], STEP);
         }

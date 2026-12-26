@@ -243,6 +243,7 @@ struct State {
     seen: Vec<Seen>,
     boot_log: String,
     exec: BTreeMap<String, Vec<String>>,
+    refused_line: String,
     next: u32,
     spawn_delay: Duration,
     shell_delay: Duration,
@@ -381,6 +382,11 @@ impl FakeEngine {
         self.st()
             .exec
             .insert(line.to_owned(), output.iter().map(|s| (*s).to_owned()).collect());
+    }
+
+    /// Has the box refuse the console line `line`.
+    pub fn refuse_line(&self, line: &str) {
+        self.st().refused_line = line.to_owned();
     }
 
     pub fn set_spawn_delay(&self, d: Duration) {
@@ -1318,6 +1324,9 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
         return not_found("instance", id);
     };
     let line = req["line"].as_str().unwrap_or("");
+    if !line.is_empty() && line == s.refused_line {
+        return Reply::status(503, "instance_not_ready", "not now");
+    }
     if line.is_empty() || line.chars().any(char::is_control) {
         return Reply::status(400, "invalid_argument", "line must be one console line");
     }

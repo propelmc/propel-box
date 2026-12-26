@@ -430,6 +430,8 @@ mod tests {
         assert_eq!(c.stopped(), None);
         SIG.store(15, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(c.stopped(), Some(15));
+        SIG.store(15 | crate::signals::AGAIN, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(c.stopped(), Some(15), "the number alone");
         c.stderr_tty = true;
         c.stdout_tty = true;
         c.env.remove("NO_COLOR");
