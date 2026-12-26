@@ -1994,16 +1994,16 @@ fn retention_skips_a_runtime_that_is_down() {
 #[test]
 fn how_a_new_snapshot_got_its_plugins() {
     let t = TestEnv::new();
-    let layered =
-        json!({"used": true, "base": "snp_01", "late": ["Shop"], "problems": ["Shop is late", "so"]});
+    let layered = json!({"used": true, "base": "snp_01", "late": ["Shop"], "problems": ["Shop is late", "so"], "next_late": ["Bank"]});
     t.engine.set_layering(layered.clone());
     let only = "Only Shop was loaded anew, into a snapshot of the rest";
     let differs =
         "Noticed while loading, and maybe not so in a server built as a whole (--no-layers): Shop is late";
     let (code, out, err) = t.run(&args(&["--exec", "list", "--json"]));
     assert_eq!(code, 0, "{err}");
+    let next = "Propel prepares for more changes of Bank in the background";
     assert!(
-        err.contains(only) && err.contains(&format!("{differs} (and 1 more: -v)")),
+        err.contains(only) && err.contains(next) && err.contains(&format!("{differs} (and 1 more: -v)")),
         "{err}"
     );
     let v: Value = serde_json::from_str(&out).unwrap();
@@ -2011,7 +2011,7 @@ fn how_a_new_snapshot_got_its_plugins() {
     // From the cache there is nothing to say of it.
     let (_, out, err) = t.run(&args(&["--exec", "list", "--json"]));
     assert!(
-        err.contains("cache hit") && !err.contains(only) && !err.contains(differs),
+        err.contains("cache hit") && ![only, next, differs].iter().any(|l| err.contains(l)),
         "{err}"
     );
     assert_eq!(

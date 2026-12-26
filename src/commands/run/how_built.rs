@@ -2,15 +2,18 @@
 //! `docs/recipe.md`, "Layered builds").
 //!
 //! Where only some plugins changed, the runtime loads those into a snapshot of the rest, and else it starts
-//! the server with all of them. The first two builds are always of the second kind. So the first says
-//! nothing, unless the recipe itself rules the other kind out, and the second, the first with a change, that
-//! later ones can be faster. After that a line says why it was so again, unless nothing can be done about it
-//! (another server than Paper or Purpur, gVisor) or it was asked for (`--no-layers`, `--bake`).
+//! the server with all of them. The first two builds are always of the second kind, so that they were is
+//! not said, unless the recipe itself rules the other kind out. After that a line says why it was so again,
+//! unless nothing can be done about it (another server than Paper or Purpur, gVisor) or it was asked for
+//! (`--no-layers`, `--bake`).
+//!
+//! **What comes next** ([`next`]) is a line of its own, by the runtime's `next_late` alone: that goes with any
+//! reason, and with a build that loaded some. A runtime that doesn't have the field yet says nothing of it.
 //!
 //! **The words** are those of the module contract: a "base" and a "layer" are the runtime's own, so a
 //! `detail` with a base in it begins in other words here, and has its own only with `-v`. What it says after
 //! that, such as to give the server more memory, stays. Any other one is the line, also for a reason that
-//! isn't known here.
+//! isn't known here. An option of the runtime's own command is said as the one here that does the same.
 
 use serde_json::Value;
 
@@ -51,20 +54,9 @@ pub fn line(layering: &Value, expected: Option<&str>) -> Option<String> {
     }
     let detail = text(layering, "detail").lines().next().unwrap_or_default();
     let why = match text(layering, "reason") {
-        "" | "first_build" | "server_type" | "backend" | "disabled" => return None,
+        // The second build of a server has `no_base`. What there is to say of it, [`next`] does.
+        "" | "first_build" | "no_base" | "server_type" | "backend" | "disabled" => return None,
         reason if expected == Some(reason) => return None,
-        // Only the sentence says whose change. With any other one, nothing is made. Nor is it always with this
-        // one: the runtime waits until no build has run for two seconds, and for room beside the servers.
-        "no_base" => {
-            let names = detail
-                .strip_prefix("there is no base without ")?
-                .strip_suffix(" yet")?;
-            return Some(format!(
-                "Built as a whole. If there is room, Propel prepares for more changes of {} in the background, and \
-                 later builds can be faster",
-                and(&names.split(", ").collect::<Vec<_>>())
-            ));
-        }
         "base_not_made" | "no_room" => "there is no snapshot without the plugins that changed",
         "base_failed" => "the snapshot without the plugins that changed couldn't be used",
         "snapshot_failed" => "no snapshot could be made of a server that got plugins while it ran",
@@ -76,9 +68,24 @@ pub fn line(layering: &Value, expected: Option<&str>) -> Option<String> {
     Some(format!("Built as a whole: {why}{}", more.unwrap_or_default()))
 }
 
+/// What the runtime makes once this build is over, for the next ones. They can be faster, not will: it takes
+/// some seconds, it may fail, and a runtime that restarts before has forgotten it.
+pub fn next(layering: &Value) -> Option<String> {
+    let late = list(layering, "next_late");
+    (!late.is_empty()).then(|| {
+        format!(
+            "Later builds can be faster: Propel prepares for more changes of {} in the background",
+            and(&late)
+        )
+    })
+}
+
 /// What may be otherwise than after a start with all plugins. All of it with `verbose`, else the first.
 pub fn differs(layering: &Value, verbose: bool) -> Vec<String> {
     let mut all = list(layering, "problems");
+    // Of a plugin whose work wasn't waited for. A `--no-cache` build is such a forced one.
+    all.iter_mut()
+        .for_each(|p| *p = p.replace("`build --force`", "--no-cache"));
     if !verbose && all.len() > 1 {
         let more = all.len() - 1;
         all.truncate(1);
@@ -115,19 +122,10 @@ mod tests {
 
     #[test]
     fn a_whole_build_says_why_where_that_helps() {
-        assert_eq!(
-            whole("no_base", "there is no base without Shop, ShopAddon yet").unwrap(),
-            "Built as a whole. If there is room, Propel prepares for more changes of Shop and ShopAddon in the \
-             background, and later builds can be faster"
-        );
-        // Nothing to do about it, or asked for. Nor is anything faster after a build in which nothing changed.
-        for quiet in ["first_build", "server_type", "backend", "disabled"] {
+        // Nothing to do about it, or asked for.
+        for quiet in ["first_build", "no_base", "server_type", "backend", "disabled"] {
             assert_eq!(whole(quiet, "some sentence"), None, "{quiet}");
         }
-        assert_eq!(
-            whole("no_base", "no base has the plugins that this server has now"),
-            None
-        );
         assert_eq!(line(&json!({"used": false}), None), None);
         // The runtime's sentence, also of a reason that a newer one has.
         for known in ["needs_start", "something_new"] {
@@ -184,10 +182,42 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_next_goes_by_the_field_alone() {
+        let said =
+            "Later builds can be faster: Propel prepares for more changes of Shop and Bank in the background";
+        for mut l in [
+            json!({"used": false, "reason": "no_base", "detail": "another sentence"}),
+            json!({"used": false, "reason": "needs_start", "detail": "Perms: it has load: STARTUP"}),
+            json!({"used": false, "reason": "something_new"}),
+            json!({"used": true, "late": ["Shop"]}),
+        ] {
+            let before = line(&l, None);
+            assert_eq!(next(&l), None, "{l}");
+            l["next_late"] = json!(["Shop", "Bank"]);
+            assert_eq!(next(&l).as_deref(), Some(said), "{l}");
+            assert_eq!(line(&l, None), before);
+        }
+        // Of an older runtime, whose sentence has names, and where none is made.
+        let old = json!({"used": false, "reason": "no_base", "detail": "there is no base without Shop yet"});
+        assert_eq!((line(&old, None), next(&old)), (None, None));
+        assert_eq!(next(&json!({"used": true, "next_late": []})), None);
+    }
+
+    #[test]
     fn what_may_differ() {
         let l = json!({"used": true, "late": ["Shop"], "problems": ["one", "two", "three"]});
         assert_eq!(differs(&l, false), ["one (and 2 more: -v)"]);
         assert_eq!(differs(&l, true), ["one", "two", "three"]);
         assert!(differs(&json!({"used": true}), false).is_empty());
+        // The runtime's own sentence, but with the option that Propel Box has for it.
+        let work = json!({"problems": ["Shop had work running when the snapshot was made. Nobody waited for Shop, \
+                                        whose work had no end the last time: `build --force` does"]});
+        assert_eq!(
+            differs(&work, false),
+            [
+                "Shop had work running when the snapshot was made. Nobody waited for Shop, whose work had no end the \
+              last time: --no-cache does"
+            ]
+        );
     }
 }
