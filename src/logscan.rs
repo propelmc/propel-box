@@ -75,6 +75,10 @@ pub const EXPECTED: &[&str] = &[
     "WARNING: sun.misc.Unsafe::",
     "WARNING: Please consider reporting this to the maintainers of class",
     "No key layers in MapLike",
+    // What the runtime adds to the JVM.
+    "Sharing is only supported for boot loader classes",
+    "[propel-guard] ",
+    "[propel-renew] ",
 ];
 
 /// What a plugin that downloads something at its first start logs without a network.
@@ -143,6 +147,12 @@ pub fn failures(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether `line` is one of a stack trace that says where in the code it was.
+pub fn is_code(line: &str) -> bool {
+    let l = line.trim_start();
+    l != line && (l.starts_with("at ") || l.starts_with("... "))
 }
 
 /// Whether `line` belongs to the exception logged before it.

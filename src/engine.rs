@@ -28,6 +28,7 @@
 use crate::ctx::{Cmd, Ctx, Os};
 use crate::error::{Error, Result, code};
 use crate::http::Endpoint;
+use crate::logscan;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -314,6 +315,25 @@ pub fn from_engine(o: crate::api::ErrorObject) -> Error {
         e.message = STORE_BUSY.to_owned();
     }
     e
+}
+
+/// At most this many of [`servers_lines`].
+const LINES: usize = 15;
+
+/// Of the log under an error (`details.log_tail`, whose lines say whose they are) what a user may
+/// understand: the server's last words, without the code that they came from. The VM's (`fc: `,
+/// `serial: `) only where the server said nothing.
+pub fn servers_lines(detail: Vec<String>) -> Vec<String> {
+    let of_vm = |l: &String| l.starts_with("fc: ") || l.starts_with("serial: ");
+    let log = detail.iter().filter_map(|l| l.strip_prefix("paper: "));
+    let log = logscan::without_expected(&log.collect::<Vec<_>>().join("\n"));
+    let mut log: Vec<String> = log.into_iter().filter(|l| !logscan::is_code(l)).collect();
+    if log.is_empty() {
+        return detail;
+    }
+    log.drain(..log.len().saturating_sub(LINES));
+    let other = |l: &String| !of_vm(l) && !l.starts_with("paper: ");
+    log.into_iter().chain(detail.into_iter().filter(other)).collect()
 }
 
 /// A busy store's message ([`Error::store_busy`]).

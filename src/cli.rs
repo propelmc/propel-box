@@ -18,41 +18,51 @@ use clap::{ArgAction, ArgMatches, Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
+// A paragraph of these is one line: clap wraps it to the terminal's width, and a line break inside it would
+// stay where it is.
+
 /// `run --help` and `start --help`'s notes.
 pub const RUN_NOTES: &str = "\
-Plugins load and run onEnable() once, when the snapshot is built, not on every restore.
-From the second change of a plugin on, only that one is loaded, with those that need it or changed
-shortly before, into a snapshot of the rest that was made in the background after an earlier build. --no-layers starts the server with all plugins
-again, for example to see whether one minds being loaded late (README: Building after a change).
-Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random
-state), but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded
-generator) is the same in every restore.
---replay-random keeps the JVM's random state from the snapshot instead (also after 'propel box
-reset'), so every restore draws the same numbers. The server's ticks draw too: for commands to
-line up, freeze the game in the snapshot (a recipe's warmup \"tick freeze\"). A new Random() made
-after the restore, and the kernel's generator, stay fresh (README: Randomness).
-A restore sets the server's clock to now, so a countdown that a plugin keeps in wall time sees
-the snapshot's age pass at once. --snapshot-clock lets the clock go on from the snapshot's time
-instead (also after 'propel box reset'). The server's dates are then wrong, and HTTPS and logins
-may fail (README: The clock).
+Plugins load and run onEnable() once, when the snapshot is built, not on every restore. From the \
+second change of a plugin on, only that one is loaded, with those that need it or changed shortly \
+before, into a snapshot of the rest that was made in the background after an earlier build. \
+--no-layers starts the server with all plugins again, for example to see whether one minds being \
+loaded late (README: Building after a change).
+
+Each restore gets fresh random numbers (the runtime renews the kernel's and the JVM's random state), \
+but whatever was drawn before the snapshot (in onEnable, at startup, or from a seeded generator) is \
+the same in every restore.
+
+--replay-random keeps the JVM's random state from the snapshot instead (also after 'propel box \
+reset'), so every restore draws the same numbers. The server's ticks draw too: for commands to line \
+up, freeze the game in the snapshot (a recipe's warmup \"tick freeze\"). A new Random() made after \
+the restore, and the kernel's generator, stay fresh (README: Randomness).
+
+A restore sets the server's clock to now, so a countdown that a plugin keeps in wall time sees the \
+snapshot's age pass at once. --snapshot-clock lets the clock go on from the snapshot's time instead \
+(also after 'propel box reset'). The server's dates are then wrong, and HTTPS and logins may fail \
+(README: The clock).
+
 Iterating on a plugin with live reload: 'propel dev'. Repeatable runs, CI and repros: 'propel box'.
-A build takes about twice the server's memory (about once, and more time, when no more is free),
-and so does a running server (servers on one snapshot share half of it): 6 GiB of free memory run
-one 2 GiB server at a time, and two 1 GiB ones side by side. 1 GiB is enough for a plain Paper
-server with one player; with plugins, start with 1280 MiB. What doesn't fit waits
-(--wait-capacity); a smaller --mem fits more at once. On Windows the memory is WSL's (memory= in
-%UserProfile%\\.wslconfig). A Mac never refuses for memory, it swaps: there a build waits only for
-a free place among the servers, or for disk space, about the server's memory.
-Afterwards, box snapshots that can't be restored any more go, then the least recently used (last
-restored from, else built) while they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB;
-0: no limit). Never one in use or the one the run used; the budget never takes one created or
-used in the last 10 minutes. The budget counts box snapshots' own disk; once something went, the
-runtime also sweeps the server images and uploads nothing uses any more, except what changed in
-the last 10 minutes (an older runtime, without that grace, leaves them to 'propel box prune').";
+
+A build takes about twice the server's memory (about once, and more time, when no more is free), and \
+so does a running server (servers on one snapshot share half of it): 6 GiB of free memory run one 2 \
+GiB server at a time, and two 1 GiB ones side by side. 1 GiB is enough for a plain Paper server with \
+one player; with plugins, start with 1280 MiB. What doesn't fit waits (--wait-capacity); a smaller \
+--mem fits more at once. On Windows the memory is WSL's (memory= in %UserProfile%\\.wslconfig). A \
+Mac never refuses for memory, it swaps: there a build waits only for a free place among the servers, \
+or for disk space, about the server's memory.
+
+Afterwards, box snapshots that can't be restored any more go, then the least recently used (last \
+restored from, else built) while they take more than PROPEL_BOX_CACHE_MAX of disk (default 10GiB; 0: \
+no limit). Never one in use or the one the run used; the budget never takes one created or used in \
+the last 10 minutes. The budget counts box snapshots' own disk; once something went, the runtime \
+also sweeps the server images and uploads nothing uses any more, except what changed in the last 10 \
+minutes (an older runtime, without that grace, leaves them to 'propel box prune').";
 
 /// `exec --help`'s note.
 pub const EXEC_NOTE: &str = "\
-The server doesn't say whether a command worked, so one it doesn't know passes too. --expect makes
+The server doesn't say whether a command worked, so one it doesn't know passes too. --expect makes \
 it a check: exit 10 when no line of the answer matches.";
 
 /// `cp --help`'s notes.
@@ -62,12 +72,15 @@ Examples:
   propel box cp lab:plugins/MyPlugin ./out
   propel box cp build/config/. lab:plugins/MyPlugin
 
-One side is BOX:PATH: a box's name (--name) or id, and a path in its server directory. A DEST that
-is a folder, or ends in '/', gets SRC under its own name; else DEST is the new name. 'SRC/.' copies
+One side is BOX:PATH: a box's name (--name) or id, and a path in its server directory. A DEST that \
+is a folder, or ends in '/', gets SRC under its own name; else DEST is the new name. 'SRC/.' copies \
 what is in a folder. Missing folders are made, and files that are there are replaced.
+
 A path here with a ':' in it needs a '/' before that: './a:b'.
-The server goes on running: before copying a world out, save it ('propel box exec BOX
-\"save-all flush\" --expect \"Saved the game\"').
+
+The server goes on running: before copying a world out, save it ('propel box exec BOX \"save-all \
+flush\" --expect \"Saved the game\"').
+
 It needs the recipe's debug_exec, which is on unless its [snapshot] says otherwise.";
 
 /// `snapshot --help`'s notes.
@@ -77,22 +90,26 @@ Examples:
   propel box start --from network
   propel run --from network --project -- npm test
 
-It is a folder in Propel's home with a propel.toml, the worlds, the plugins' jars and their data. It
+It is a folder in Propel's home with a propel.toml, the worlds, the plugins' jars and their data. It \
 stays until 'propel box prune NAME', and the first start from it builds an ordinary snapshot.
-The box goes on running. Its worlds are saved first, but nothing makes a plugin write what it has
+
+The box goes on running. Its worlds are saved first, but nothing makes a plugin write what it has \
 only in memory: --stop does. It ends the server in the ordinary way, and with it the box.
-Not in it: players who are online, what a plugin keeps outside the server (a database elsewhere), and
-the logs. What else is left out, it says.
-It can hold secrets, such as a database's password in a plugin's configuration, and it has the data of
-everybody who played there. Look through it before you give it to anybody.
+
+Not in it: players who are online, what a plugin keeps outside the server (a database elsewhere), \
+and the logs. What else is left out, it says.
+
+It can hold secrets, such as a database's password in a plugin's configuration, and it has the data \
+of everybody who played there. Look through it before you give it to anybody.
+
 It isn't a backup: it is on the same disk.";
 
 /// `prune --help`'s note.
 pub const PRUNE_NOTE: &str = "\
-Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not
-after NAME…), the runtime sweeps server images and uploads nothing uses, however recent; not
-while its snapshot store stays busy, nor when the sweep would take another tool's snapshot. A box
-starting meanwhile uploads again what it lost.";
+Sizes are each snapshot's own disk, as 'propel box ls' shows it. After removing them (but not after \
+NAME…), the runtime sweeps server images and uploads nothing uses, however recent; not while its \
+snapshot store stays busy, nor when the sweep would take another tool's snapshot. A box starting \
+meanwhile uploads again what it lost.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -614,12 +631,12 @@ mod tests {
             .unwrap()
             .render_long_help()
             .to_string();
-        assert!(help.contains("onEnable() once"));
-        assert!(help.contains("fresh random numbers") && help.contains("propel dev"));
         // The README says the same at length.
         let readme = include_str!("../README.md").replace('`', "");
         let readme = readme.split_whitespace().collect::<Vec<_>>().join(" ");
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("onEnable() once"));
+        assert!(flat.contains("fresh random numbers") && flat.contains("propel dev"));
         for both in [
             "--replay-random keeps the JVM's random state from the snapshot instead",
             "propel box reset",
@@ -632,8 +649,7 @@ mod tests {
         ] {
             assert!(flat.contains(both) && readme.contains(both), "{both}");
         }
-        assert!(help.contains("smaller --mem") && help.contains("PROPEL_BOX_CACHE_MAX"));
-        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("smaller --mem") && flat.contains("PROPEL_BOX_CACHE_MAX"));
         for both in [
             "the least recently used (last restored from, else built)",
             "once something went, the runtime also sweeps the server images and uploads nothing uses any more, except what changed in the last 10 minutes",
@@ -659,6 +675,23 @@ mod tests {
             "uploads again what it lost",
         ] {
             assert!(prune.contains(both) && readme.contains(both), "{both}");
+        }
+    }
+
+    /// Lines that are broken by hand come out in pieces on a narrower terminal.
+    #[test]
+    fn the_notes_of_a_help_are_wrapped_by_clap() {
+        for c in Cli::command().get_subcommands() {
+            let Some(notes) = c.get_after_help() else { continue };
+            let notes = notes.to_string();
+            for (line, next) in notes.lines().zip(notes.lines().skip(1)) {
+                let example = next.starts_with("  ");
+                assert!(
+                    line.is_empty() || next.is_empty() || example,
+                    "{}: {line}",
+                    c.get_name()
+                );
+            }
         }
     }
 

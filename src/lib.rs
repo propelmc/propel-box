@@ -177,7 +177,11 @@ fn report(out: &Out<'_>, e: &Error) -> u8 {
         // What it means for a box, if that is known.
         e.detail.iter().chain(&e.hint).for_each(|l| ui.detail(l));
     } else {
-        ui::print_error(&out.ctx.stderr, out.ctx.style(), out.json, &e);
+        let mut said = e.clone();
+        if out.verbose == 0 {
+            said.detail = engine::servers_lines(said.detail);
+        }
+        ui::print_error(&out.ctx.stderr, out.ctx.style(), out.json, &said);
     }
     e.exit_code()
 }

@@ -529,7 +529,7 @@ impl Guest<'_> {
                         0 => {}
                         flag if flag & AGAIN != 0 => break,
                         _ if since.get_or_insert_with(Instant::now).elapsed() >= PATIENCE => {
-                            spinner.substatus("waiting for the runtime; Ctrl-C again to stop waiting");
+                            spinner.line("waiting for the runtime; Ctrl-C again to stop waiting");
                             break;
                         }
                         _ => {}

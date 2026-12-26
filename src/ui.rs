@@ -9,10 +9,11 @@
 //! - [`Ui::header`] prints a blank line and `  ✈  Propel Box vX.Y.Z`; each block of lines is
 //!   preceded by one blank line ([`Ui::end_block`] starts a new block); [`Ui::end_view`] prints
 //!   the one trailing blank line before the shell prompt.
-//! - [`Spinner`]: braille frames every 80 ms in cyan with the message dim, on a terminal only;
-//!   elsewhere status updates degrade to plain lines, without cursor control, and a line the
-//!   spinner already printed is dropped (a log captured from CI reads as a list of changes);
-//!   [`Ui::spin_only`] prints nothing there, when the line after it says the same.
+//! - [`Spinner`]: braille frames every 80 ms in cyan with the message dim, on a terminal only.
+//!   Elsewhere its message is a plain line, without cursor control, and of its details only those
+//!   that a log needs too ([`Spinner::line`], such as what it waits for): a log says what is done and
+//!   how long it took. With `-v` it has all of them, each once.
+//!   [`Ui::spin_only`] prints nothing there, when a line after it says as much.
 //! - `--quiet` drops the header, spinners and info lines and keeps warnings and errors;
 //!   `--json` prints nothing here (the command prints its one JSON object), except in `run` and
 //!   `start`, which take a while ([`crate::commands::Out::progress`]).
@@ -160,6 +161,8 @@ pub struct Ui {
     pub mode: Mode,
     /// Its sink (stderr) is a terminal: spinners animate.
     tty: bool,
+    /// `-v`: off a terminal, spinners print their details too.
+    pub verbose: bool,
     need_sep: bool,
     view_closed: bool,
 }
@@ -171,6 +174,7 @@ impl Ui {
             style,
             mode,
             tty,
+            verbose: false,
             need_sep: true,
             view_closed: false,
         }
@@ -286,7 +290,7 @@ impl Ui {
             }
             Mode::Human => {
                 self.status(message);
-                Spinner::plain(self.sink.clone(), self.style)
+                Spinner::plain(self.sink.clone(), self.style, self.verbose)
             }
             Mode::Json | Mode::Quiet => Spinner::silent(),
         }
@@ -313,7 +317,7 @@ impl Ui {
                     }
                 }
                 let sp = self.spin(message);
-                held.into_iter().chain(said).for_each(|l| sp.substatus(&l));
+                held.into_iter().chain(said).for_each(|l| sp.line(&l));
                 sp.finish();
             });
             let r = work(&mut |l| {
@@ -345,8 +349,8 @@ pub fn print_error(sink: &Sink, style: Style, json: bool, e: &Error) {
 
 enum SpinKind {
     Silent,
-    /// Lines; those printed, so a repeat is dropped.
-    Plain(Sink, Style, Mutex<std::collections::HashSet<String>>),
+    /// Lines; whether its details are some too; those printed, so a repeat is dropped.
+    Plain(Sink, Style, bool, Mutex<std::collections::HashSet<String>>),
     Live {
         stop: mpsc::Sender<()>,
         thread: JoinHandle<()>,
@@ -368,9 +372,9 @@ impl Spinner {
         }
     }
 
-    fn plain(sink: Sink, style: Style) -> Spinner {
+    fn plain(sink: Sink, style: Style, verbose: bool) -> Spinner {
         Spinner {
-            kind: SpinKind::Plain(sink, style, Mutex::default()),
+            kind: SpinKind::Plain(sink, style, verbose, Mutex::default()),
         }
     }
 
@@ -409,21 +413,28 @@ impl Spinner {
         }
     }
 
-    /// Whether it redraws one line (a terminal), rather than printing one per substatus.
+    /// Whether it redraws one line (a terminal), rather than printing one after the other.
     pub fn animated(&self) -> bool {
         matches!(self.kind, SpinKind::Live { .. })
     }
 
-    /// Detail after the message (the engine's latest progress line); off a terminal, a line
-    /// unless this spinner already printed it.
+    /// Detail after the message (the engine's latest progress line); off a terminal only with `-v`.
     pub fn substatus(&self, text: &str) {
+        if !matches!(self.kind, SpinKind::Plain(_, _, false, _)) {
+            self.line(text);
+        }
+    }
+
+    /// [`Spinner::substatus`] that a log needs too: off a terminal, a line unless this spinner
+    /// already printed it.
+    pub fn line(&self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         match &self.kind {
             SpinKind::Silent => {}
-            SpinKind::Plain(sink, style, printed) => {
+            SpinKind::Plain(sink, style, _, printed) => {
                 let mut printed = printed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if printed.insert(text.to_owned()) {
                     write(sink, &format!("{}\n", style.status(text)));
@@ -607,9 +618,29 @@ mod tests {
     }
 
     #[test]
+    fn off_a_terminal_a_spinners_details_are_for_v() {
+        for (verbose, want) in [
+            (false, "\n  Installing\n  waiting\n"),
+            (true, "\n  Installing\n  step one\n  waiting\n  step two\n"),
+        ] {
+            let (b, s) = buf();
+            let mut ui = Ui::new(s, P, Mode::Human, false);
+            ui.verbose = verbose;
+            let sp = ui.spin("Installing");
+            sp.substatus("step one");
+            sp.line("waiting");
+            sp.substatus("step two");
+            sp.line("waiting");
+            sp.finish();
+            assert_eq!(text(&b), want);
+        }
+    }
+
+    #[test]
     fn plain_spinner_degrades_to_lines() {
         let (b, s) = buf();
         let mut ui = Ui::new(s, P, Mode::Human, false);
+        ui.verbose = true;
         let sp = ui.spin("Installing");
         sp.substatus("step one");
         sp.substatus("  ");
