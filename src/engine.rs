@@ -303,13 +303,6 @@ pub fn from_engine(o: crate::api::ErrorObject) -> Error {
     if !o.details.is_null() {
         e.details = Box::new(translate_value(o.details));
     }
-    if let Some(tail) = e.details.get("log_tail").and_then(|t| t.as_array()) {
-        e.detail = tail
-            .iter()
-            .filter_map(|l| l.as_str())
-            .map(str::to_owned)
-            .collect();
-    }
     if e.store_busy() {
         // The engine names its store's path and its own commands as the holder.
         e.message = STORE_BUSY.to_owned();
@@ -317,23 +310,36 @@ pub fn from_engine(o: crate::api::ErrorObject) -> Error {
     e
 }
 
-/// At most this many of [`servers_lines`].
+/// The lines of a log in an error's `details`.
+fn lines(details: &serde_json::Value, key: &str) -> Vec<String> {
+    let all = details[key].as_array().into_iter().flatten();
+    all.filter_map(|l| Some(l.as_str()?.to_owned())).collect()
+}
+
+/// What the server logged before the error with these `details`. Where they don't say which lines are the
+/// server's, or it logged nothing, all that there is.
+pub fn server_log(details: &serde_json::Value) -> Vec<String> {
+    let servers = lines(details, "server_log");
+    if servers.is_empty() {
+        lines(details, "log_tail")
+    } else {
+        servers
+    }
+}
+
+/// At most this many lines of a [`log_under`] an error.
 const LINES: usize = 15;
 
-/// Of the log under an error (`details.log_tail`, whose lines say whose they are) what a user may
-/// understand: the server's last words, without the code that they came from. The VM's (`fc: `,
-/// `serial: `) only where the server said nothing.
-pub fn servers_lines(detail: Vec<String>) -> Vec<String> {
-    let of_vm = |l: &String| l.starts_with("fc: ") || l.starts_with("serial: ");
-    let log = detail.iter().filter_map(|l| l.strip_prefix("paper: "));
-    let log = logscan::without_expected(&log.collect::<Vec<_>>().join("\n"));
-    let mut log: Vec<String> = log.into_iter().filter(|l| !logscan::is_code(l)).collect();
-    if log.is_empty() {
-        return detail;
+/// The log to show under the error with these `details`: with `verbose` all of it, with the VM's lines. Else
+/// what a user may understand, the server's last words without the code that they came from, and the VM's only
+/// where the server said nothing.
+pub fn log_under(details: &serde_json::Value, verbose: bool) -> Vec<String> {
+    let mut log = logscan::without_expected(&lines(details, "server_log").join("\n"));
+    log.retain(|l| !logscan::is_code(l));
+    if verbose || log.is_empty() {
+        return lines(details, "log_tail");
     }
-    log.drain(..log.len().saturating_sub(LINES));
-    let other = |l: &String| !of_vm(l) && !l.starts_with("paper: ");
-    log.into_iter().chain(detail.into_iter().filter(other)).collect()
+    log.split_off(log.len().saturating_sub(LINES))
 }
 
 /// A busy store's message ([`Error::store_busy`]).
@@ -524,12 +530,14 @@ mod tests {
             code: "boot_failed".into(),
             message: "boot failed; see propel-engine logs x".into(),
             retryable: false,
-            details: serde_json::json!({"log_tail": ["[ERROR] a", 3], "remedy": "propel-engine setup"}),
+            details: serde_json::json!({"log_tail": ["fc: b", "[ERROR] a", 3], "remedy": "propel-engine setup"}),
         };
         let e = from_engine(o);
         assert_eq!(e.code, "boot_failed");
         assert_eq!(e.message, "boot failed; see propel box logs");
-        assert_eq!(e.detail, ["[ERROR] a"]);
+        // It doesn't say which lines are the server's.
+        assert_eq!(log_under(&e.details, false), ["fc: b", "[ERROR] a"]);
+        assert_eq!(server_log(&e.details), ["fc: b", "[ERROR] a"]);
         assert_eq!(e.details["remedy"], "propel update runtime");
         let blank = from_engine(crate::api::ErrorObject::default());
         assert_eq!(blank.code, "internal");

@@ -3,7 +3,8 @@
 //!
 //! - `exec <box> "<cmd>" [--expect RE] [--timeout DUR]`: one console line; its answer on stdout, with
 //!   `--expect` the line that matched (exit 10 when none did).
-//! - `reset <box>`: back to its snapshot (`POST …/reset`): a fresh server under the same name.
+//! - `reset <box>`: back to its snapshot (`POST …/reset`): a fresh server under the same name. The runtime
+//!   moves its players along where it can; how many it couldn't, and why, is a line, and `cut_off` in `--json`.
 //! - `logs <box> [--follow] [--tail N] [--boot]`: the log since the box was restored (`--boot`:
 //!   since the server's first boot, when the snapshot was built), on stdout; `--json` prints it
 //!   once as `{box, lines, next}` (`next`: the offset to read on from), so not with `--follow`.
@@ -50,13 +51,23 @@ pub fn reset(out: &Out<'_>, a: &TargetArgs) -> Result<u8> {
     sp.finish();
     let new = r.map_err(super::not_up)?;
     if out.json {
-        out.json_out(&instance_json(&new));
+        let mut v = instance_json(&new);
+        v["cut_off"] = json!(new.cut_off);
+        out.json_out(&v);
     } else {
         let took = new
             .timings_ms
             .api_to_ready
             .map(|ms| std::time::Duration::from_secs_f64(ms / 1000.0));
         ui.success(&format!("Reset {}", new.handle()), took);
+        if let Some(c) = &new.cut_off {
+            let who = if c.players == 1 {
+                "1 player was".to_owned()
+            } else {
+                format!("{} players were", c.players)
+            };
+            ui.status(&format!("{who} cut off, and can join again: {}", c.why));
+        }
         ui.end_view();
     }
     Ok(exit::PASS)
@@ -229,6 +240,30 @@ mod tests {
         let (code, _, err) = t.run(&["reset", "b1"]);
         assert_eq!(code, 11, "{err}");
         assert!(err.contains("didn't come up in time"), "{err}");
+    }
+
+    #[test]
+    fn a_reset_says_whom_it_cut_off() {
+        let t = TestEnv::new();
+        with_box(&t);
+        let reset = |cut_off: serde_json::Value| {
+            let answer = json!({"id": "i-9", "name": "b1", "state": "ready", "cut_off": cut_off});
+            t.engine
+                .script("POST /v1/instances/i-1/reset", Reply::json(200, &answer));
+            let (code, _, err) = t.run(&["reset", "b1"]);
+            assert_eq!(code, 0, "{err}");
+            let (_, out, _) = t.run(&["reset", "b1", "--json"]);
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["cut_off"], cut_off);
+            err
+        };
+        let why = "this server software has no `transfer` command";
+        let one = reset(json!({"players": 1, "why": why}));
+        let said = format!("\n  1 player was cut off, and can join again: {why}\n");
+        assert!(one.contains(&said), "{one}");
+        let two = reset(json!({"players": 2, "why": why}));
+        assert!(two.contains("  2 players were cut off, and can"), "{two}");
+        assert!(!reset(json!(null)).contains("cut off"));
     }
 
     #[test]

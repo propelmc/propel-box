@@ -1416,7 +1416,8 @@ mod shell {
         );
         // Its propel.toml is no file of the user's: more memory is a matter of --mem.
         let failed = json!({"event": "error", "error": {"code": "boot_failed", "retryable": false,
-            "message": "out of memory; set a larger `memory_mib` under [vm] in propel.toml"}});
+            "message": "out of memory; set a larger `memory_mib` under [vm] in propel.toml",
+            "details": {"lacked_memory": true}}});
         t.engine.script_once(
             "POST /v1/snapshots",
             crate::testkit::Reply::stream(&[&failed.to_string()]),

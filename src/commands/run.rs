@@ -41,8 +41,8 @@
 //! in `snapshot`.
 //!
 //! **Too little memory** ([`Session::more_memory`]): the runtime says to set `memory_mib` in a
-//! `propel.toml`. Where `--mem` is meant, a line beside that says so. That a server has hardly any left once
-//! it is up is a warning, as it may end when somebody plays.
+//! `propel.toml`, and by the field `lacked_memory` that it says so. Where `--mem` is meant, a line beside that
+//! tells it. That a server has hardly any left once it is up is a warning, as it may end when somebody plays.
 //!
 //! **A plugin failure** shows the log from the first failing line on, without what every server
 //! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
@@ -530,7 +530,9 @@ impl<'c> Session<'c> {
         let line = how_built::line(layering, expected).unwrap_or_default();
         if !line.is_empty() {
             ui.status(&line);
-            self.more_memory(&line).iter().for_each(|l| ui.status(l));
+            if layering["lacked_memory"] == true {
+                self.more_memory().iter().for_each(|l| ui.status(l));
+            }
         }
         if let Some(next) = how_built::next(layering) {
             ui.status(&next);
@@ -539,6 +541,9 @@ impl<'c> Session<'c> {
             ui.status(&format!(
                 "Noticed while loading, and maybe not so in a server built as a whole (--no-layers): {d}"
             ));
+        }
+        if let Some(wait) = how_built::unwaited(layering) {
+            ui.status(&wait);
         }
         let detail = layering["detail"].as_str().unwrap_or_default();
         if verbose {
@@ -610,7 +615,7 @@ impl<'c> Session<'c> {
         }
         if let Some(what) = told.short {
             ui.warning(&what);
-            self.more_memory(&what).iter().for_each(|l| ui.detail(l));
+            self.more_memory().iter().for_each(|l| ui.detail(l));
         }
         // Else the snapshot says it.
         if let Some(why) = told.whole.filter(|_| r.is_err() && self.out.verbose > 0) {
@@ -767,13 +772,12 @@ impl<'c> Session<'c> {
         self.built.as_ref().is_some_and(|b| b.auto_no_bake)
     }
 
-    /// What to do when `said`, the runtime's words, tell to set a larger `memory_mib` in a `propel.toml`, but
-    /// the memory is from `--mem`, or there is no such file of the user's.
-    fn more_memory(&self, said: &str) -> Option<String> {
+    /// What to do when the runtime tells to set a larger `memory_mib` in a `propel.toml`, but the memory is
+    /// from `--mem`, or there is no such file of the user's.
+    fn more_memory(&self) -> Option<String> {
         let layers = &self.plan.layers;
         let theirs = layers.recipe.is_some() && !layers.saved;
         match layers.mem_mib {
-            _ if !said.contains("`memory_mib`") => None,
             Some(mib) => Some(format!("Give the server more than {mib} MiB with --mem")),
             None => (!theirs).then(|| "Give the server more memory with --mem".to_owned()),
         }
@@ -789,13 +793,13 @@ impl<'c> Session<'c> {
                 e.message
             );
         }
-        let log = server_lines(&e.detail).join("\n");
+        let log = engine::server_log(&e.details).join("\n");
         let found = logscan::failures(&log);
         if found.is_empty() || self.plan.allow_plugin_errors {
-            return match self.more_memory(&e.message) {
-                Some(hint) if e.hint.is_none() => e.with_hint(hint),
-                _ => e,
-            };
+            if e.hint.is_none() && e.details["lacked_memory"] == true {
+                e.hint = self.more_memory();
+            }
+            return e;
         }
         plugin_failure(
             "A plugin failed while the snapshot was built",
@@ -896,17 +900,6 @@ fn removed_again(e: Error) -> Error {
     .with_details(*e.details)
 }
 
-/// The server's own lines of a failed boot's `log_tail`, where `fc: ` and `serial: ` ones (the
-/// VM's) come before its `paper: ` ones.
-fn server_lines(tail: &[String]) -> Vec<&str> {
-    let server: Vec<&str> = tail.iter().filter_map(|l| l.strip_prefix("paper: ")).collect();
-    if server.is_empty() {
-        tail.iter().map(String::as_str).collect()
-    } else {
-        server
-    }
-}
-
 /// Builds (or finds) the snapshot, waiting up to `wait` for room (see the module doc): it, and how
 /// long it waited. `again`: why it builds one that is there already.
 fn build_snapshot(
@@ -1001,7 +994,8 @@ const READ_BACK: Duration = Duration::from_millis(250);
 /// How the runtime starts the progress line that says why it builds a snapshot that is there.
 const AGAIN: &str = "building again: ";
 
-/// How it starts the one that says that a server has hardly any memory left before anybody plays.
+/// How it starts the one that says that a server has hardly any memory left before anybody plays, and to give
+/// it more.
 const SHORT: &str = "short of memory: ";
 
 /// The least wait worth a word.
