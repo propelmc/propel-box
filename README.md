@@ -98,7 +98,7 @@ plugin minds being loaded late.
 | `--meta JSON` | metadata the server's plugins can read |
 | `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them. The answers go to stdout, or with `--expect` the line that matched; with a `COMMAND`, which owns stdout, only the latter. Only an `--expect` makes it a check: the server doesn't say whether a command worked |
 | `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID` and `PROPEL_API_ENDPOINT` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports). The endpoint is Propel's API: `unix:PATH`, a socket that needs no token, on macOS and Linux, or `http://HOST:PORT` (Windows, or a runtime elsewhere), and only then `PROPEL_API_TOKEN_FILE` is set |
-| `--bake` / `--no-bake` | force or skip the bake boot (default: skipped when every plugin is a local jar that downloads nothing) |
+| `--bake` / `--no-bake` | start the server twice for its snapshot, the first time with a network, so that a plugin can download what it needs; or once, without one. By default it is once when no plugin says that it downloads something (`libraries:`, `loader:` or `bootstrapper:` in its descriptor), comes from Modrinth or a URL, or gets a file in its folder. Else it says why it is twice |
 | `--no-layers` | build the server as a whole, also when only a plugin changed. A snapshot of it that was built so is used, another one is built again |
 | `--no-cache` | build a fresh snapshot, and remove it afterwards |
 | `--keep-on-fail` | leave a failed server (and its snapshot) for a look |
@@ -107,7 +107,7 @@ plugin minds being loaded late.
 | `--allow-plugin-errors` | go on when a plugin fails to load or enable |
 | `--replay-random` | keep the snapshot's random state, so every restore draws the same numbers (see **Randomness**) |
 | `--snapshot-clock` | let the server's clock go on from when the snapshot was built, not from now (see **The clock**) |
-| `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr. How far it is goes to stderr (not with `-q`). `snapshot.layering` is what the runtime says of [how the plugins got in](https://github.com/propelmc/engine/blob/main/docs/recipe.md#layered-builds), and `snapshot.warmup_join.problem` why no player could join it before. An option that doesn't exist has no report, only the error |
+| `--json` | one report on stdout, also when the run fails: the error is in it. With a `COMMAND`, which owns stdout, it is the last line of stderr. How far it is goes to stderr (not with `-q`). `snapshot.layering` is what the runtime says of [how the plugins got in](https://github.com/propelmc/engine/blob/main/docs/recipe.md#layered-builds), and `snapshot.warmup_join.problem` why no player could join it before. If a plugin fails, the error's `details.failures` have a `line` for each, as the server logged it, and the lines of the `exception` behind it: its message, its causes and where in the plugin it was. An option that doesn't exist has no report, only the error |
 
 With neither `--exec` nor a `COMMAND`, the server's log is followed until Ctrl-C. That needs a
 terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants something to check.
@@ -247,10 +247,12 @@ propel box start --from network
 - **What isn't:** what a plugin has only in memory. The worlds are saved first, and the box goes on
   running, but nothing makes a plugin write its data. With `--stop` it does: that ends the server in the
   ordinary way, so that everything is saved and every database closed, and with it the box. Nor is there
-  anything from outside the server (a database elsewhere), the logs, empty folders, or the recipe's warmup
-  commands. A `help.yml` or `permissions.yml` that is as the server made it is in the folder, but not in
-  the recipe: a new server makes its own. If you change it there, add it to the recipe, whose last lines
-  say how. If something else is left out, or a file changed while it was copied, it says so.
+  anything from outside the server (a database elsewhere), the password that the server made for its
+  management API (`management-server-secret`: each new one makes its own, unless you had set it), the
+  logs, empty folders, or the recipe's warmup commands. A `help.yml` or `permissions.yml` that is as the
+  server made it is in the folder, but not in the recipe: a new server makes its own. If you change it
+  there, add it to the recipe, whose last lines say how. If something else is left out, or a file changed
+  while it was copied, it says so.
 - **`--stop` tries it first:** all is copied once while the server still runs. If it doesn't fit, or its
   recipe can't be used, nothing is stopped. If something fails after the stop all the same, the box's
   files stay for 15 minutes after it: the same command goes on from there, with or without `--stop`, and
@@ -263,9 +265,12 @@ propel box start --from network
   same name (of a Fabric mod: the same id), and finds its data. One from Modrinth doesn't: its name is
   only known later.
 - **The first start** from it, and the first one with a new jar, builds a snapshot, as with every other
-  server; those after it are as quick as ever. A server saved with an older Propel Box may
-  have the server's own `help.yml` in its recipe, and is built as a whole after every change of a plugin:
-  start a box from it and save that.
+  server; those after it are as quick as ever. For that the server starts only once: its plugins have the
+  files that they made and downloaded when they first ran. It starts twice, and says why, if a plugin has
+  `libraries:` (the server's downloads aren't saved), or if you give it another version than the saved
+  one (`propel box start purpur@1.21.4 --from network`) or a file for a plugin's folder. A server saved
+  with an older Propel Box may have the server's own `help.yml` in its recipe, and is built as a whole
+  after every change of a plugin: start a box from it and save that.
 - **It stays** until you remove it with `propel box prune network`, which asks (`-y`: don't).
   Nothing else removes it, not even `propel box prune --all`. A second `snapshot` of the same name asks,
   too, and puts the new one in place of the old once it is complete and its recipe was checked.

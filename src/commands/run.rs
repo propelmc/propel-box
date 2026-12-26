@@ -228,6 +228,7 @@ impl Plan {
         let mut layers = Layers {
             spec,
             recipe,
+            saved: from.is_some(),
             own,
             own_published: Vec::new(),
             eula: s.eula,
@@ -366,8 +367,15 @@ impl<'c> Session<'c> {
         self.built = Some(built);
         self.upload(ui)?;
         self.plan.reading = None;
-        if let Some(n) = &self.built.as_ref().expect("built").bake_note {
-            ui.status(n);
+        let built = self.built.as_ref().expect("built");
+        if let Some(why) = built
+            .baked_for
+            .as_ref()
+            .filter(|_| !self.has_snapshot(&built.name))
+        {
+            ui.status(&format!(
+                "The server starts twice for its snapshot, the first time with a network: {why}"
+            ));
         }
         if self.only_lacks_join() {
             ui.status("Building again, now with a player joining, so that your first join is quick");
@@ -512,9 +520,9 @@ impl<'c> Session<'c> {
     /// How the plugins got into the new snapshot ([`how_built`]).
     fn show_how_built(&self, ui: &mut Ui, layering: &Value) {
         let verbose = self.out.verbose > 0;
-        // Whoever wants a bake asked for a start.
-        let recipe = &self.built.as_ref().expect("built").toml;
-        let bakes = in_snapshot(recipe, "bake") == Some(true.into());
+        // Whoever wants a bake asked for a start, and else it was said before the build.
+        let built = self.built.as_ref().expect("built");
+        let bakes = built.baked_for.is_some() || in_snapshot(&built.toml, "bake") == Some(true.into());
         let expected = bakes.then_some("needs_bake");
         let line = how_built::line(layering, expected).unwrap_or_default();
         if !line.is_empty() {
@@ -1056,13 +1064,20 @@ fn gone(e: Error) -> Error {
 }
 
 /// A plugin failure: the log from the first of the failing lines `found` on (its cause follows it),
-/// after those further down; `details.lines` the failing lines. `auto_no_bake`: the snapshot was
+/// after those further down; `details.lines` the failing lines, and `details.failures` each of them
+/// with the exception behind it ([`logscan::why`]). `auto_no_bake`: the snapshot was
 /// built without the bake boot (offline) on our own say, so a plugin that downloads what it needs
 /// at its first start may only need `--bake`.
 fn plugin_failure(message: &str, found: Vec<String>, log: &str, auto_no_bake: bool) -> Error {
     let mut log = logscan::without_expected(log);
     let at = log.iter().position(|l| Some(l) == found.first());
     log.drain(..at.unwrap_or(0));
+    // A failing line may be part of another one's exception.
+    let first = found.iter().enumerate();
+    let first = first.filter(|(i, l)| *i == 0 || !logscan::is_trace(l));
+    let failures: Vec<Value> = first
+        .map(|(_, l)| json!({ "line": l, "exception": logscan::why(&log, l) }))
+        .collect();
     let twice = found.iter().any(|l| l.contains(logscan::AMBIGUOUS));
     let hint = if twice {
         "Leave out one of the two jars, or pass --allow-plugin-errors to go on with either"
@@ -1074,7 +1089,7 @@ fn plugin_failure(message: &str, found: Vec<String>, log: &str, auto_no_bake: bo
     };
     let mut e = Error::new(code::PLUGIN_FAILED, message)
         .with_hint(hint)
-        .with_details(json!({ "lines": found }));
+        .with_details(json!({ "lines": found, "failures": failures }));
     log.truncate(TAIL);
     e.detail = found.into_iter().filter(|l| !log.contains(l)).collect();
     if !e.detail.is_empty() {

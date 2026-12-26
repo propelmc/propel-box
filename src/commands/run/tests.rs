@@ -307,9 +307,36 @@ fn build_failures_are_11_or_12() {
     assert_eq!(code, 12, "{err}");
     assert!(err.contains("while the snapshot was built"));
     assert!(err.contains("NullPointerException"));
+    let (code, out, _) = t.run(&args(&["--exec", "list", "--json"]));
+    assert_eq!(code, 12);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report["error"]["details"]["failures"],
+        json!([{
+            "line": "[ERROR]: Error occurred while enabling Bad v1 (Is it up to date?)",
+            "exception": ["java.lang.NullPointerException"],
+        }])
+    );
     let (code, _, err) = t.run(&args(&["--exec", "list", "--allow-plugin-errors"]));
     assert_eq!(code, 11);
     assert!(err.contains("never became ready"));
+
+    // A line of a plugin's exception that reads like a failure itself is no second one.
+    let e = "org.bukkit.plugin.InvalidPluginException: no main class";
+    t.engine.script(
+        "POST /v1/snapshots",
+        Reply::stream(&[
+            &json!({"event": "error", "error": {"code": "boot_failed", "message": "no", "retryable": false,
+            "details": {"log_tail": ["[ERROR]: Could not load 'plugins/Bad.jar' in folder 'plugins'", e]}}})
+            .to_string(),
+        ]),
+    );
+    let (_, out, _) = t.run(&args(&["--exec", "list", "--json"]));
+    let report: Value = serde_json::from_str(&out).unwrap();
+    let details = &report["error"]["details"];
+    assert_eq!(details["lines"].as_array().unwrap().len(), 2, "{out}");
+    assert_eq!(details["failures"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(details["failures"][0]["exception"], json!([e]), "{out}");
 
     t.engine.script(
         "POST /v1/snapshots",
@@ -368,7 +395,7 @@ fn uploads_local_plugins_and_skips_the_bake() {
         "--plugin", &p, "--file", &f, "--prop", "motd=hi", "--mem", "3G", "--exec", "list",
     ]));
     assert_eq!(code, 0, "{err}");
-    assert!(err.contains("single boot"), "{err}");
+    assert!(!err.contains("starts twice"), "{err}");
     assert_eq!(t.engine.blob_posts(), 2);
     let b = &t.engine.seen_of("POST /v1/snapshots")[0].body;
     assert_eq!(b["inputs"]["plugins"]["0"][0]["name"], "Hello.jar");
@@ -2043,6 +2070,16 @@ fn how_a_new_snapshot_got_its_plugins() {
         .set_layering(json!({"used": false, "reason": "needs_bake", "detail": "asks for a start"}));
     assert!(fresh(&[]).contains("Built as a whole: asks for a start"));
     assert!(!fresh(&["--bake"]).contains("Built as a whole"));
+    // Why it starts twice was said already.
+    let jar = t.jar(
+        "p/Libs.jar",
+        "name: L\nmain: a.B\nversion: 1\nlibraries: [a:b:1]\n",
+    );
+    let err = fresh(&["--plugin", jar.to_str().unwrap()]);
+    assert!(
+        err.contains("starts twice") && !err.contains("Built as a whole"),
+        "{err}"
+    );
     // The recipe asks for it.
     let recipe = t.path("propel.toml");
     let toml = "[server]\ntype = \"paper@1.21.4\"\neula = true\n[snapshot]\nbake = ";

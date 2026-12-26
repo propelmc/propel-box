@@ -36,7 +36,7 @@ fn the_settings_of_the_box_go_into_the_recipe() {
                 motd=\\u00a7c a\\: b\\nc\\\\d\nresource-pack=https\\://x/y?a\\=b\nlead=\\  x\n";
     let props = properties(read);
     let mut said = Vec::new();
-    let t = settings(&props, &mut said);
+    let t = settings(&props, None, &mut said);
     let want = "level-name = \"my world\"\nwhite-list = true\nview-distance = 5\n\
                 motd = '\\u00a7c a: b\\nc\\\\d'\nresource-pack = \"https://x/y?a=b\"\nlead = '\\  x'\n";
     assert_eq!(t, table(want));
@@ -55,13 +55,13 @@ fn the_settings_of_the_box_go_into_the_recipe() {
     // ASCII only, as older versions read it as Latin-1.
     assert_eq!(escaped("H\u{e9} \u{1f600}"), "H\\u00e9 \\ud83d\\ude00");
     // But the runtime needs the world's own name.
-    let named = settings(&properties("level-name=W\\u00e9lt\n"), &mut said);
+    let named = settings(&properties("level-name=W\\u00e9lt\n"), None, &mut said);
     assert_eq!(named["level-name"].as_str(), Some("W\u{e9}lt"));
     assert!(said.pop().unwrap().contains("starts with a new world"));
     // What it can't have is named.
     let props = properties("server-port=25570\nlevel-name=../x\na\\ b=c\n");
     assert_eq!(level(&props), "world");
-    assert!(settings(&props, &mut said).is_empty());
+    assert!(settings(&props, None, &mut said).is_empty());
     assert_eq!(said.len(), 3, "{said:?}");
     assert!(
         said.iter()
@@ -878,6 +878,25 @@ mod shell {
     }
 
     #[test]
+    fn a_password_that_the_server_made_for_itself_is_not_saved() {
+        let t = with_box();
+        let server = "[server]\ntype = \"paper@1.21.11\"\neula = true\n";
+        let own = "[server.properties]\nmanagement-server-secret = \"mine\"\n";
+        write(
+            t.engine.server_dir("i-1").join("server.properties"),
+            "level-name=world\nmanagement-server-secret=mine\n",
+        );
+        for (recipe, saved) in [(server.to_owned(), false), (format!("{server}{own}"), true)] {
+            store(&t).keep_recipe("box-paper-1", &recipe);
+            let (code, _, out) = t.run(&["snapshot", "lab", "-y"]);
+            assert_eq!(code, 0, "{out}");
+            let text = std::fs::read_to_string(store(&t).recipe("lab")).unwrap();
+            assert_eq!(text.contains("management-server-secret"), saved, "{text}");
+            assert!(!out.contains("management"), "{out}");
+        }
+    }
+
+    #[test]
     fn a_fabric_server_starts_again_with_another_jar_of_a_mod() {
         let t = with_box();
         t.engine.edit_snapshot(
@@ -1353,6 +1372,18 @@ mod shell {
         let sent = builds().pop().unwrap().body;
         assert!(sent["name"].as_str().unwrap().starts_with("box-net-"), "{sent}");
         assert_eq!(jars(&sent)[0], "Shop.jar", "{sent}");
+        // Its plugins had their files before: one start is enough.
+        let recipe = sent["recipe"].as_str().unwrap();
+        assert!(recipe.contains("dest = \"plugins/Shop/") && recipe.contains("bake = false"));
+        assert!(!err.contains("starts twice"), "{err}");
+        // For another version it isn't, and a snapshot that is there has no start.
+        for (snapshot, said) in [("built", true), ("cached", false)] {
+            let (code, _, err) = t.run(&["start", "purpur@1.21.4", "--from", "net"]);
+            assert_eq!(code, 0, "{err}");
+            let why = "The server starts twice for its snapshot, the first time with a network: \
+                       the server that was saved is paper@1.21.4,";
+            assert_eq!(err.contains(why), said, "{snapshot}: {err}");
+        }
         // Another jar of a plugin that it has takes that one's place; what is new is added.
         let new = plugin(&t, "Shop-2.jar", "name: Shop\nversion: 2.0\nmain: a.B\n");
         let more = plugin(&t, "More.jar", "name: More\nversion: 1\nmain: a.B\n");
