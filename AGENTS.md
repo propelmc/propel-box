@@ -68,7 +68,8 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   path never becomes part of a script the box runs, only an argument.
 - **The EULA is never implied** (`recipe.rs`): `--eula` or the recipe's own `eula = true`.
 - **A plugin's doubt keeps the bake** (`plugins.rs`): `bake = false` only when every plugin is a
-  local jar declaring no `libraries:` or `loader:`.
+  local jar declaring no `libraries:` or `loader:`, and no file goes into their folders but those of a
+  saved server of the same version, which they had before.
 - **Cleanup always runs** (`commands/run.rs`): an error, a failed check, SIGINT, SIGTERM or SIGHUP
   kill the box (named before its spawn is sent) unless `--keep-on-fail`; a `--no-cache` or broken
   snapshot goes too. Propel Box only touches `box-` snapshots and its own instances: those whose

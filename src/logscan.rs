@@ -11,6 +11,8 @@
 //! chatter or a player's chat at `INFO` never fails a run; a line without one (an exception's
 //! `Caused by:`, a stack trace) counts as it is.
 //!
+//! **Why it failed** is in the exception that the server logs after such a line ([`why`]).
+//!
 //! **While a snapshot is built**, the runtime can watch for the same lines itself ([`fail_on_log`]) and
 //! stop there, rather than finish a snapshot nobody will use.
 
@@ -144,7 +146,7 @@ pub fn failures(text: &str) -> Vec<String> {
 }
 
 /// Whether `line` belongs to the exception logged before it.
-fn is_trace(line: &str) -> bool {
+pub fn is_trace(line: &str) -> bool {
     let l = line.trim_start();
     ["at ", "... ", "Caused by: ", "Suppressed: "]
         .iter()
@@ -152,6 +154,87 @@ fn is_trace(line: &str) -> bool {
         || l.split([':', ' ']).next().is_some_and(|class| {
             class.contains('.') && (class.ends_with("Exception") || class.ends_with("Error"))
         })
+}
+
+/// Where the frames of a server's own code start: the JDK, the servers and what they are made of.
+const SERVER_CODE: &[&str] = &[
+    "java.",
+    "javax.",
+    "jdk.",
+    "sun.",
+    "com.sun.",
+    "net.minecraft.",
+    "com.mojang.",
+    "org.bukkit.",
+    "org.spigotmc.",
+    "io.papermc.",
+    "com.destroystokyo.paper.",
+    "org.purpurmc.",
+    "com.velocitypowered.",
+    "net.fabricmc.",
+    "org.spongepowered.asm.",
+];
+
+/// What [`why`] has at most: frames of each exception, lines of all of them, characters of a line.
+const FRAMES: usize = 5;
+const WHY: usize = 24;
+const WIDE: usize = 500;
+
+/// The code of a stack frame (`shop.Main.onEnable(Main.java:3)`), and the jar that the server says it is
+/// from: before it (`Shop.jar//shop.Main…`, its class loader) or after it (`~[Shop.jar:?]`).
+fn frame(line: &str) -> Option<(&str, Option<&str>)> {
+    let at = line.trim_start().strip_prefix("at ")?;
+    let call = at.find('(').unwrap_or(at.len());
+    // `java.base/` is a module.
+    let (loader, code) = match at[..call].rfind('/') {
+        Some(i) => (&at[..i], &at[i + 1..]),
+        None => ("", at),
+    };
+    let after = at.rsplit_once('[').map_or("", |(_, from)| from);
+    let named = [loader.split('/').next(), after.split(':').next()];
+    let jar = named.into_iter().flatten().find(|j| j.ends_with(".jar"));
+    Some((code, jar))
+}
+
+/// The exception that `lines`, a log without colours, has right after its line `failure`: its line,
+/// its causes and of each the first frames of the plugin's own code, a line each. Empty if none is there.
+pub fn why(lines: &[String], failure: &str) -> Vec<String> {
+    let after = lines.iter().skip_while(|l| *l != failure).skip(1);
+    let trace: Vec<&str> = after
+        .map(String::as_str)
+        .take_while(|l| !l.starts_with('['))
+        .collect();
+    // The jar of a frame that isn't the server's (`None`: the server doesn't say).
+    let jar = |l: &str| {
+        let (code, jar) = frame(l)?;
+        let known = SERVER_CODE.iter().any(|p| code.starts_with(p));
+        (!known).then(|| jar.map(str::to_owned))
+    };
+    // The server called the plugin, and that may have called a library: of the first exception with
+    // such frames (its causes come after it), the last one is the plugin's.
+    let own = (trace.split(|l| l.starts_with("Caused by: ")))
+        .find_map(|e| e.iter().rev().find_map(|l| jar(l)))
+        .flatten();
+    let mut out = Vec::new();
+    let mut frames = 0;
+    for l in trace {
+        let text = l.trim_start();
+        if text.starts_with("at ") {
+            if frames == FRAMES || jar(l).is_none_or(|j| own.is_some() && j != own) {
+                continue;
+            }
+            frames += 1;
+        } else if text.starts_with("... ") {
+            continue;
+        } else {
+            frames = 0;
+        }
+        out.push(l.chars().take(WIDE).collect());
+        if out.len() == WHY {
+            break;
+        }
+    }
+    out
 }
 
 /// Whether `line` (ANSI-stripped) is an [`EXPECTED`] one.
@@ -278,6 +361,60 @@ mod tests {
         assert_eq!(level("[Shop] Could not load"), None);
         assert_eq!(level("no bracket ERROR]: x"), None);
         assert_eq!(level("[12:00:01 x]: y"), None);
+    }
+
+    #[test]
+    fn the_exception_behind_a_failure_without_the_servers_part() {
+        let failure = "[1 ERROR]: Error occurred while enabling Shop v1 (Is it up to date?)";
+        let log = |after: &str| -> Vec<String> {
+            let log =
+                format!("[1 INFO]: before\n{failure}\n{after}[1 INFO]: after\n\tat shop.Later.x(L.java:1)\n");
+            log.lines().map(str::to_owned).collect()
+        };
+        let wants = |after: &str, want: &str| {
+            assert_eq!(why(&log(after), failure), want.lines().collect::<Vec<_>>());
+        };
+        wants(
+            "java.lang.IllegalStateException: no database\n\
+             \tat shop.Main.onEnable(Main.java:9) ~[Shop.jar:?]\n\
+             \tat org.bukkit.plugin.java.JavaPlugin.setEnabled(JavaPlugin.java:279) ~[paper-api.jar:?]\n\
+             \tat java.base/java.lang.Thread.run(Thread.java:1583) ~[?:?]\n\
+             Caused by: java.io.IOException: refused\nby the host\n\
+             \tat com.zaxxer.Pool.get(Pool.java:1) ~[pool-1.jar:?]\n\
+             \tat Shop.jar//shop.Db.open(Db.java:4) ~[Shop.jar:?]\n\
+             \t... 9 more\n",
+            "java.lang.IllegalStateException: no database\n\
+             \tat shop.Main.onEnable(Main.java:9) ~[Shop.jar:?]\n\
+             Caused by: java.io.IOException: refused\nby the host\n\
+             \tat Shop.jar//shop.Db.open(Db.java:4) ~[Shop.jar:?]",
+        );
+        // As a newer Paper names it.
+        wants(
+            "a.B: x\n\tat Shop.jar//shop.Main.a(Main.java:1) ~[?:?]\n\tat java.base/java.lang.X.y(X.java) ~[?:?]\n",
+            "a.B: x\n\tat Shop.jar//shop.Main.a(Main.java:1) ~[?:?]",
+        );
+        wants(
+            "a.B: x\n\tat Vault.jar//vault.Api.b(Api.java:1) ~[?:?]\n\tat Shop.jar//shop.Main.a(Main.java:1) ~[?:?]\n",
+            "a.B: x\n\tat Shop.jar//shop.Main.a(Main.java:1) ~[?:?]",
+        );
+        // Where the server doesn't name jars, all but its own.
+        wants(
+            "shop.Odd: x\n\tat knot//shop.Main.a(Main.java:1)\n\tat java.base/java.lang.X.y(X.java)\n",
+            "shop.Odd: x\n\tat knot//shop.Main.a(Main.java:1)",
+        );
+        // None of the plugin's: at least what happened.
+        wants(
+            "org.bukkit.plugin.InvalidPluginException: no main\n\tat org.bukkit.X.y(X.java:1)\n",
+            "org.bukkit.plugin.InvalidPluginException: no main",
+        );
+        wants("", "");
+        // Limits: of an exception's frames, of all lines, and of a line.
+        let deep = "\tat shop.Main.deep(Main.java:1) ~[Shop.jar:?]\n".repeat(50);
+        assert_eq!(why(&log(&format!("a.B: x\n{deep}")), failure).len(), 1 + FRAMES);
+        let many = format!("Caused by: a.B: x\n{deep}").repeat(50);
+        assert_eq!(why(&log(&many), failure).len(), WHY);
+        let wide = why(&log(&"\u{e9}".repeat(9999)), failure);
+        assert_eq!(wide[0].chars().count(), WIDE);
     }
 
     #[test]

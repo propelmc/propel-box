@@ -39,9 +39,11 @@
 //! - `snapshot.bake = false` (a single-boot build: one server start, without the bake boot, so
 //!   each plugin's first start is offline) when every plugin is a local jar whose descriptor
 //!   declares no `libraries:`, `loader:` or `bootstrapper:` ([`crate::plugins`]); a Modrinth or
-//!   URL plugin, a jar that can't be read, or a file put under `plugins/` or `mods/` keeps the
-//!   bake. [`Built::auto_no_bake`] says it was left out this way (a plugin failure then suggests
-//!   `--bake`).
+//!   URL plugin, a jar that can't be read, or a file put under `plugins/` or `mods/` (settings may
+//!   make a plugin download a driver, say) keeps the bake. A saved server's own files don't: its
+//!   plugins started with them before, and what they downloaded into their folders is there. With
+//!   another version than the saved one they do, as a plugin may need other files for that.
+//!   [`Built::auto_no_bake`] says it was left out this way (a plugin failure then suggests `--bake`).
 //! - `snapshot.warmup_join = false` when nothing will log in (`--exec` only) and the server has
 //!   plugins, mods, files, a world or a jar of its own: such a snapshot is built often, and skips
 //!   its warmup login ([`Built::auto_no_join`]). A plain server keeps it, so that `run` and `start`
@@ -211,6 +213,8 @@ impl Spec {
 pub struct Layers {
     pub spec: Option<Spec>,
     pub recipe: Option<PathBuf>,
+    /// `recipe` is a saved server's (`--from`): its files are what a server had once it was up.
+    pub saved: bool,
     /// Plugins, by name (Fabric's mods by id: [`called`]), whose jar is among `plugins`: the recipe's of
     /// that name is left out. The project's own one, and with `--from` whatever the command line brings.
     pub own: Vec<String>,
@@ -249,9 +253,8 @@ pub struct Built {
     /// What it runs, for people: `purpur@26.2#2618`.
     pub label: String,
     pub software: String,
-    /// Why the bake was left out, or kept although Propel Box was to decide (`None`: as asked,
-    /// or nothing to decide).
-    pub bake_note: Option<String>,
+    /// Why the bake was kept although Propel Box would leave it out, in words for the user.
+    pub baked_for: Option<String>,
     /// The bake was left out automatically (`snapshot.bake = false` from the plugins' descriptors,
     /// not asked for): each plugin's first start was offline, so `--bake` may fix a plugin failure.
     pub auto_no_bake: bool,
@@ -542,6 +545,14 @@ fn software_of(server_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// How the paths of the command line's files start in a recipe.
+const CLI: &str = "box-cli/";
+
+/// `server_type` without its build or loader: `paper@1.21.4`.
+fn version_of(server_type: &str) -> &str {
+    server_type.split(['#', '+']).next().unwrap_or_default()
+}
+
 /// Replaces the base recipe's server with `spec`'s: only within its kind (Paper, Purpur and Folia
 /// replace each other; Fabric and Velocity only themselves), dropping what belonged to the old one.
 fn replace_server(t: &mut Table, spec: &Spec) -> Result<()> {
@@ -761,9 +772,15 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     let mut replaced = Vec::new();
     let mut left_out = Vec::new();
     let mut published = Vec::new();
+    // The version that a saved server's files are from.
+    let mut saved = None;
     let (mut t, base_name, lock, origin, base_dir) = match &l.recipe {
         Some(p) => {
             let (mut t, dir, file) = load(p)?;
+            if l.saved {
+                let kind = t.get("server").and_then(|s| s.get("type")?.as_str());
+                saved = kind.map(|k| version_of(k).to_owned());
+            }
             hoist(&mut t, "plugins")?;
             hoist(&mut t, "mods")?;
             // A spec replaces the recipe's server first: a `jar` it drops is never read.
@@ -847,9 +864,9 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         let found = jars(Path::new(p), "--plugin", None)?;
         let single = std::fs::metadata(p).is_ok_and(|m| m.is_file());
         let virt = if single {
-            format!("box-cli/{key}/{k}/{}", found[0].1)
+            format!("{CLI}{key}/{k}/{}", found[0].1)
         } else {
-            format!("box-cli/{key}/{k}")
+            format!("{CLI}{key}/{k}")
         };
         for (path, name) in &found {
             let slot = if key == "mods" {
@@ -883,7 +900,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         let idx =
             u32::try_from(t.get("files").and_then(Value::as_array).map_or(0, Vec::len)).unwrap_or(u32::MAX);
         let mut e = Table::new();
-        e.insert("src".into(), Value::String(format!("box-cli/files/{k}/{base}")));
+        e.insert("src".into(), Value::String(format!("{CLI}files/{k}/{base}")));
         e.insert("dest".into(), Value::String(d.clone()));
         array(&mut t, "files")?.push(Value::Table(e));
         inputs.push(inputs::input(Slot::File(idx), src, d)?);
@@ -931,7 +948,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         });
         if base_world.is_none() {
             let mut e = Table::new();
-            e.insert("path".into(), Value::String("box-cli/world".into()));
+            e.insert("path".into(), Value::String(format!("{CLI}world")));
             t.insert("world".into(), Value::Table(e));
         }
         packed = Some(p);
@@ -950,7 +967,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
     }
     let kept = write(&kept)?;
 
-    let mut bake_note = None;
+    let mut baked_for = None;
     let mut auto_no_bake = false;
     let mut auto_no_join = false;
     // The same recipe without its warmup login, where that is Propel Box's to decide.
@@ -961,18 +978,13 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         if let Some(b) = l.bake {
             table(&mut t, "snapshot")?.insert("bake".into(), Value::Boolean(b));
         } else if !has_bake {
-            match single_boot(&t, &software, &inputs) {
+            match single_boot(&t, &server_type, saved.as_deref(), &inputs) {
                 Ok(true) => {
                     table(&mut t, "snapshot")?.insert("bake".into(), Value::Boolean(false));
                     auto_no_bake = true;
-                    bake_note = Some(
-                        "single boot: built without the bake boot, so each plugin's first start is \
-                         offline (none declares libraries, a loader or a bootstrapper)"
-                            .to_owned(),
-                    );
                 }
                 Ok(false) => {}
-                Err(why) => bake_note = Some(format!("baking: {why}")),
+                Err(why) => baked_for = Some(why),
             }
         }
         if !has_join && !proxy && !plain(&t, &inputs) {
@@ -1013,7 +1025,7 @@ pub fn build(l: &Layers, scratch: &Path) -> Result<Built> {
         origin,
         label,
         software,
-        bake_note,
+        baked_for,
         auto_no_bake,
         auto_no_join,
         without_join,
@@ -1078,9 +1090,15 @@ fn plain(t: &Table, inputs: &[Input]) -> bool {
 }
 
 /// Whether the recipe can skip the bake: a Paper-family server whose plugins are all local jars
-/// that download nothing at start. `Err`: why not, worth saying.
-fn single_boot(t: &Table, software: &str, inputs: &[Input]) -> std::result::Result<bool, String> {
-    if !is_paper(software) {
+/// that download nothing at start. `saved`: the version that a saved server's files are from.
+/// `Err`: why not, worth saying.
+fn single_boot(
+    t: &Table,
+    server_type: &str,
+    saved: Option<&str>,
+    inputs: &[Input],
+) -> std::result::Result<bool, String> {
+    if !is_paper(&software_of(server_type)) {
         return Ok(false);
     }
     let list = t
@@ -1088,41 +1106,46 @@ fn single_boot(t: &Table, software: &str, inputs: &[Input]) -> std::result::Resu
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let dests: Vec<String> = t
-        .get("files")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|f| f.get("dest")?.as_str())
-                .filter_map(normalize_dest)
-                .collect()
-        })
-        .unwrap_or_default();
-    // A jar a file puts in plugins/ is a plugin to the engine (it bakes for one).
-    let file_jar = dests.iter().any(|d| {
-        d.strip_prefix("plugins/")
-            .is_some_and(|f| f.ends_with(".jar") && !f.contains('/'))
+    let files = t.get("files").and_then(Value::as_array);
+    let files = files.into_iter().flatten().filter_map(|f| {
+        let dest = normalize_dest(f.get("dest")?.as_str()?)?;
+        Some((dest, f.get("src").and_then(Value::as_str).unwrap_or_default()))
     });
-    if list.is_empty() && !file_jar {
+    let (mut jar, mut other) = (None, None);
+    for (dest, src) in files {
+        let (folder, rest) = dest.split_once('/').unwrap_or((&dest, ""));
+        // A server that starts puts the jars in `update` in place of the plugins': other ones.
+        let known = saved.is_some() && !src.starts_with(CLI) && !rest.starts_with("update/");
+        // A jar that a file puts in plugins/ is a plugin to the engine (it bakes for one).
+        if folder == "plugins" && rest.ends_with(".jar") && !rest.contains('/') {
+            jar.get_or_insert(dest);
+        } else if matches!(folder, "plugins" | "mods") && !known {
+            other.get_or_insert(dest);
+        }
+    }
+    if list.is_empty() && jar.is_none() {
         return Ok(false); // nothing to decide: the engine builds single-boot already
     }
-    if let Some(d) = dests.iter().find(|d| {
-        ["plugins", "mods"].iter().any(|k| {
-            d.strip_prefix(k)
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-        })
-    }) {
+    if let Some(d) = jar.or(other) {
+        return Err(format!("{d} may make a plugin download something"));
+    }
+    if let Some(v) = saved.filter(|v| *v != version_of(server_type)) {
         return Err(format!(
-            "a file goes to {d}, which a plugin may use at its first start"
+            "the server that was saved is {v}, and for another version a plugin may download something"
         ));
     }
     if list.iter().any(|p| plugin_path(p).is_none()) {
-        return Err("a Modrinth or URL plugin may download at start".to_owned());
+        return Err("a plugin from Modrinth or a URL may download something".to_owned());
     }
     for i in inputs.iter().filter(|i| matches!(i.slot, Slot::Plugin(_))) {
         match plugins::inspect(&i.path) {
             Verdict::Plain => {}
-            Verdict::Downloads(key) => return Err(format!("{} declares {key}:", i.name)),
+            Verdict::Downloads(key) => {
+                return Err(format!(
+                    "{} declares {key}:, so it may download something",
+                    i.name
+                ));
+            }
             Verdict::Unknown(why) => return Err(format!("{}: {why}", i.name)),
         }
     }
@@ -1570,9 +1593,7 @@ mod tests {
         assert_eq!(t["server"]["properties"]["motd"].as_str(), Some("hi"));
         assert_eq!(t["vm"]["memory_mib"].as_integer(), Some(3072));
         assert_eq!(t["snapshot"]["bake"].as_bool(), Some(false));
-        assert!(b.bake_note.as_deref().unwrap().contains("single boot"));
-        assert!(b.bake_note.as_deref().unwrap().contains("without the bake boot"));
-        assert!(b.auto_no_bake);
+        assert!(b.baked_for.is_none() && b.auto_no_bake);
         let names: Vec<_> = b.inputs.iter().map(|i| (i.slot, i.name.as_str())).collect();
         assert_eq!(
             names,
@@ -1599,20 +1620,20 @@ mod tests {
         let b = build(&l, d.path()).unwrap();
         assert!(parse(&b)["snapshot"].get("bake").is_none());
         assert!(!b.auto_no_bake);
-        assert!(b.bake_note.unwrap().contains("libraries"));
+        assert!(b.baked_for.unwrap().contains("libraries"));
         let odd = d.path().join("Odd.jar");
         jar(&odd, &[]);
         l.plugins = vec![odd.display().to_string()];
         assert!(
             build(&l, d.path())
                 .unwrap()
-                .bake_note
+                .baked_for
                 .unwrap()
                 .contains("no plugin.yml")
         );
         l.plugins.push("modrinth:luckperms@5.5.71".into());
         let b = build(&l, d.path()).unwrap();
-        assert!(b.bake_note.as_deref().unwrap().contains("Modrinth"));
+        assert!(b.baked_for.as_deref().unwrap().contains("Modrinth"));
         assert_eq!(
             parse(&b)["plugins"][1].as_str(),
             Some("modrinth:luckperms@5.5.71")
@@ -1621,11 +1642,11 @@ mod tests {
         l.bake = Some(true);
         let b = build(&l, d.path()).unwrap();
         assert_eq!(parse(&b)["snapshot"]["bake"].as_bool(), Some(true));
-        assert!(b.bake_note.is_none());
+        assert!(b.baked_for.is_none());
         l.bake = Some(false);
         let b = build(&l, d.path()).unwrap();
         assert_eq!(parse(&b)["snapshot"]["bake"].as_bool(), Some(false));
-        assert!(b.bake_note.is_none() && !b.auto_no_bake, "asked, not automatic");
+        assert!(b.baked_for.is_none() && !b.auto_no_bake, "asked, not automatic");
         // Not a Paper: no decision, mods for Fabric.
         let ok = d.path().join("Ok.jar");
         jar(&ok, &[("plugin.yml", "name: O\n")]);
@@ -1651,20 +1672,82 @@ mod tests {
         let b = build(&l, d.path()).unwrap();
         assert!(parse(&b)["snapshot"].get("bake").is_none());
         assert!(!b.auto_no_bake);
-        assert!(b.bake_note.unwrap().contains("plugins/Ok/config.yml"));
+        assert!(b.baked_for.unwrap().contains("plugins/Ok/config.yml"));
         // A jar a file puts in plugins/ is a plugin, even with no other.
         l.plugins.clear();
         l.files = vec![("plugins/Extra.jar".into(), ok.clone())];
         let b = build(&l, d.path()).unwrap();
-        assert!(b.bake_note.unwrap().contains("plugins/Extra.jar"));
+        assert!(b.baked_for.unwrap().contains("plugins/Extra.jar"));
         // A config file with no plugin: nothing to decide.
         l.files = vec![("plugins/x/config.yml".into(), cfg.clone())];
         let b = build(&l, d.path()).unwrap();
-        assert!(b.bake_note.is_none() && !b.auto_no_bake);
+        assert!(b.baked_for.is_none() && !b.auto_no_bake);
         // mods/ too (a Paper with a stray mods/ file and a plugin).
         l.plugins = vec![ok.display().to_string()];
         l.files = vec![("mods".into(), cfg)];
-        assert!(build(&l, d.path()).unwrap().bake_note.unwrap().contains("mods"));
+        assert!(build(&l, d.path()).unwrap().baked_for.unwrap().contains("mods"));
+    }
+
+    /// Its plugins had their files before, so nothing about them needs a start of its own.
+    #[test]
+    fn a_saved_servers_files_need_no_bake() {
+        let d = tempfile::tempdir().unwrap();
+        let server = d.path().join("server/plugins");
+        std::fs::create_dir_all(server.join("Ok/libs")).unwrap();
+        std::fs::create_dir_all(server.join("update")).unwrap();
+        jar(&server.join("Ok.jar"), &[("plugin.yml", "name: Ok\n")]);
+        for f in ["Ok/config.yml", "Ok/libs/driver.jar", "update/Ok.jar"] {
+            std::fs::write(server.join(f), "x").unwrap();
+        }
+        let recipe = d.path().join("propel.toml");
+        let write = |files: &[&str]| {
+            let files = files
+                .iter()
+                .map(|f| format!("[[files]]\nsrc = \"server/plugins/{f}\"\ndest = \"plugins/{f}\"\n"));
+            let head = "plugins = [\"server/plugins\"]\n[server]\ntype = \"paper@1.21.4#7\"\neula = true\n";
+            std::fs::write(&recipe, format!("{head}{}", files.collect::<String>())).unwrap();
+        };
+        let own = ["Ok/config.yml", "Ok/libs/driver.jar"];
+        write(&own);
+        let saved = Layers {
+            recipe: Some(recipe.clone()),
+            saved: true,
+            ..Layers::default()
+        };
+        let why = |l: &Layers| {
+            let b = build(l, d.path()).unwrap();
+            assert_eq!(b.auto_no_bake, b.baked_for.is_none());
+            assert_eq!(b.toml.contains("bake = false"), b.auto_no_bake);
+            b.baked_for.unwrap_or_default()
+        };
+        assert_eq!(why(&saved), "");
+        // The same version, whatever its build.
+        let mut l = saved.clone();
+        l.spec = Some(Spec::parse("paper@1.21.4").unwrap());
+        assert_eq!(why(&l), "");
+        // For another one, what they downloaded may not do.
+        for other in ["paper@1.21.5", "purpur@1.21.4"] {
+            l.spec = Some(Spec::parse(other).unwrap());
+            assert!(why(&l).contains("that was saved is paper@1.21.4,"), "{other}");
+        }
+        // The same recipe, but nobody says that a server had these files.
+        let mut l = saved.clone();
+        l.saved = false;
+        assert!(why(&l).contains("plugins/Ok/config.yml"));
+        // What the command line brings is new to them.
+        let new = d.path().join("new.yml");
+        std::fs::write(&new, "storage-method: mysql\n").unwrap();
+        let mut l = saved.clone();
+        l.files = vec![("plugins/Ok/config.yml".into(), new)];
+        assert!(why(&l).contains("plugins/Ok/config.yml"));
+        let libs = d.path().join("Libs.jar");
+        jar(&libs, &[("plugin.yml", "name: L\nlibraries: [a:b:1]\n")]);
+        let mut l = saved.clone();
+        l.plugins = vec![libs.display().to_string()];
+        assert!(why(&l).contains("Libs.jar declares libraries:"));
+        // So is a jar that waits to take a plugin's place.
+        write(&[own[0], "update/Ok.jar"]);
+        assert!(why(&saved).contains("plugins/update/Ok.jar"));
     }
 
     #[test]

@@ -541,7 +541,8 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, left: &mut Left) -
         if !pin(s, of.snap, loader) {
             warnings.push("Which Fabric loader it has isn't known: a new server gets the newest".into());
         }
-        s.insert("properties".into(), settings(&props, &mut warnings).into());
+        let all = settings(&props, s.get("properties"), &mut warnings);
+        s.insert("properties".into(), all.into());
     }
     let mut sum = size(&server)?;
     if dir.join(LEFT_OUT).is_dir() {
@@ -865,10 +866,19 @@ fn level(props: &BTreeMap<String, String>) -> &str {
     level.map_or("world", String::as_str)
 }
 
-/// The `[server.properties]` of a recipe for the box's `props`. What it can't have is said.
-fn settings(props: &BTreeMap<String, String>, warnings: &mut Vec<String>) -> Table {
+/// What a server draws for itself when `server.properties` lacks it, and nobody else should have:
+/// the password of its management API (since 1.21.9).
+const DRAWN: &str = "management-server-secret";
+
+/// The `[server.properties]` of a recipe for the box's `props`, of which `given` came with its own
+/// recipe. What it can't have is said.
+fn settings(props: &BTreeMap<String, String>, given: Option<&Value>, warnings: &mut Vec<String>) -> Table {
     let mut out = Table::new();
     for (k, v) in props {
+        // Every server started from it would share it, and so would whoever is given the recipe.
+        if k == DRAWN && given.is_none_or(|g| g.get(k).is_none()) {
+            continue;
+        }
         let refused = match k.as_str() {
             "server-port" if v == PORT => continue,
             "server-port" => Some("Propel gives every server its port"),
