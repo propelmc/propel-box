@@ -31,7 +31,7 @@ makes a new snapshot; `paper@1.21.4#232` stays on that one.
 **Building after a change** of a plugin is faster from the second time on: only the changed plugins
 are loaded, with those that need them or changed shortly before, into a snapshot of the rest. The
 runtime makes that one in the background, once no build has run for some seconds and if there is room
-for it. A line says so, or why it couldn't be done, for example as the plugin has
+for it. A line says for which plugins it does, or why one couldn't be loaded so, for example as it has
 a `paper-plugin.yml` or the server too little memory. The first two builds always start the server
 with all plugins. So does every one of Folia, Fabric and Velocity, or on gVisor, any with a `help.yml` or
 `permissions.yml` that somebody has written into, and any with `--no-layers`: use that to see whether a

@@ -30,10 +30,12 @@
 //! doesn't share: said when it is built ([`Built::auto_no_join`]) and when the other one is
 //! ([`Built::without_join`]).
 //!
-//! **How a new snapshot got its plugins** is a line too ([`how_built`]): that only the changed ones were
-//! loaded, or why the server started with all of them. `--json` has the runtime's own `layering` in
-//! `snapshot`. `--no-layers` has it start with all ([`crate::client::LAYERS`]; 13 on a runtime without
-//! that, but on gVisor, where it is always so). The snapshot goes by the same name then, as it is the same server.
+//! **How a new snapshot got its plugins** is a line too ([`how_built`]): that only the changed ones
+//! were loaded, or why the server started with all of them, and for which plugins the next builds can
+//! be faster. Not of a snapshot that was there: it still has what the build said that made it. `--json`
+//! has the runtime's own `layering` in `snapshot`. `--no-layers` has it start with all
+//! ([`crate::client::LAYERS`]; 13 on a runtime without that, but on gVisor, where it is always so). The
+//! snapshot goes by the same name then, as it is the same server.
 //!
 //! **A plugin failure** shows the log from the first failing line on, without what every server
 //! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
@@ -513,6 +515,9 @@ impl<'c> Session<'c> {
         let line = how_built::line(layering, expected).unwrap_or_default();
         if !line.is_empty() {
             ui.status(&line);
+        }
+        if let Some(next) = how_built::next(layering) {
+            ui.status(&next);
         }
         for d in how_built::differs(layering, verbose) {
             ui.status(&format!(
