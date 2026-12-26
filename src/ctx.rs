@@ -10,7 +10,7 @@
 //! `PROPEL_API_TOKEN` (with `PROPEL_HOST`: a runtime reached directly, as in CI), `PATH`, and
 //! `NO_COLOR`.
 
-use crate::client::StoreWait;
+use crate::client::{CalmWait, StoreWait};
 use crate::ui::{Sink, Style};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -255,7 +255,8 @@ pub struct Ctx {
     pub stderr_tty: bool,
     pub os: Os,
     pub runner: Arc<dyn Runner>,
-    /// The signal that asked us to stop (0: none), set by `signals.rs`'s handler.
+    /// The signal that asked us to stop (0: none), set by `signals.rs`'s handler; with
+    /// [`crate::signals::AGAIN`] once a second one came.
     pub signal: &'static AtomicI32,
     /// A `-- <COMMAND>` inherits this process's stdio; otherwise (tests) its output is copied
     /// into [`Ctx::stdout`] and [`Ctx::stderr`].
@@ -264,6 +265,8 @@ pub struct Ctx {
     pub poll: Duration,
     /// How long requests wait for the runtime's busy store ([`StoreWait::REAL`]; tests: less).
     pub store_wait: StoreWait,
+    /// How long cleanup waits for an answer ([`CalmWait::REAL`]; tests: less).
+    pub calm_wait: CalmWait,
     /// Where scratch files go (a packed world).
     pub temp: PathBuf,
     pub version: String,
@@ -294,6 +297,7 @@ impl Ctx {
             inherit_stdio: true,
             poll: Duration::from_millis(200),
             store_wait: StoreWait::REAL,
+            calm_wait: CalmWait::REAL,
             temp: std::env::temp_dir(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
@@ -301,7 +305,7 @@ impl Ctx {
 
     /// The signal that asked us to stop, if one did.
     pub fn stopped(&self) -> Option<i32> {
-        match self.signal.load(std::sync::atomic::Ordering::SeqCst) {
+        match crate::signals::number(self.signal.load(std::sync::atomic::Ordering::SeqCst)) {
             0 => None,
             s => Some(s),
         }
@@ -426,6 +430,8 @@ mod tests {
         assert_eq!(c.stopped(), None);
         SIG.store(15, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(c.stopped(), Some(15));
+        SIG.store(15 | crate::signals::AGAIN, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(c.stopped(), Some(15), "the number alone");
         c.stderr_tty = true;
         c.stdout_tty = true;
         c.env.remove("NO_COLOR");

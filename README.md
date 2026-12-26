@@ -250,7 +250,9 @@ propel box start --from network
 - **`--stop` tries it first:** all is copied once while the server still runs. If it doesn't fit, or its
   recipe can't be used, nothing is stopped. If something fails after the stop all the same, the box's
   files stay for 15 minutes after it: the same command goes on from there, with or without `--stop`, and
-  `propel box cp` takes them out folder by folder. The error says for how long.
+  `propel box cp` takes them out folder by folder. The error says for how long. Ctrl-C before the server
+  is told to stop leaves it running. Later it doesn't take that back: the server stops, and its files stay
+  for those 15 minutes.
 - **Programs** that a plugin keeps in its folder are saved, but aren't executable on the new server. They
   are named.
 - **A new jar:** a plugin that you bring (`--plugin`, `--project`) takes the place of the saved one of the
@@ -265,12 +267,15 @@ propel box start --from network
   password, and the worlds have the data of everybody who played there. Only you can read the folder.
   You accepted the EULA for the box, and its recipe says so.
 - **It isn't a backup:** it is on the same disk.
-- **Killed in between** (Ctrl-C and a closed terminal are fine), it can leave the box with automatic saving off. The next
-  `propel box snapshot` of that box turns it on again, and so does `propel box reset`.
+- **Stopped in between** (Ctrl-C, a closed terminal), it first turns automatic saving on again, which takes
+  a moment. If you press Ctrl-C a second time, or the runtime doesn't answer, it may not know whether that
+  worked: then it says so, with the command that turns saving on. Killed, it can't say it. The next
+  `propel box snapshot` of that box turns saving on, too, and so does `propel box reset`. If you had
+  turned saving off yourself, look at it after such a stop: it may be on now.
 - **`--json`** prints `{name, box, server, path, files, bytes, saved_at, stopped, warnings}`.
   The `details` of an error say what the `server` does (`running`, `stopping`, `stopped` with
-  `files_kept_s`, or `gone` with all that was in the box), and `saving: "off"` if that couldn't be
-  turned on again.
+  `files_kept_s`, or `gone` with all that was in the box), and `saving: "off"` if automatic
+  saving may still be off.
 - **Room:** as with [`cp`](#copying-files), it waits, packed, in the server's `/tmp` (`tmp_mib` under
   `[vm]` in the recipe, by default 256), and once the server has stopped in `/run`, too. Beside the main world a
   new server gets up to 4,000 files. If there are more, the folders with the most are only kept for

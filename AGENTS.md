@@ -99,8 +99,9 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   its recipe checked, before it takes the place of the one the user was asked about, and only this user
   can read it. No server is stopped before a trial copy of it worked. A stopped box may be the only
   copy, too: whatever fails then, its files stay, and the last line says where they are and for how
-  long. What isn't in it is said. The box goes on as it was: saving is on again after every error, or
-  that is said, too.
+  long. What isn't in it is said. The box goes on as it was: saving is on again after every error and
+  stop signal, or that is said, too. The runtime carries out a request whose client has gone, so what
+  turns something off is waited for, never abandoned (`Client::calmly`).
 - **Others' servers are shown, never touched** (`commands/cache.rs::others`): `ls` says what else
   takes room and how to end it.
 

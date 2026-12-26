@@ -17,6 +17,7 @@
 //!
 //! The token is only ever written into the `Authorization` header; no message names it.
 
+use crate::signals;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -159,7 +160,21 @@ impl std::fmt::Display for Failure {
 #[derive(Clone, Copy)]
 pub struct Waiter {
     pub signal: &'static AtomicI32,
+    /// Only a second signal does ([`signals::AGAIN`]), and only once there was no answer for this long.
+    pub firm: Option<Duration>,
     pub poll: Duration,
+}
+
+impl Waiter {
+    /// The signal that ends a wait in which there was nothing for `silent`, if one does.
+    fn stopped(&self, silent: Duration) -> Option<i32> {
+        let flag = self.signal.load(Ordering::SeqCst);
+        let ends = match self.firm {
+            None => flag != 0,
+            Some(d) => flag & signals::AGAIN != 0 && silent >= d,
+        };
+        ends.then(|| signals::number(flag))
+    }
 }
 
 enum Stream {
@@ -280,7 +295,7 @@ struct Patient {
 impl Read for Patient {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            if self.waiter.signal.load(Ordering::SeqCst) != 0 {
+            if self.waiter.stopped(self.last.elapsed()).is_some() {
                 return Err(io::Error::other(STOPPED));
             }
             match self.inner.read(buf) {
@@ -303,7 +318,7 @@ impl Read for Patient {
 impl Write for Patient {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
-            if self.waiter.signal.load(Ordering::SeqCst) != 0 {
+            if self.waiter.stopped(self.last.elapsed()).is_some() {
                 return Err(io::Error::other(STOPPED));
             }
             match self.inner.write(buf) {
@@ -446,7 +461,7 @@ impl Response {
 /// I/O.
 fn classify(e: io::Error, w: Waiter, idle: Duration) -> Failure {
     match e.to_string().as_str() {
-        STOPPED => Failure::Stopped(w.signal.load(Ordering::SeqCst)),
+        STOPPED => Failure::Stopped(signals::number(w.signal.load(Ordering::SeqCst))),
         IDLE => Failure::Idle(idle),
         _ => Failure::Io(e),
     }
@@ -486,9 +501,8 @@ pub fn send(
     req: &Request<'_>,
     w: Waiter,
 ) -> Result<Response, Failure> {
-    let stopped = || Failure::Stopped(w.signal.load(Ordering::SeqCst));
-    if w.signal.load(Ordering::SeqCst) != 0 {
-        return Err(stopped());
+    if let Some(s) = w.stopped(Duration::ZERO) {
+        return Err(Failure::Stopped(s));
     }
     let stream = Stream::connect(endpoint, w.poll).map_err(Failure::Connect)?;
     let mut head = format!(
@@ -625,6 +639,7 @@ mod tests {
     fn waiter() -> Waiter {
         Waiter {
             signal: &NO_SIGNAL,
+            firm: None,
             poll: Duration::from_millis(20),
         }
     }
@@ -916,6 +931,7 @@ mod tests {
         static SIG: AtomicI32 = AtomicI32::new(0);
         let w = Waiter {
             signal: &SIG,
+            firm: None,
             poll: Duration::from_millis(20),
         };
         let (e, h) = serve(b"\0\0\0\0\0HTTP/1.1 200 OK\r\n\r\n");
@@ -963,6 +979,7 @@ mod tests {
         let big = vec![0u8; 64 << 20];
         let w = Waiter {
             signal: &SIG,
+            firm: None,
             poll: Duration::from_millis(20),
         };
         let stop = std::thread::spawn(|| {

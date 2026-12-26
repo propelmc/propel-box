@@ -457,22 +457,172 @@ mod shell {
         assert_eq!(store(&t).tidy(), 0);
     }
 
+    /// The last thing that the box was told of saving.
+    fn switch(t: &TestEnv) -> String {
+        let got = lines(t);
+        let last = got.iter().rfind(|l| *l == "save-off" || *l == "save-on");
+        last.unwrap_or_else(|| panic!("{got:?}")).clone()
+    }
+
     #[test]
     fn a_stop_signal_leaves_the_box_as_it_was() {
+        use crate::signals::{SIGINT, SIGTERM};
+        // The box gets it only when whoever doesn't wait for the answer is long gone.
+        let late = Duration::from_millis(400);
+        let mark = "propel-box-save-off";
+        for at in [mark, r#""save-off""#, r#""save-all flush""#, "$d/archive"] {
+            for (sig, exit) in [(SIGINT, 130), (SIGTERM, 143)] {
+                let t = with_box();
+                let ctx = t.ctx();
+                t.engine.stop_at(at, ctx.signal, sig, late);
+                let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab"]);
+                // All that the box was sent has reached it.
+                std::thread::sleep(late * 2);
+                // One more `save-all flush` after it does no harm.
+                assert_eq!(switch(&t), "save-on", "{at}: {err}");
+                assert!(!err.contains("Automatic saving"), "{err}");
+                assert!(!err.contains(AGAIN_ENDS_IT), "it was quick: {err}");
+                assert!(!t.engine.guest_tmp("i-1").join(mark).exists());
+                assert_eq!(code, exit, "{at}: {err}");
+                assert!(store(&t).list().unwrap().is_empty());
+                assert_eq!(store(&t).tidy(), 0);
+            }
+        }
+    }
+
+    /// How often the box was asked what its server does.
+    fn looks(t: &TestEnv) -> usize {
+        let seen = t.engine.seen_of(EXEC);
+        seen.iter()
+            .filter(|s| s.body.to_string().contains("$1/stopped"))
+            .count()
+    }
+
+    const AGAIN_ENDS_IT: &str = "waiting for the runtime; Ctrl-C again to stop waiting";
+
+    #[test]
+    fn who_does_not_wait_for_the_answer_is_told_that_saving_may_be_off() {
+        use crate::signals::{AGAIN, SIGINT, SIGTERM};
+        const LATE: Duration = Duration::from_secs(2);
+        // Ctrl-C twice, `kill` twice, and a runtime that says nothing more, also after Ctrl-C once: all long
+        // before the answer.
+        for (signal, code) in [
+            (SIGINT | AGAIN, 130),
+            (SIGTERM | AGAIN, 143),
+            (0, 13),
+            (SIGINT, 130),
+        ] {
+            let t = with_box();
+            let mut ctx = t.ctx();
+            let twice = signal & AGAIN != 0;
+            ctx.calm_wait.silent = if twice { LATE * 9 } else { ctx.calm_wait.hurried };
+            t.engine.stop_at(r#""save-off""#, ctx.signal, signal, LATE);
+            let begun = Instant::now();
+            let (exit, _, err) = t.run_with(&ctx, &["snapshot", "lab", "--json"]);
+            assert!(begun.elapsed() < LATE, "{:?}", begun.elapsed());
+            assert_eq!(exit, code, "{err}");
+            let v: Value = serde_json::from_str(&err).unwrap();
+            let e = &v["error"];
+            assert_eq!(e["details"]["saving"], "off", "{v}");
+            let hint = e["hint"].as_str().unwrap();
+            assert!(
+                hint.contains("Automatic saving of lab may still be off")
+                    && hint.contains("'propel box exec lab save-on' turns it on"),
+                "{hint}"
+            );
+            // It was right to say so, and the next one turns it on.
+            assert_eq!(lines(&t), ["save-on"]);
+            std::thread::sleep(LATE.saturating_sub(begun.elapsed()) + Duration::from_millis(300));
+            assert_eq!(switch(&t), "save-off");
+            t.engine.on_exec("save-off", &["Saving is already turned off"]);
+            assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+            assert_eq!(switch(&t), "save-on");
+        }
+    }
+
+    #[test]
+    fn saving_that_was_turned_on_again_is_not_doubted() {
+        // The answer to `save-off` got lost, but the one to `save-on` says that it was off until now. Not if an
+        // earlier run had left it off: then it may be that one's, and this one's `save-off` still to come.
+        for earlier in [false, true] {
+            let t = with_box();
+            let mut ctx = t.ctx();
+            ctx.calm_wait.silent = Duration::from_millis(300);
+            let mark = t.engine.guest_tmp("i-1").join("propel-box-save-off");
+            if earlier {
+                write(&mark, "");
+            }
+            t.engine.on_exec("save-on", &["Automatic saving is now enabled"]);
+            t.engine
+                .stop_at(r#""save-off""#, ctx.signal, 0, Duration::from_secs(1));
+            let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab"]);
+            assert_eq!(code, 13, "{err}");
+            assert_eq!(
+                err.contains("Automatic saving of lab may still be off"),
+                earlier,
+                "{err}"
+            );
+            assert_eq!(mark.exists(), earlier, "for the next one to turn it on");
+        }
+    }
+
+    #[test]
+    fn who_waits_after_a_stop_signal_is_told_what_for() {
         let t = with_box();
-        t.engine.set_shell_delay(Duration::from_millis(300));
         let ctx = t.ctx();
-        let signal = ctx.signal;
-        let stop = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1100));
-            signal.store(2, std::sync::atomic::Ordering::SeqCst);
-        });
-        let (code, _, _) = t.run_with(&ctx, &["snapshot", "lab"]);
-        stop.join().unwrap();
-        assert_eq!(code, 130);
-        assert_eq!(lines(&t).last().unwrap(), "save-on");
-        assert!(store(&t).list().unwrap().is_empty());
-        assert_eq!(store(&t).tidy(), 0);
+        t.engine
+            .stop_at(r#""save-off""#, ctx.signal, 2, Duration::from_millis(1500));
+        let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab"]);
+        assert_eq!(code, 130, "{err}");
+        assert!(err.contains(AGAIN_ENDS_IT), "{err}");
+        assert!(!err.contains("Automatic saving"), "{err}");
+    }
+
+    #[test]
+    fn a_silent_runtime_is_not_asked_once_more() {
+        let t = with_box();
+        let mut ctx = t.ctx();
+        ctx.calm_wait.silent = Duration::from_millis(300);
+        let late = Duration::from_secs(1);
+        t.engine.stop_at(r#""save-off""#, ctx.signal, 0, late);
+        t.engine.stop_at(r#""save-on""#, ctx.signal, 0, late);
+        let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab"]);
+        assert_eq!(code, 13, "{err}");
+        assert!(err.contains("lab doesn't say what its server does now"), "{err}");
+        assert_eq!(looks(&t), 1, "only at the beginning");
+    }
+
+    #[test]
+    fn a_stop_signal_does_not_leave_a_server_that_only_seems_to_stop() {
+        use crate::signals::{AGAIN, SIGINT};
+        const NOTE: &str = r#": > \"$1/asked"#;
+        let late = Duration::from_millis(600);
+        let asked = |t: &TestEnv| t.engine.guest_tmp("i-1").join("propel-box-hold/asked").exists();
+        // While either is on its way, and with nobody waiting for it any longer.
+        for at in [r#""stop""#, NOTE] {
+            for signal in [SIGINT, SIGINT | AGAIN] {
+                let t = with_box();
+                with_jdk(&t, "return code: 0");
+                tool(&t, "jcmd", "echo 'return code: 0'"); // It takes its time.
+                let ctx = t.ctx();
+                t.engine.stop_at(at, ctx.signal, signal, late);
+                let (code, _, err) = t.run_with(&ctx, &["snapshot", "lab", "--stop"]);
+                assert_eq!(code, 130, "{at}: {err}");
+                assert!(err.contains("The server of lab was told to stop"), "{at}: {err}");
+                std::thread::sleep(late * 2);
+                assert_eq!(lines(&t).last().unwrap(), "stop", "{at}: {err}");
+                assert!(asked(&t), "{at}: {err}");
+            }
+        }
+        // One that didn't take it goes on, and nothing says otherwise.
+        let t = with_box();
+        with_jdk(&t, "return code: 0");
+        tool(&t, "jcmd", "echo 'return code: 0'");
+        t.engine.refuse_line("stop");
+        let (code, _, err) = t.run(&["snapshot", "lab", "--stop"]);
+        assert_ne!(code, 0, "{err}");
+        assert!(!asked(&t));
+        assert!(err.contains("lab goes on running: nothing was stopped"), "{err}");
     }
 
     /// A JDK whose `jcmd` does as if the server had stopped at once.
@@ -658,7 +808,7 @@ mod shell {
         }
         t.engine.script_once(EXEC, gone);
         let (_, _, err) = t.run(&["snapshot", "lab"]);
-        assert!(err.contains("Automatic saving of lab is still off"), "{err}");
+        assert!(err.contains("Automatic saving of lab may still be off"), "{err}");
         assert!(err.contains("'propel box exec lab save-on' turns it on"), "{err}");
         let mark = t.engine.guest_tmp("i-1").join("propel-box-save-off");
         assert!(mark.exists(), "for the next one to turn it on");

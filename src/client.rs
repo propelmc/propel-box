@@ -33,7 +33,7 @@
 //!   clock the snapshots' `created_at` was written on, for their ages.
 //! - A stop signal closes the connection, which cancels a build or spawn on the engine's side.
 //!   Cleanup's requests are [`Client::calm`] (a stop no longer cuts them short, none silent over
-//!   [`CALM_IDLE`]); retention's [`Client::brisk`] (a stop does, none silent over [`BRISK_IDLE`]).
+//!   [`CalmWait`]); retention's [`Client::brisk`] (a stop does, none silent over [`BRISK_IDLE`]).
 
 use crate::api::{
     self, BuildEvent, ExecRequest, ExecResponse, Instance, LogEvent, Removed, ShellExecRequest,
@@ -131,8 +131,21 @@ const JAR_LIMIT: u64 = 512 << 20;
 /// The biggest JSON answer read whole.
 const JSON_LIMIT: u64 = 64 << 20;
 
-/// The longest a cleanup request's answer may stay silent.
-const CALM_IDLE: Duration = Duration::from_secs(30);
+/// The longest a cleanup request's answer may stay silent; [`Ctx`] carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalmWait {
+    pub silent: Duration,
+    /// Within [`Client::calmly`], once a second stop signal came.
+    pub hurried: Duration,
+}
+
+impl CalmWait {
+    /// The real waits.
+    pub const REAL: CalmWait = CalmWait {
+        silent: Duration::from_secs(30),
+        hurried: Duration::from_secs(2),
+    };
+}
 
 /// The longest a retention request's answer may stay silent.
 const BRISK_IDLE: Duration = Duration::from_secs(10);
@@ -186,8 +199,10 @@ pub enum Removal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pace {
     Normal,
-    /// Cleanup: a stop signal doesn't cut a request short; none is silent over [`CALM_IDLE`].
+    /// Cleanup: a stop signal doesn't cut a request short; none is silent over [`CalmWait::silent`].
     Calm,
+    /// As `Calm`, but after a second signal none is silent over [`CalmWait::hurried`].
+    Firm,
     /// Retention: a stop does; none is silent over [`BRISK_IDLE`].
     Brisk,
 }
@@ -195,14 +210,14 @@ enum Pace {
 impl Pace {
     /// Whether a stop signal cuts a request (or a wait) short.
     fn heeds_stop(self) -> bool {
-        self != Pace::Calm
+        !matches!(self, Pace::Calm | Pace::Firm)
     }
 
     /// The longest any answer may stay silent.
-    fn idle_cap(self) -> Option<Duration> {
+    fn idle_cap(self, calm: CalmWait) -> Option<Duration> {
         match self {
             Pace::Normal => None,
-            Pace::Calm => Some(CALM_IDLE),
+            Pace::Calm | Pace::Firm => Some(calm.silent),
             Pace::Brisk => Some(BRISK_IDLE),
         }
     }
@@ -254,11 +269,11 @@ impl<'c> Client<'c> {
 
     fn waiter(&self) -> Waiter {
         Waiter {
-            signal: if self.pace.get().heeds_stop() {
-                self.ctx.signal
-            } else {
-                &NEVER
+            signal: match self.pace.get() {
+                Pace::Calm => &NEVER,
+                _ => self.ctx.signal,
             },
+            firm: (self.pace.get() == Pace::Firm).then_some(self.ctx.calm_wait.hurried),
             poll: self.ctx.poll,
         }
     }
@@ -268,9 +283,11 @@ impl<'c> Client<'c> {
         self.pace.set(Pace::Calm);
     }
 
-    /// Does `f` as after [`Client::calm`], and goes on as before.
+    /// Does `f`, which leaves a box in order, and goes on as before: a stop signal doesn't cut its requests
+    /// short. After a second one each is still sent, as the runtime carries it out without us, too, but its
+    /// answer waited for only briefly ([`CalmWait::hurried`]).
     pub fn calmly<T>(&self, f: impl FnOnce() -> T) -> T {
-        let was = self.pace.replace(Pace::Calm);
+        let was = self.pace.replace(Pace::Firm);
         let done = f();
         self.pace.set(was);
         done
@@ -335,12 +352,12 @@ impl<'c> Client<'c> {
     }
 
     /// Sends `req`: an answer with `Propel-Api: 1` whose status is below 400, else the error.
-    /// Once calm (cleaning up), no answer may stay silent longer than [`CALM_IDLE`]: a stop
+    /// Once calm (cleaning up), no answer may stay silent longer than [`CalmWait::silent`]: a stop
     /// signal no longer cuts it short, so a hung runtime mustn't hold the exit for minutes. Once
     /// brisk, [`BRISK_IDLE`].
     pub fn send(&self, req: &Request<'_>) -> Result<Response> {
         let capped;
-        let req = match self.pace.get().idle_cap() {
+        let req = match self.pace.get().idle_cap(self.ctx.calm_wait) {
             Some(c) if req.idle > c => {
                 capped = req.clone().idle(c);
                 &capped
@@ -513,10 +530,14 @@ impl<'c> Client<'c> {
     /// refusal and then twice as long each time (at most [`STORE_RETRY_MAX`]: each try of a
     /// removal or build cancels the runtime's pre-warm), until `wait` is up: then its refusal. A
     /// stop signal ends the wait (`cancelled`), except once calm, which waits at most
-    /// [`CALM_IDLE`] instead.
+    /// [`CalmWait::silent`] instead.
     fn store_waiting<T>(&self, wait: Duration, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
         let heeds_stop = self.pace.get().heeds_stop();
-        let wait = if heeds_stop { wait } else { wait.min(CALM_IDLE) };
+        let wait = if heeds_stop {
+            wait
+        } else {
+            wait.min(self.ctx.calm_wait.silent)
+        };
         let deadline = std::time::Instant::now().checked_add(wait);
         let mut step = self.ctx.poll;
         loop {
@@ -1141,8 +1162,9 @@ mod tests {
         );
         assert!(!e.message.contains("propel-engine") && !e.message.contains("/var/lib/propel"));
         assert!(e.hint.is_some());
-        // A stop ends the wait; once calm, it doesn't (at most CALM_IDLE).
-        ctx.signal.store(2, std::sync::atomic::Ordering::SeqCst);
+        // A stop ends the wait; once calm, not even a second one does (at most CalmWait::silent).
+        ctx.signal
+            .store(2 | crate::signals::AGAIN, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(c.remove_snapshot("snp_3", false).unwrap_err().code, "cancelled");
         t.engine
             .script_once("DELETE /v1/snapshots/snp_3", Reply::store_busy());

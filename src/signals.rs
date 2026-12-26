@@ -5,14 +5,16 @@
 //! exits (exit 130 or 143). Windows ends a process whose console closes once its handler returns, so that
 //! handler waits (at most the 5 s Windows allows) until `main` says it is [`finished`]. Cleanup itself
 //! ignores further signals, and none of its requests may stay silent longer than 30 s
-//! (`client::CALM_IDLE`).
+//! (`client::CalmWait`). What only puts a box in order hurries once a second signal came ([`AGAIN`]).
 //!
 //! An HTTP request in flight is abandoned by closing its connection: the engine cancels a build
 //! or a spawn whose client went away (`docs/api-v1.md` "Client disconnect cancels"). A
 //! `-- <COMMAND>` gets the signal too: the terminal sends Ctrl-C to its whole process group,
 //! and a `SIGTERM` sent to Propel Box alone is passed on to the command (`commands/run.rs`).
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The signal number that asked us to stop; 0 until one did.
 pub static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -25,19 +27,47 @@ pub fn finished() {
     DONE.store(true, Ordering::SeqCst);
 }
 
+/// Set in [`SIGNAL`], beside the signal's number, once another one came [`TWICE`] or longer after the first:
+/// somebody pressed Ctrl-C again. Sooner it is mostly the same one, sent twice (`timeout` signals its
+/// command and then the command's group, a closing terminal both the shell's way and the kernel's).
+pub const AGAIN: i32 = 1 << 8;
+const TWICE: Duration = Duration::from_millis(500);
+
+/// The number of the signal in `flag`, a value of [`SIGNAL`]; 0: none came.
+pub fn number(flag: i32) -> i32 {
+    flag & !AGAIN
+}
+
+/// When the first signal came, in ms after [`START`].
+static FIRST: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Notes in [`SIGNAL`] that `sig` came. Only reads the clock and atomics: async-signal-safe.
+fn note(sig: i32) {
+    let now = START.get().map_or(0, |s| s.elapsed().as_millis() as u64);
+    let was = SIGNAL.load(Ordering::SeqCst);
+    if was == 0 {
+        FIRST.store(now, Ordering::SeqCst);
+        SIGNAL.store(sig, Ordering::SeqCst);
+    } else if now.saturating_sub(FIRST.load(Ordering::SeqCst)) >= TWICE.as_millis() as u64 {
+        SIGNAL.store(sig | AGAIN, Ordering::SeqCst);
+    } else {
+        SIGNAL.store(sig | (was & AGAIN), Ordering::SeqCst);
+    }
+}
+
 pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
 
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
-    // Only an atomic store: async-signal-safe.
-    let sig = if sig == libc::SIGHUP { SIGTERM } else { sig };
-    SIGNAL.store(sig, Ordering::SeqCst);
+    note(if sig == libc::SIGHUP { SIGTERM } else { sig });
 }
 
 /// Installs the handlers (once, from `main`).
 #[cfg(unix)]
 pub fn install() {
+    START.get_or_init(Instant::now);
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: `on_signal` only stores to an atomic; `sa` is fully initialized.
         #[allow(unsafe_code, reason = "sigaction is the only way to catch a signal")]
@@ -72,7 +102,7 @@ mod win {
 
     unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
         let sig = if kind == CTRL_C_EVENT { SIGINT } else { SIGTERM };
-        SIGNAL.store(sig, Ordering::SeqCst);
+        note(sig);
         if kind > CTRL_BREAK_EVENT {
             // A console close, logoff or shutdown ends the process when this returns (Windows
             // allows about 5 s): wait here for the cleanup.
@@ -86,6 +116,7 @@ mod win {
     }
 
     pub fn install() {
+        START.get_or_init(Instant::now);
         // SAFETY: registers a handler that only stores to an atomic.
         #[allow(unsafe_code, reason = "the console control handler is a Win32 API")]
         unsafe {
@@ -129,24 +160,30 @@ pub fn reset() {
 mod tests {
     use super::*;
 
+    #[allow(unsafe_code, reason = "raise(3) in a test")]
+    fn raise(sig: i32) -> i32 {
+        // SAFETY: raising a signal whose handler the test installed.
+        unsafe {
+            libc::raise(sig);
+        }
+        SIGNAL.load(Ordering::SeqCst)
+    }
+
     #[test]
     fn a_signal_sets_the_flag_instead_of_killing() {
         install();
         reset();
-        // SAFETY: raising a signal whose handler we installed above.
-        #[allow(unsafe_code, reason = "raise(3) in a test")]
-        unsafe {
-            libc::raise(libc::SIGTERM);
-        }
-        assert_eq!(SIGNAL.load(Ordering::SeqCst), SIGTERM);
+        assert_eq!(raise(libc::SIGTERM), SIGTERM);
         reset();
         // A closed terminal, too.
-        // SAFETY: as above.
-        #[allow(unsafe_code, reason = "raise(3) in a test")]
-        unsafe {
-            libc::raise(libc::SIGHUP);
-        }
-        assert_eq!(SIGNAL.load(Ordering::SeqCst), SIGTERM);
+        assert_eq!(raise(libc::SIGHUP), SIGTERM);
+        // Another one at once is the same one, sent twice.
+        assert_eq!(raise(libc::SIGHUP), SIGTERM);
+        // Later it is somebody who wants out.
+        std::thread::sleep(TWICE);
+        assert_eq!(raise(libc::SIGINT), SIGINT | AGAIN);
+        assert_eq!(number(raise(libc::SIGTERM)), SIGTERM);
+        assert_eq!(SIGNAL.load(Ordering::SeqCst), SIGTERM | AGAIN);
         reset();
         assert_eq!(SIGNAL.load(Ordering::SeqCst), 0);
     }
