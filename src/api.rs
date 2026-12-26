@@ -212,6 +212,9 @@ pub struct Snapshot {
     pub error: Option<String>,
     /// How its plugins got into it, for `--json` as it is. Absent without any, and from an older runtime.
     pub layering: Option<Value>,
+    /// What there is to say of the player that joined before it was made, for `--json` as it is. Mostly
+    /// absent, and always from an older runtime.
+    pub warmup_join: Option<Value>,
 }
 
 impl Snapshot {

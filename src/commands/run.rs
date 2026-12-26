@@ -37,6 +37,10 @@
 //! ([`crate::client::LAYERS`]; 13 on a runtime without that, but on gVisor, where it is always so). The
 //! snapshot goes by the same name then, as it is the same server.
 //!
+//! **A server that no player could join** before its snapshot is a warning ([`how_built::unjoined`]),
+//! also with `-q` and each time that the snapshot is used. `--json` has the runtime's own `warmup_join`
+//! in `snapshot`.
+//!
 //! **A plugin failure** shows the log from the first failing line on, without what every server
 //! logs ([`logscan::EXPECTED`]); failing lines further down come before it. `--bake` is suggested only
 //! when the log looks like the plugin wanted the network ([`logscan::wanted_network`]).
@@ -605,6 +609,9 @@ impl<'c> Session<'c> {
         if let Some(l) = &snap.layering {
             self.summary["snapshot"]["layering"] = l.clone();
         }
+        if let Some(j) = &snap.warmup_join {
+            self.summary["snapshot"]["warmup_join"] = j.clone();
+        }
         let g = &snap.guest.server;
         if !g.kind.is_empty() {
             self.summary["server"]["type"] = json!(g.kind);
@@ -618,6 +625,9 @@ impl<'c> Session<'c> {
         self.show_server(ui, &snap);
         if let Some(l) = snap.layering.as_ref().filter(|_| !snap.cached) {
             self.show_how_built(ui, l);
+        }
+        if let Some(why) = snap.warmup_join.as_ref().and_then(how_built::unjoined) {
+            ui.warning(&why);
         }
         self.snapshot = Some(snap);
         Ok(Took {
@@ -893,7 +903,7 @@ fn build_snapshot(
             if msg.starts_with(how_built::WHOLE) {
                 told.whole = Some(msg.to_owned());
             }
-            if !how_built::TOLD_LATER.iter().any(|t| msg.starts_with(t)) {
+            if !how_built::is_told_later(msg) {
                 sp.substatus(&format!("{phase}: {msg}"));
             }
         });

@@ -223,6 +223,8 @@ struct State {
     features: Vec<String>,
     /// `layering` of the snapshots it builds.
     layering: Option<Value>,
+    /// `warmup_join` of the snapshots it builds.
+    warmup_join: Option<Value>,
     backend: &'static str,
     scripts: Vec<(String, Reply, bool)>,
     /// Each blob and when it last changed (an upload, a `HEAD`), on the runtime's clock.
@@ -359,6 +361,11 @@ impl FakeEngine {
     /// How the plugins get into the snapshots it builds from now on.
     pub fn set_layering(&self, layering: Value) {
         self.st().layering = Some(layering);
+    }
+
+    /// What there is to say of the player that joins the servers it builds from now on.
+    pub fn set_warmup_join(&self, said: Value) {
+        self.st().warmup_join = Some(said);
     }
 
     /// Its backend and features.
@@ -1151,6 +1158,9 @@ fn build(s: &mut State, req: &Value) -> Reply {
         }
         if let Some(l) = &s.layering {
             v["layering"] = l.clone();
+        }
+        if let Some(j) = &s.warmup_join {
+            v["warmup_join"] = j.clone();
         }
         s.snapshots.push(v.clone());
         s.refs.insert(id.clone(), digests);
