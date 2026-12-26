@@ -553,10 +553,17 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, left: &mut Left) -
     let t = recipe(base, of.name, has_level.then_some(level), &files);
     let text = toml::to_string(&t).map_err(|e| Error::internal(format!("write the recipe: {e}")))?;
     let file = dir.join(RECIPE);
-    let text = format!(
+    let mut text = format!(
         "# {}, saved from the box {} by 'propel box snapshot'\n{text}",
         of.name, guest.name
     );
+    // At the end, where it holds without the #, too.
+    for f in &files.own {
+        text.push_str(&format!(
+            "\n# The server writes {f} itself, so {SERVER}/{f} isn't used. If you change it, take away these #:\n\
+             # [[files]]\n# dest = \"{f}\"\n# src = \"{SERVER}/{f}\"\n"
+        ));
+    }
     std::fs::write(&file, text).map_err(|e| Error::io(file.display(), &e))?;
     guest.spinner.substatus("checking its recipe");
     let layers = Layers {
@@ -1004,6 +1011,8 @@ fn recipe(mut base: Table, name: &str, level: Option<&str>, files: &Files) -> Ta
 struct Files {
     /// Which of `plugins` and `mods` have jars right in them.
     jars: Vec<&'static str>,
+    /// What a new server writes itself ([`written_again`]).
+    own: Vec<String>,
     /// All others, `/`-separated.
     others: Vec<String>,
 }
@@ -1035,6 +1044,7 @@ fn beside(dir: &Path, level: &str, left: &mut Vec<String>) -> Result<Files> {
             continue;
         }
         if written_again(dir, &rel)? {
+            out.own.push(dest);
             continue;
         }
         let jars = ["plugins", "mods"].into_iter().find(|k| {

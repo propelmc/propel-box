@@ -243,12 +243,12 @@ propel box start --from network
   started (version and build, memory, Java options). It is a folder in Propel's home,
   `box-saved/network`, with a `propel.toml` that you can read and change.
 - **What isn't:** what a plugin has only in memory. The worlds are saved first, and the box goes on
-  running, but nothing makes a plugin write its data. With `--stop` it does: that ends the server in
-  the ordinary way, so that everything is saved and every database closed, and with it the box. Nor is
-  there anything from outside the server (a database elsewhere), the logs, empty folders, or the
-  recipe's warmup commands. A `help.yml` or `permissions.yml` that is as the server made it is in the
-  folder, but not in the recipe: a new server makes its own. If something else is left out, or a file
-  changed while it was copied, it says so.
+  running, but nothing makes a plugin write its data. With `--stop` it does: that ends the server in the
+  ordinary way, so that everything is saved and every database closed, and with it the box. Nor is there
+  anything from outside the server (a database elsewhere), the logs, empty folders, or the recipe's warmup
+  commands. A `help.yml` or `permissions.yml` that is as the server made it is in the folder, but not in
+  the recipe: a new server makes its own. If you change it there, add it to the recipe, whose last lines
+  say how. If something else is left out, or a file changed while it was copied, it says so.
 - **`--stop` tries it first:** all is copied once while the server still runs. If it doesn't fit, or its
   recipe can't be used, nothing is stopped. If something fails after the stop all the same, the box's
   files stay for 15 minutes after it: the same command goes on from there, with or without `--stop`, and
@@ -261,7 +261,9 @@ propel box start --from network
   same name (of a Fabric mod: the same id), and finds its data. One from Modrinth doesn't: its name is
   only known later.
 - **The first start** from it, and the first one with a new jar, builds a snapshot, as with every other
-  server; those after it are as quick as ever.
+  server; those after it are as quick as ever. A server saved with an older Propel Box may
+  have the server's own `help.yml` in its recipe, and is built as a whole after every change of a plugin:
+  start a box from it and save that.
 - **It stays** until you remove it with `propel box prune network`, which asks (`-y`: don't).
   Nothing else removes it, not even `propel box prune --all`. A second `snapshot` of the same name asks,
   too, and puts the new one in place of the old once it is complete and its recipe was checked.

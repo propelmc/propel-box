@@ -137,6 +137,7 @@ fn what_changed_is_named() {
 #[test]
 fn the_recipe_is_the_boxs_with_its_files() {
     let files = Files {
+        own: Vec::new(),
         jars: vec!["plugins"],
         others: vec!["ops.json".into()],
     };
@@ -1227,17 +1228,50 @@ mod shell {
             write(server.join(f), "");
         }
         assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
-        assert!(!recipe().contains("\"help.yml") && !recipe().contains("\"permissions.yml"));
-        assert!(recipe().contains("\"plugins/Shop/help.yml") && recipe().contains("\"commands.yml"));
+        let has = |f: &str| recipe().contains(&format!("\ndest = \"{f}\""));
+        assert!(!has("help.yml") && !has("permissions.yml"));
+        assert!(has("plugins/Shop/help.yml") && has("commands.yml"));
         assert!(
             store(&t).dir("lab").join("server/help.yml").exists(),
             "still there to look at"
         );
+        // Who changes one there finds how to add it. That is only a comment, which makes no other snapshot.
+        let sent = || {
+            assert_eq!(t.run(&["start", "--from", "lab"]).0, 0);
+            t.engine.seen_of("POST /v1/snapshots").pop().unwrap().body
+        };
+        let own = sent();
+        let as_written = recipe();
+        let (used, how) = as_written
+            .split_once("\n# The server writes help.yml itself")
+            .unwrap();
+        assert!(
+            how.contains("# The server writes permissions.yml itself"),
+            "{how}"
+        );
+        std::fs::write(store(&t).recipe("lab"), used).unwrap();
+        assert_eq!(sent()["name"], own["name"]);
+        assert!(!own.to_string().contains("\"help.yml"), "{own}");
+        let added = as_written
+            .replace("# [[", "[[")
+            .replace("# dest", "dest")
+            .replace("# src", "src");
+        std::fs::write(store(&t).recipe("lab"), added).unwrap();
+        write(
+            store(&t).dir("lab").join("server/help.yml"),
+            "ignore-plugins: [All]\n",
+        );
+        let changed = sent();
+        assert_ne!(changed["name"], own["name"]);
+        for f in ["help.yml", "permissions.yml"] {
+            assert!(changed.to_string().contains(&format!("\"{f}")), "{f}: {changed}");
+        }
         // Whatever somebody has put there goes along, and the line says what that costs.
         write(server.join("help.yml"), "# my notes\n");
         write(server.join("permissions.yml"), "\n");
         assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 0);
-        assert!(recipe().contains("dest = \"help.yml") && recipe().contains("dest = \"permissions.yml"));
+        assert!(has("help.yml") && has("permissions.yml"));
+        assert!(!recipe().contains("# [[files]]"), "nothing to say");
         let why = "the server reads help.yml once, as its plugins run";
         t.engine
             .set_layering(json!({"used": false, "reason": "server_files", "detail": why}));
