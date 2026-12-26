@@ -276,7 +276,11 @@ fn others(cache: &Cache, others: &[&Instance]) -> Vec<String> {
     };
     let names: Vec<&str> = rest.iter().map(|i| i.handle()).collect();
     [
-        line(&dev, "'propel dev'", ". Ctrl-C in the session's terminal ends it"),
+        line(
+            &dev,
+            "'propel dev'",
+            ". 'propel dev stop' in the project's folder ends it",
+        ),
         line(
             &rest,
             "other tools",
@@ -1035,7 +1039,7 @@ mod tests {
         assert_eq!(out, "");
         assert!(
             err.contains(
-                "Also running: 1 server of 'propel dev' (1.5 GiB). Ctrl-C in the session's terminal ends it"
+                "Also running: 1 server of 'propel dev' (1.5 GiB). 'propel dev stop' in the project's folder ends it"
             ),
             "{err}"
         );

@@ -137,6 +137,7 @@ fn what_changed_is_named() {
 #[test]
 fn the_recipe_is_the_boxs_with_its_files() {
     let files = Files {
+        own: Vec::new(),
         jars: vec!["plugins"],
         others: vec!["ops.json".into()],
     };
@@ -1214,16 +1215,77 @@ mod shell {
     }
 
     #[test]
+    fn what_a_new_server_writes_the_same_is_not_in_the_recipe() {
+        let t = with_box();
+        let server = t.engine.server_dir("i-1");
+        let recipe = || std::fs::read_to_string(store(&t).recipe("lab")).unwrap();
+        for f in [
+            "help.yml",
+            "permissions.yml",
+            "plugins/Shop/help.yml",
+            "commands.yml",
+        ] {
+            write(server.join(f), "");
+        }
+        assert_eq!(t.run(&["snapshot", "lab"]).0, 0);
+        let has = |f: &str| recipe().contains(&format!("\ndest = \"{f}\""));
+        assert!(!has("help.yml") && !has("permissions.yml"));
+        assert!(has("plugins/Shop/help.yml") && has("commands.yml"));
+        assert!(
+            store(&t).dir("lab").join("server/help.yml").exists(),
+            "still there to look at"
+        );
+        // Who changes one there finds how to add it. That is only a comment, which makes no other snapshot.
+        let sent = || {
+            assert_eq!(t.run(&["start", "--from", "lab"]).0, 0);
+            t.engine.seen_of("POST /v1/snapshots").pop().unwrap().body
+        };
+        let own = sent();
+        let as_written = recipe();
+        let (used, how) = as_written
+            .split_once("\n# The server writes help.yml itself")
+            .unwrap();
+        assert!(
+            how.contains("# The server writes permissions.yml itself"),
+            "{how}"
+        );
+        std::fs::write(store(&t).recipe("lab"), used).unwrap();
+        assert_eq!(sent()["name"], own["name"]);
+        assert!(!own.to_string().contains("\"help.yml"), "{own}");
+        let added = as_written
+            .replace("# [[", "[[")
+            .replace("# dest", "dest")
+            .replace("# src", "src");
+        std::fs::write(store(&t).recipe("lab"), added).unwrap();
+        write(
+            store(&t).dir("lab").join("server/help.yml"),
+            "ignore-plugins: [All]\n",
+        );
+        let changed = sent();
+        assert_ne!(changed["name"], own["name"]);
+        for f in ["help.yml", "permissions.yml"] {
+            assert!(changed.to_string().contains(&format!("\"{f}")), "{f}: {changed}");
+        }
+        // Whatever somebody has put there goes along, and the line says what that costs.
+        write(server.join("help.yml"), "# my notes\n");
+        write(server.join("permissions.yml"), "\n");
+        assert_eq!(t.run(&["snapshot", "lab", "-y"]).0, 0);
+        assert!(has("help.yml") && has("permissions.yml"));
+        assert!(!recipe().contains("# [[files]]"), "nothing to say");
+        let why = "the server reads help.yml once, as its plugins run";
+        t.engine
+            .set_layering(json!({"used": false, "reason": "server_files", "detail": why}));
+        let (code, _, err) = t.run(&["start", "--from", "lab"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains(&format!("Built as a whole: {why}")), "{err}");
+    }
+
+    #[test]
     fn a_new_server_starts_from_it() {
         let t = with_box();
         assert_eq!(t.run(&["snapshot", "lab", "--name", "net"]).0, 0);
-        // It has the server's own `help.yml`, for which it is always built whole. Nobody can help that.
-        let why = "the server reads help.yml once";
-        t.engine
-            .set_layering(json!({"used": false, "reason": "server_files", "detail": why}));
         let (code, out, err) = t.run(&["start", "--from", "net", "--json"]);
         assert_eq!(code, 0, "{err}");
-        assert!(!err.contains(why), "{err}");
         assert!(
             err.contains("From") && err.contains("net (saved ") && err.contains(" ago from lab"),
             "{err}"

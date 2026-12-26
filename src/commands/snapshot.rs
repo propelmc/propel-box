@@ -51,7 +51,7 @@ use crate::error::{Error, Result, code, exit};
 use crate::recipe::{self, Layers, MAX_FILES, RECIPE, SERVER_JAR};
 use crate::saved::{self, LEFT_OUT, Over, SERVER, Saved, Store};
 use crate::tree::{self, Sum};
-use crate::units;
+use crate::{inputs, units};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -553,10 +553,17 @@ fn copy(guest: &Guest<'_>, of: &Of<'_>, dir: &Path, how: How, left: &mut Left) -
     let t = recipe(base, of.name, has_level.then_some(level), &files);
     let text = toml::to_string(&t).map_err(|e| Error::internal(format!("write the recipe: {e}")))?;
     let file = dir.join(RECIPE);
-    let text = format!(
+    let mut text = format!(
         "# {}, saved from the box {} by 'propel box snapshot'\n{text}",
         of.name, guest.name
     );
+    // At the end, where it holds without the #, too.
+    for f in &files.own {
+        text.push_str(&format!(
+            "\n# The server writes {f} itself, so {SERVER}/{f} isn't used. If you change it, take away these #:\n\
+             # [[files]]\n# dest = \"{f}\"\n# src = \"{SERVER}/{f}\"\n"
+        ));
+    }
     std::fs::write(&file, text).map_err(|e| Error::io(file.display(), &e))?;
     guest.spinner.substatus("checking its recipe");
     let layers = Layers {
@@ -1004,6 +1011,8 @@ fn recipe(mut base: Table, name: &str, level: Option<&str>, files: &Files) -> Ta
 struct Files {
     /// Which of `plugins` and `mods` have jars right in them.
     jars: Vec<&'static str>,
+    /// What a new server writes itself ([`written_again`]).
+    own: Vec<String>,
     /// All others, `/`-separated.
     others: Vec<String>,
 }
@@ -1032,6 +1041,10 @@ fn beside(dir: &Path, level: &str, left: &mut Vec<String>) -> Result<Files> {
         {
             left.push(format!("{rel:?} (a recipe can't name it)"));
             aside(dir, &rel)?;
+            continue;
+        }
+        if written_again(dir, &rel)? {
+            out.own.push(dest);
             continue;
         }
         let jars = ["plugins", "mods"].into_iter().find(|k| {
@@ -1067,6 +1080,29 @@ fn beside(dir: &Path, level: &str, left: &mut Vec<String>) -> Result<Files> {
     out.others = rest.iter().map(|r| tree::slashed(r)).collect();
     Ok(out)
 }
+
+/// Whether `rel` in `dir`'s server is one that only a server wrote: the recipe leaves it out, as a new server
+/// writes its own at the start. With one of these in it a changed plugin can't be loaded alone, as the
+/// server reads them only once. Byte for byte, so what somebody has put there always goes along, be it a
+/// comment. Whichever version wrote it: none of them has a setting in it, and the version may be another now.
+fn written_again(dir: &Path, rel: &Path) -> Result<bool> {
+    let known: &[&str] = match rel.to_str() {
+        Some("permissions.yml") => &[EMPTY],
+        Some("help.yml") => &HELP,
+        _ => return Ok(false),
+    };
+    let (sha256, _) = inputs::sha256_file(&dir.join(SERVER).join(rel))?;
+    Ok(known.contains(&sha256.as_str()))
+}
+
+const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// What the newest builds of Paper and Purpur 1.20.1 to 1.21.4, 1.21.5 to 1.21.8, and 1.21.10 and 1.21.11
+/// write. Paper 26.3 writes neither file. One that isn't here is only slower to build with.
+const HELP: [&str; 3] = [
+    EMPTY,
+    "8a2ea7057ed40d0c6fb42c62c1d0bfdaa28fc07abb22be70e25f146f72ed2f55",
+    "cbf20f5a7b16475ad3c584c98937015d1e71d9d4a8a7f1c3bb96a26a39087a5d",
+];
 
 /// Moves `rel` from `dir`'s server to what is left out of the recipe.
 fn aside(dir: &Path, rel: &Path) -> Result<()> {

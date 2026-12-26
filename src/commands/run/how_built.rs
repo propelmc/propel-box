@@ -4,8 +4,8 @@
 //! Where only some plugins changed, the runtime loads those into a snapshot of the rest, and else it starts
 //! the server with all of them. The first two builds are always of the second kind. So the first says
 //! nothing, unless the recipe itself rules the other kind out, and the second, the first with a change, that
-//! later ones can be faster. After that a line says why it was so again, unless nothing can be done about it (another server than Paper or Purpur, gVisor, a
-//! saved one) or it was asked for (`--no-layers`, `--bake`).
+//! later ones can be faster. After that a line says why it was so again, unless nothing can be done about it
+//! (another server than Paper or Purpur, gVisor) or it was asked for (`--no-layers`, `--bake`).
 //!
 //! **The words** are those of the module contract: a "base" and a "layer" are the runtime's own, so a
 //! `detail` with a base in it begins in other words here, and has its own only with `-v`. What it says after
@@ -37,8 +37,8 @@ fn and(names: &[impl AsRef<str>]) -> String {
     }
 }
 
-/// How it was built, if that is worth a line. `expected`: reasons that this run has for a whole build anyway.
-pub fn line(layering: &Value, expected: &[&str]) -> Option<String> {
+/// How it was built, if that is worth a line. `expected`: a reason that this run has for a whole build anyway.
+pub fn line(layering: &Value, expected: Option<&str>) -> Option<String> {
     if layering["used"] == true {
         let late = list(layering, "late");
         return Some(if late.is_empty() {
@@ -52,7 +52,7 @@ pub fn line(layering: &Value, expected: &[&str]) -> Option<String> {
     let detail = text(layering, "detail").lines().next().unwrap_or_default();
     let why = match text(layering, "reason") {
         "" | "first_build" | "server_type" | "backend" | "disabled" => return None,
-        reason if expected.contains(&reason) => return None,
+        reason if expected == Some(reason) => return None,
         // Only the sentence says whose change. With any other one, nothing is made. Nor is it always with this
         // one: the runtime waits until no build has run for two seconds, and for room beside the servers.
         "no_base" => {
@@ -93,23 +93,23 @@ mod tests {
     use serde_json::json;
 
     fn whole(reason: &str, detail: &str) -> Option<String> {
-        line(&json!({"used": false, "reason": reason, "detail": detail}), &[])
+        line(&json!({"used": false, "reason": reason, "detail": detail}), None)
     }
 
     #[test]
     fn only_what_changed() {
         let one = json!({"used": true, "base": "snp_1", "late": ["Shop", "ShopAddon"]});
         assert_eq!(
-            line(&one, &[]).unwrap(),
+            line(&one, None).unwrap(),
             "Only Shop and ShopAddon were loaded anew, into a snapshot of the rest"
         );
         let one = json!({"used": true, "late": ["Shop"]});
         assert_eq!(
-            line(&one, &[]).unwrap(),
+            line(&one, None).unwrap(),
             "Only Shop was loaded anew, into a snapshot of the rest"
         );
         assert_eq!(and(&["A", "B", "C"]), "A, B and C");
-        let none = line(&json!({"used": true, "base": "snp_1"}), &[]).unwrap();
+        let none = line(&json!({"used": true, "base": "snp_1"}), None).unwrap();
         assert_eq!(none, "Built from a snapshot that had all of its plugins");
     }
 
@@ -128,7 +128,7 @@ mod tests {
             whole("no_base", "no base has the plugins that this server has now"),
             None
         );
-        assert_eq!(line(&json!({"used": false}), &[]), None);
+        assert_eq!(line(&json!({"used": false}), None), None);
         // The runtime's sentence, also of a reason that a newer one has.
         for known in ["needs_start", "something_new"] {
             assert_eq!(
@@ -137,7 +137,7 @@ mod tests {
             );
         }
         let bare = json!({"used": false, "reason": "something_new"});
-        assert_eq!(line(&bare, &[]).unwrap(), "Built as a whole: something_new");
+        assert_eq!(line(&bare, None).unwrap(), "Built as a whole: something_new");
         // Not with a word of its own, but with what helps. These are the runtime's own sentences.
         for (reason, detail, said) in [
             (
@@ -179,8 +179,8 @@ mod tests {
             );
         }
         let bakes = json!({"used": false, "reason": "needs_bake", "detail": "snapshot.bake asks for it"});
-        assert!(line(&bakes, &[]).is_some());
-        assert_eq!(line(&bakes, &["needs_bake"]), None);
+        assert!(line(&bakes, None).is_some());
+        assert_eq!(line(&bakes, Some("needs_bake")), None);
     }
 
     #[test]
