@@ -178,9 +178,8 @@ fn report(out: &Out<'_>, e: &Error) -> u8 {
         e.detail.iter().chain(&e.hint).for_each(|l| ui.detail(l));
     } else {
         let mut said = e.clone();
-        if out.verbose == 0 {
-            said.detail = engine::servers_lines(said.detail);
-        }
+        let log = engine::log_under(&e.details, out.verbose > 0);
+        said.detail.splice(..0, log);
         ui::print_error(&out.ctx.stderr, out.ctx.style(), out.json, &said);
     }
     e.exit_code()

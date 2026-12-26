@@ -410,6 +410,16 @@ pub struct Instance {
     pub created_at: Option<String>,
     pub log_offset: Option<u64>,
     pub error: Option<ErrorObject>,
+    /// Of a reset's answer: the players who couldn't stay.
+    pub cut_off: Option<CutOff>,
+}
+
+/// Players whose connection a reset ended, as nothing could move them to the new server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CutOff {
+    pub players: u32,
+    pub why: String,
 }
 
 impl Instance {

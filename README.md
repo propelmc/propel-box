@@ -304,7 +304,9 @@ propel box start --from network
   [recipe](https://github.com/propelmc/engine/blob/main/docs/recipe.md#the-warmup-join) says that this is fine.
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`: a console command. Prints its answer, or with
   `--expect` the line that matched (exit 10 if none does).
-- `propel box reset BOX`, `propel box stop BOX | --all`.
+- `propel box reset BOX`: back to its snapshot. Its players stay connected where they can be moved (Minecraft 1.20.5
+  or newer, and no proxy). Else a line says how many were cut off, and why (`cut_off` in `--json`).
+- `propel box stop BOX | --all`.
 - `propel box cp SRC DEST`: see [Copying files](#copying-files).
 - `propel box logs BOX [-f] [--tail N] [--boot] [--json]`: the log since the restore (`--boot`:
   since the server's first boot); `--json` prints `{box, lines, next}` once.

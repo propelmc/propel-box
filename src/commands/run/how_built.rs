@@ -10,10 +10,9 @@
 //! **What comes next** ([`next`]) is a line of its own, by the runtime's `next_late` alone: that goes with any
 //! reason, and with a build that loaded some. A runtime that doesn't have the field yet says nothing of it.
 //!
-//! **The words** are those of the module contract: a "base" and a "layer" are the runtime's own, so a
-//! `detail` with a base in it begins in other words here, and has its own only with `-v`. What it says after
-//! that, such as to give the server more memory, stays. Any other one is the line, also for a reason that
-//! isn't known here. An option of the runtime's own command is said as the one here that does the same.
+//! **The words:** the runtime's `detail` and `problems` are written for people, so they are shown as they are,
+//! also for a reason that isn't known here. What Propel Box has its own option for, it says beside them, by a
+//! field of its own: more memory (`lacked_memory`) and a build that waits for a plugin's work ([`unwaited`]).
 //!
 //! **Without a player's visit** ([`unjoined`]): a player logs in to each server before its snapshot, so that the
 //! first one after it doesn't wait. Where none can, the runtime builds without that. This is a warning, as a
@@ -66,15 +65,10 @@ pub fn line(layering: &Value, expected: Option<&str>) -> Option<String> {
         // The second build of a server has `no_base`. What there is to say of it, [`next`] does.
         "" | "first_build" | "no_base" | "server_type" | "backend" | "disabled" => return None,
         reason if expected == Some(reason) => return None,
-        "base_not_made" | "no_room" => "there is no snapshot without the plugins that changed",
-        "base_failed" => "the snapshot without the plugins that changed couldn't be used",
-        "snapshot_failed" => "no snapshot could be made of a server that got plugins while it ran",
         reason if detail.is_empty() => reason,
-        _ => return Some(format!("Built as a whole: {detail}")),
+        _ => detail,
     };
-    // The base comes before the first colon.
-    let more = detail.split_once(": ").map(|(_, more)| format!(": {more}"));
-    Some(format!("Built as a whole: {why}{}", more.unwrap_or_default()))
+    Some(format!("Built as a whole: {why}"))
 }
 
 /// What the runtime makes once this build is over, for the next ones. They can be faster, not will: it takes
@@ -111,15 +105,18 @@ pub fn unjoined(warmup_join: &Value) -> Option<(String, String)> {
 /// What may be otherwise than after a start with all plugins. All of it with `verbose`, else the first.
 pub fn differs(layering: &Value, verbose: bool) -> Vec<String> {
     let mut all = list(layering, "problems");
-    // Of a plugin whose work wasn't waited for: a `--no-cache` build is a forced one.
-    all.iter_mut()
-        .for_each(|p| *p = p.replace("`build --force`", "--no-cache"));
     if !verbose && all.len() > 1 {
         let more = all.len() - 1;
         all.truncate(1);
         all[0].push_str(&format!(" (and {more} more: -v)"));
     }
     all
+}
+
+/// How to have the build wait for the plugins whose work it didn't wait for: a `--no-cache` one is forced.
+pub fn unwaited(layering: &Value) -> Option<String> {
+    let who = list(layering, "unwaited");
+    (!who.is_empty()).then(|| format!("With --no-cache the build waits for {}", and(&who)))
 }
 
 #[cfg(test)]
@@ -156,7 +153,7 @@ mod tests {
         }
         assert_eq!(line(&json!({"used": false}), None), None);
         // The runtime's sentence, also of a reason that a newer one has.
-        for known in ["needs_start", "something_new"] {
+        for known in ["needs_start", "base_failed", "something_new"] {
             assert_eq!(
                 whole(known, "Perms: it has load: STARTUP\nand more").unwrap(),
                 "Built as a whole: Perms: it has load: STARTUP"
@@ -164,46 +161,6 @@ mod tests {
         }
         let bare = json!({"used": false, "reason": "something_new"});
         assert_eq!(line(&bare, None).unwrap(), "Built as a whole: something_new");
-        // Not with a word of its own, but with what helps. These are the runtime's own sentences.
-        for (reason, detail, said) in [
-            (
-                "base_not_made",
-                "there is no base without Shop: the server ran out of memory: it has 1024 MiB; set a larger memory_mib",
-                "there is no snapshot without the plugins that changed: the server ran out of memory: it has 1024 \
-                 MiB; set a larger memory_mib",
-            ),
-            (
-                "no_room",
-                "there is no base without Shop yet, and no room for one: the disk is nearly full",
-                "there is no snapshot without the plugins that changed: the disk is nearly full",
-            ),
-            (
-                "no_room",
-                "base snp_1 can't be used: it was removed meanwhile",
-                "there is no snapshot without the plugins that changed: it was removed meanwhile",
-            ),
-            (
-                "base_failed",
-                "base snp_1 can't be used: Bank doesn't run in it any more",
-                "the snapshot without the plugins that changed couldn't be used: Bank doesn't run in it any more",
-            ),
-            (
-                "snapshot_failed",
-                "no snapshot could be made of base snp_1: its garbage collection took longer than 10 s",
-                "no snapshot could be made of a server that got plugins while it ran: its garbage collection took \
-                 longer than 10 s",
-            ),
-            (
-                "base_failed",
-                "",
-                "the snapshot without the plugins that changed couldn't be used",
-            ),
-        ] {
-            assert_eq!(
-                whole(reason, detail).unwrap(),
-                format!("Built as a whole: {said}")
-            );
-        }
         let bakes = json!({"used": false, "reason": "needs_bake", "detail": "snapshot.bake asks for it"});
         assert!(line(&bakes, None).is_some());
         assert_eq!(line(&bakes, Some("needs_bake")), None);
@@ -226,7 +183,8 @@ mod tests {
             assert_eq!(line(&l, None), before);
         }
         // Of an older runtime, whose sentence has names, and where none is made.
-        let old = json!({"used": false, "reason": "no_base", "detail": "there is no base without Shop yet"});
+        let old =
+            json!({"used": false, "reason": "no_base", "detail": "there is no snapshot without Shop yet"});
         assert_eq!((line(&old, None), next(&old)), (None, None));
         assert_eq!(next(&json!({"used": true, "next_late": []})), None);
     }
@@ -271,15 +229,11 @@ mod tests {
         assert_eq!(differs(&l, false), ["one (and 2 more: -v)"]);
         assert_eq!(differs(&l, true), ["one", "two", "three"]);
         assert!(differs(&json!({"used": true}), false).is_empty());
-        // The runtime's own sentence, but with the option that Propel Box has for it.
-        let work = json!({"problems": ["Shop had work running when the snapshot was made. Nobody waited for Shop, \
-                                        whose work had no end the last time: `build --force` does"]});
+        // Whose work nobody waited for, by the field alone.
+        assert_eq!(unwaited(&json!({"problems": ["Nobody waited for Shop"]})), None);
         assert_eq!(
-            differs(&work, false),
-            [
-                "Shop had work running when the snapshot was made. Nobody waited for Shop, whose work had no end the \
-              last time: --no-cache does"
-            ]
+            unwaited(&json!({"unwaited": ["Shop", "Bank"]})).unwrap(),
+            "With --no-cache the build waits for Shop and Bank"
         );
     }
 }

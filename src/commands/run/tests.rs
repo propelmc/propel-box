@@ -1167,6 +1167,18 @@ fn a_log_has_the_runtimes_own_words_only_with_v() {
     assert!(err.contains("boot: booting the snapshot VM"), "{err}");
 }
 
+/// An error's `details` with the log `tail`, as the runtime makes them: the server's lines are in it, and once
+/// more on their own.
+fn log_details(tail: &[impl AsRef<str>]) -> Value {
+    let tail: Vec<&str> = tail.iter().map(AsRef::as_ref).collect();
+    let servers: Vec<_> = tail.iter().filter_map(|l| l.strip_prefix("paper: ")).collect();
+    let mut details = json!({ "log_tail": tail });
+    if !servers.is_empty() {
+        details["server_log"] = json!(servers);
+    }
+    details
+}
+
 /// A server that ends while it starts: its last words, and the VM's only if there are no others.
 #[test]
 fn the_vms_lines_of_a_failed_boot_are_for_v() {
@@ -1174,7 +1186,7 @@ fn the_vms_lines_of_a_failed_boot_are_for_v() {
     let fail = |tail: &[&str]| {
         Reply::stream(&[&json!({"event": "error", "error": {"code": "boot_failed",
             "message": "the server ran out of memory", "retryable": false,
-            "details": {"log_tail": tail}}})
+            "details": log_details(tail)}})
         .to_string()])
     };
     let vm = [
@@ -1221,7 +1233,8 @@ fn too_little_memory_is_a_matter_of_mem_without_a_recipe() {
     let t = TestEnv::new();
     let said = "set a larger `memory_mib` under [vm] in propel.toml";
     let failed = json!({"event": "error", "error": {"code": "boot_failed", "retryable": false,
-        "message": format!("boot failed: the server ran out of memory: it has 512 MiB; {said}")}});
+        "message": format!("boot failed: the server ran out of memory: it has 512 MiB; {said}"),
+        "details": {"lacked_memory": true}}});
     t.engine
         .script("POST /v1/snapshots", Reply::stream(&[&failed.to_string()]));
     let recipe = t.path("propel.toml");
@@ -1236,8 +1249,9 @@ fn too_little_memory_is_a_matter_of_mem_without_a_recipe() {
     assert!(with(&plain).ends_with(&format!("{said}\n  {more}\n\n")));
     assert!(with(&["--recipe", &recipe, "--mem", "512M"]).contains(than));
     assert!(!with(&["--recipe", &recipe]).contains("--mem"), "it is theirs");
+    // Whatever its words are.
     let failed =
-        json!({"event": "error", "error": {"code": "boot_failed", "retryable": false, "message": "no"}});
+        json!({"event": "error", "error": {"code": "boot_failed", "retryable": false, "message": said}});
     t.engine
         .script("POST /v1/snapshots", Reply::stream(&[&failed.to_string()]));
     assert!(!with(&plain).contains("--mem"), "another reason");
@@ -1246,7 +1260,8 @@ fn too_little_memory_is_a_matter_of_mem_without_a_recipe() {
     let t = TestEnv::new();
     let short = json!({"event": "progress", "phase": "prep", "msg": format!("short of memory: only 9 of its 512 MiB are left; {said}")});
     let result = json!({"event": "result", "snapshot": {"id": "snp_0000000000000001", "eligible": true,
-        "layering": {"used": false, "reason": "base_not_made", "detail": format!("there is no base without Shop: no memory; {said}")}}});
+        "layering": {"used": false, "reason": "base_not_made", "lacked_memory": true,
+            "detail": format!("there is no snapshot without Shop: no memory; {said}")}}});
     t.engine.add_snapshot("snp_0000000000000001", "box-x");
     t.engine.script(
         "POST /v1/snapshots",
@@ -1257,7 +1272,9 @@ fn too_little_memory_is_a_matter_of_mem_without_a_recipe() {
         format!("  ⚠  The server is short of memory: only 9 of its 512 MiB are left; {said}\n  {than}\n");
     assert!(err.contains(&warning), "{err}");
     assert!(
-        err.contains(&format!("changed: no memory; {said}\n  {than}\n")),
+        err.contains(&format!(
+            "Built as a whole: there is no snapshot without Shop: no memory; {said}\n  {than}\n"
+        )),
         "{err}"
     );
 }
@@ -1458,7 +1475,7 @@ fn a_build_stops_at_a_plugin_failure_unless_it_is_wanted() {
     tail.extend((0..40).map(|i| format!("paper: [12:00:01 INFO]: line {i}")));
     let fail = |tail: &[String]| {
         Reply::stream(&[&json!({"event": "error", "error": {"code": "boot_failed",
-            "message": "the server logged: …", "retryable": false, "details": {"log_tail": tail}}})
+            "message": "the server logged: …", "retryable": false, "details": log_details(tail)}})
         .to_string()])
     };
     t.engine.script("POST /v1/snapshots", fail(&tail));
@@ -2175,25 +2192,22 @@ fn how_a_new_snapshot_got_its_plugins() {
         layered
     );
 
-    // The runtime's own words only with -v, and a sentence once.
-    let why = "base snp_01 can't be used: gone";
-    t.engine
-        .set_layering(json!({"used": false, "reason": "base_failed", "detail": why}));
     let fresh = |more: &[&str]| {
         t.run(&[&args(&["--exec", "list", "--no-cache"])[..], more].concat())
             .2
     };
-    let err = fresh(&[]);
-    assert!(
-        err.contains("Built as a whole: the snapshot") && !err.contains(why),
-        "{err}"
-    );
-    assert!(fresh(&["-v"]).contains(why));
+    let working =
+        json!({"used": true, "late": ["Shop"], "problems": ["Nobody waited for Shop"], "unwaited": ["Shop"]});
+    t.engine.set_layering(working);
+    let wait = "(--no-layers): Nobody waited for Shop\n  With --no-cache the build waits for Shop\n";
+    assert!(fresh(&[]).contains(wait));
+    // More than its first line only with -v, and a sentence once.
     t.engine.set_layering(
         json!({"used": false, "reason": "needs_start", "detail": "Shop: it starts early\nin 2 ways"}),
     );
     let err = fresh(&["-v"]);
     assert_eq!(err.matches("Shop: it starts early").count(), 1, "{err}");
+    assert!(!err.contains("--mem"), "nothing lacked memory: {err}");
     assert!(err.contains("in 2 ways") && !fresh(&[]).contains("in 2 ways"));
     t.engine
         .set_layering(json!({"used": false, "reason": "needs_bake", "detail": "asks for a start"}));
