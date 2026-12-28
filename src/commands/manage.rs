@@ -2,7 +2,7 @@
 //! Propel Box didn't start ([`super::find_box`]).
 //!
 //! - `exec <box> "<cmd>" [--expect RE] [--timeout DUR]`: one console line; its answer on stdout, with
-//!   `--expect` the line that matched (exit 10 when none did).
+//!   `--expect` the line that matched (exit 10 when none did, 12 when the command threw).
 //! - `reset <box>`: back to its snapshot (`POST …/reset`): a fresh server under the same name. The runtime
 //!   moves its players along where it can; how many it couldn't, and why, is a line, and `cut_off` in `--json`.
 //! - `logs <box> [--follow] [--tail N] [--boot]`: the log since the box was restored (`--boot`:
@@ -229,6 +229,77 @@ mod tests {
         assert_eq!(t.run(&["exec", "other", "list"]).0, 14);
         assert_eq!(t.run(&["exec", "b1", "list", "--expect", "("]).0, 14);
         assert_eq!(t.run(&["exec", "b1", "list", "--timeout", "x"]).0, 14);
+    }
+
+    const THROWN: &[&str] = &[
+        "[12:00:01 INFO]: loading",
+        "\x1b[31m[12:00:01 ERROR]: Command exception: /shop load",
+        "java.lang.IllegalStateException: no shop",
+        "\tat shop.Shop.load(Shop.java:18) ~[Shop.jar:?]",
+        "\tat java.base/java.lang.Thread.run(Thread.java:1474) ~[?:?]\x1b[0m",
+    ];
+
+    #[test]
+    fn a_command_that_threw_fails_with_its_answer_printed() {
+        let t = TestEnv::new();
+        with_box(&t);
+        t.engine.on_exec("shop load", THROWN);
+        let said = "\"shop load\" threw java.lang.IllegalStateException: no shop";
+        let (code, out, err) = t.run(&["exec", "b1", "shop load"]);
+        assert_eq!(code, 12);
+        assert_eq!(out.lines().count(), 5, "all of it: {out}");
+        assert!(err.contains(said), "{err}");
+        assert!(!err.contains("Shop.java:18"), "that was printed: {err}");
+
+        let (code, out, err) = t.run(&["exec", "b1", "shop load", "--json"]);
+        assert_eq!((code, out.as_str()), (12, ""));
+        let v: serde_json::Value = serde_json::from_str(err.lines().last().unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "command_failed");
+        assert_eq!(v["error"]["message"], said);
+        assert_eq!(v["error"]["retryable"], false);
+        let details = &v["error"]["details"];
+        assert_eq!(details["exception"], "java.lang.IllegalStateException: no shop");
+        assert_eq!(details["line"], "shop load");
+        assert_eq!(details["lines"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn an_expected_line_counts_only_before_the_exception() {
+        let t = TestEnv::new();
+        with_box(&t);
+        t.engine.on_exec("shop load", THROWN);
+        let run = |expect: &str| t.run(&["exec", "b1", "shop load", "--expect", expect]);
+        assert_eq!(run("loading").0, 0);
+        // In what the server says of the exception, in its message, among its frames, and nowhere.
+        for expect in ["exception: /shop", "ERROR", "no shop$", "Shop", "Thread", "sold"] {
+            let (code, out, err) = run(expect);
+            assert_eq!((code, out.as_str()), (12, ""), "{expect}: {err}");
+            assert!(
+                err.contains("threw java.lang.IllegalStateException: no shop"),
+                "{err}"
+            );
+            assert!(err.contains("Shop.java:18"), "where it was: {err}");
+            assert!(!err.contains("Thread.java"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_expected_warning_without_an_exception_is_what_was_asked_for() {
+        let t = TestEnv::new();
+        with_box(&t);
+        let next = "[12:00:01 ERROR]: Command exception: /shop load\n\tat shop.Shop.load(Shop.java:18)";
+        t.engine
+            .on_exec("shop load", &["[12:00:01 WARN]: 2 shops are empty", next]);
+        t.engine
+            .on_exec("shop list", &["[12:00:01 WARN]: 2 shops are empty"]);
+        for line in ["shop load", "shop list"] {
+            let (code, out, err) = t.run(&["exec", "b1", line, "--expect", "are empty"]);
+            assert_eq!(
+                (code, out.as_str()),
+                (0, "[12:00:01 WARN]: 2 shops are empty\n"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

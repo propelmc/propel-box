@@ -66,7 +66,8 @@
 //! ([`crate::saved::Store::keep_recipe`]).
 //!
 //! **Work:** each `--exec` in order (`POST …/exec`; its answer goes to stdout, with `--expect` the
-//! line that matched; with a `COMMAND`, whose stdout may be read by a program, only the latter), then
+//! line that matched; with a `COMMAND`, whose stdout may be read by a program, only the latter; one
+//! that threw ends the run, [`logscan::thrown`]), then
 //! the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
 //! for each extra port, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE`
 //! (unset on a Unix socket) set, whose exit code becomes ours. With neither, the server's log is
@@ -119,6 +120,9 @@ mod how_built;
 
 /// Log lines shown under a failure.
 const TAIL: usize = 15;
+/// How long the rest of a log entry may take to get here, and how often that is looked at.
+const REST_WAIT: Duration = Duration::from_millis(500);
+const REST_POLL: Duration = Duration::from_millis(50);
 
 /// What to start, from the command line.
 #[derive(Debug, Clone)]
@@ -1223,6 +1227,10 @@ fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) ->
 /// Runs one console line; its answer goes to stdout, with an `expect` the line that matched. The step
 /// as `--json` shows it. `shared`: a `-- <COMMAND>` writes to stdout too, so an answer that nobody
 /// checks goes to stderr.
+///
+/// A line that threw is an error, `command_failed`. Its answer is printed all the same, as nothing else
+/// says how far it got; with an `expect`, only the exception and where it was. An `expect` that matched
+/// before the exception was logged counts; one that matched in what is logged of it, or after it, doesn't.
 pub fn exec_step(
     out: &Out<'_>,
     client: &Client<'_>,
@@ -1247,6 +1255,9 @@ pub fn exec_step(
             .as_array()
             .map(|a| a.iter().filter_map(|l| l.as_str()).map(strip_ansi).collect())
             .unwrap_or_default();
+        if let Some(thrown) = logscan::thrown(&lines, &step.line) {
+            return command_failed(step, &thrown, &lines, false);
+        }
         let mut x = Error::new(
             code::EXPECT_NOT_MATCHED,
             format!(
@@ -1264,6 +1275,15 @@ pub fn exec_step(
     let matched = (r.matched && step.expect.is_some())
         .then(|| lines.last().cloned())
         .flatten();
+    let more = match r.offset_to {
+        Some(from) if matched.is_some() && logscan::may_go_on(&lines) => rest_of_entry(client, id, from),
+        _ => Vec::new(),
+    };
+    let logged = [&lines[..], &more].concat();
+    let thrown = logscan::thrown(&logged, &step.line);
+    if let (Some(_), Some(thrown)) = (&matched, &thrown) {
+        return Err(command_failed(step, thrown, &logged, false));
+    }
     match (&step.expect, &matched) {
         (Some(re), Some(_)) => ui.success(&format!("{} ✓ {re}", step.line), None),
         _ => ui.status(&format!("> {}", step.line)),
@@ -1277,7 +1297,46 @@ pub fn exec_step(
             }
         }
     }
+    if let (None, Some(thrown)) = (&matched, &thrown) {
+        return Err(command_failed(step, thrown, &lines, true));
+    }
     Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
+}
+
+/// What the log has from its offset `from` on that belongs to the entry before it. The server logs it at
+/// once, but it may take a moment to get here.
+fn rest_of_entry(client: &Client<'_>, id: &str, from: u64) -> Vec<String> {
+    let end = Instant::now() + REST_WAIT;
+    let mut before = 0;
+    loop {
+        // A server that is gone by now has said what was asked for.
+        let Ok((text, _)) = client.log_text(id, Some(from)) else {
+            return Vec::new();
+        };
+        let mut rest: Vec<String> = text.lines().map(strip_ansi).collect();
+        if let Some(next) = rest.iter().position(|l| logscan::is_stamped(l)) {
+            rest.truncate(next);
+            return rest;
+        }
+        if (!rest.is_empty() && rest.len() == before) || Instant::now() >= end {
+            return rest;
+        }
+        before = rest.len();
+        std::thread::sleep(REST_POLL);
+    }
+}
+
+/// What a console line that threw is, with all of its answer for `--json`. Unless that is `printed`, the
+/// exception and where in the plugin it was is shown too.
+fn command_failed(step: &Step, thrown: &logscan::Thrown, lines: &[String], printed: bool) -> Error {
+    let exception = &thrown.exception;
+    let mut e = Error::new(code::COMMAND_FAILED, format!("{:?} threw {exception}", step.line)).with_details(
+        json!({ "line": step.line, "expect": step.expect, "exception": exception, "lines": lines }),
+    );
+    if !printed {
+        e.detail = logscan::why(&lines[thrown.at..], &lines[thrown.at]);
+    }
+    e
 }
 
 /// What the port variables of a `-- <COMMAND>` start with; the guest port follows.

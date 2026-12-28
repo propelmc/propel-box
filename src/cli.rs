@@ -62,8 +62,9 @@ minutes (an older runtime, without that grace, leaves them to 'propel box prune'
 
 /// `exec --help`'s note.
 pub const EXEC_NOTE: &str = "\
-The server doesn't say whether a command worked, so one it doesn't know passes too. --expect makes \
-it a check: exit 10 when no line of the answer matches.";
+A command that throws an exception fails with exit 12. Otherwise the server doesn't say whether one \
+worked, so one it doesn't know passes too. --expect makes it a check: exit 10 when no line of the \
+answer matches.";
 
 /// `cp --help`'s notes.
 pub const CP_NOTES: &str = "\
@@ -245,7 +246,7 @@ pub struct ServerArgs {
 pub struct RunArgs {
     #[command(flatten)]
     pub server: ServerArgs,
-    /// A console command to run, in order; only an --expect makes it a check (repeatable)
+    /// A console command to run, in order; one that throws ends the run, and an --expect checks more (repeatable)
     #[arg(long = "exec", value_name = "COMMAND")]
     pub exec: Vec<String>,
     /// A regex the output of the --exec before it must match

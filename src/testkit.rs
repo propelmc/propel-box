@@ -1362,6 +1362,7 @@ fn exec(s: &mut State, id: &str, req: &Value) -> Reply {
             let r = regex::Regex::new(re).expect("test regex");
             // Like the engine: the lines up to the first match.
             if let Some(at) = out.iter().position(|l| r.is_match(&strip_ansi(l))) {
+                let to = from + out[..=at].iter().map(|l| l.len() + 1).sum::<usize>();
                 let out: Vec<String> = out[..=at].iter().map(|l| strip_ansi(l)).collect();
                 Reply::json(
                     200,
