@@ -114,21 +114,22 @@ terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants s
 The server is always removed at the end, also after an error, Ctrl-C or a closed terminal.
 
 **Exit codes:** `0` passed, or you ended the log with Ctrl-C; a `COMMAND`'s own; `10` an `--expect`
-didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable, or a command threw;
-`13` Propel's runtime is unavailable or full; `14` a configuration, argument or EULA problem;
+didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable, or a
+command threw; `13` Propel's runtime is unavailable or full; `14` a configuration, argument or EULA problem;
 `130`/`143` interrupted before the end.
 
 ### A command that throws
 
-If a command throws an exception, `run --exec` and `propel box exec` print its answer as always, name the
-exception behind it, and end with 12:
+If a command throws an exception, `run --exec` and `propel box exec` print its answer, name the exception
+behind it, and end with 12:
 
 ```
   ✗ "shop load" threw java.lang.IllegalStateException: no such shop
 ```
 
-With `--expect`, a line that matches before the exception still passes. One in its stack trace or after it
-doesn't. With `--json`, the error is `command_failed`, with `exception` and `lines` in its `details`.
+With `--expect`, a line that matches before the exception is logged still passes, and one in what is logged
+of it or later doesn't. Then only the exception is printed, and where in the plugin it was. With `--json`,
+the error is `command_failed`, with `exception` and `lines` in its `details`.
 
 This goes by the stack trace that the server logs for the command. Fabric logs none, only that "an unexpected
 error occurred", so there it takes an `--expect`. An exception that a plugin catches and logs itself doesn't

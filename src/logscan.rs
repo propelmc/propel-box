@@ -181,20 +181,29 @@ pub struct Thrown {
 }
 
 /// The exception that `command` threw, as `lines` tell, what the server logged since (without colours).
+///
+/// It is told by the stack trace that a server logs for it, and by the command itself, which each server
+/// names in what it says before the first frame. A trace without it is of a task, or of what a plugin
+/// caught and logged. Propel Dev has the same in `cli/…/session/ThrownByCommand.kt`: change both.
 pub fn thrown(lines: &[String], command: &str) -> Option<Thrown> {
     // The console takes it with or without the slash.
     let command = command.trim();
     let command = command.strip_prefix('/').unwrap_or(command);
+    if command.is_empty() {
+        return None;
+    }
     let mut at = 0;
-    // What is logged at once: a line with the time in front, and those after it without.
-    for logged in lines.chunk_by(|_, next| !next.starts_with('[')) {
-        // Up to the first frame. An `--expect` can end the answer before that, right after the exception.
-        let frame = logged.iter().position(|l| is_code(l));
-        let said = &logged[..frame.unwrap_or(logged.len())];
-        if (frame.is_some() || said.iter().any(|l| is_trace(l))) && said.iter().any(|l| names(l, command)) {
+    for logged in lines.chunk_by(|_, next| !is_stamped(next)) {
+        let said = logged
+            .iter()
+            .position(|l| is_frame(l))
+            .map(|frame| &logged[..frame]);
+        if let Some([head, more @ ..]) = said
+            && (is_about(head, command) || more.iter().any(|l| invokes(l, command)))
+        {
             let cause = logged.iter().rev().find_map(|l| l.strip_prefix("Caused by: "));
-            let exception = cause.or_else(|| said.get(1).or(said.first()).map(String::as_str));
-            let exception = exception.unwrap_or_default().chars().take(WIDE).collect();
+            let exception = cause.unwrap_or_else(|| more.first().unwrap_or(head));
+            let exception = exception.chars().take(WIDE).collect();
             return Some(Thrown { at, exception });
         }
         at += logged.len();
@@ -202,17 +211,45 @@ pub fn thrown(lines: &[String], command: &str) -> Option<Thrown> {
     None
 }
 
-/// Whether `line` has `command` as a word of its own, after the time and the name of who logged it.
-fn names(line: &str, command: &str) -> bool {
-    let mut text = line;
-    while let Some((_, rest)) = text.strip_prefix('[').and_then(|t| t.split_once(']')) {
-        text = rest.trim_start_matches([':', ' ']);
-    }
-    let in_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-    !command.is_empty()
-        && text
-            .match_indices(command)
-            .any(|(i, found)| !text[..i].ends_with(in_word) && !text[i + found.len()..].starts_with(in_word))
+/// Whether the log line `head` ends with `command` as somebody typed it: `… /shop load`, `… "shop load"`.
+fn is_about(head: &str, command: &str) -> bool {
+    ["\"", "'"]
+        .iter()
+        .flat_map(|q| [format!("{q}{command}{q}"), format!("{q}/{command}{q}")])
+        .chain([format!(" /{command}")])
+        .any(|typed| head.trim_end().ends_with(&typed))
+}
+
+/// Whether an exception says that it is of `command`, and not of a longer one: `… command shop load for …`.
+fn invokes(line: &str, command: &str) -> bool {
+    line.split_once(&format!(" command {command}"))
+        .is_some_and(|(_, after)| after.is_empty() || after.starts_with(" for "))
+}
+
+/// Whether `line` begins a new log entry: with the time in brackets, as `[12:00:01 INFO]: …` and
+/// `[12:00:01] [main/INFO]: …` do. What follows it without one, such as a stack trace, belongs to it.
+pub fn is_stamped(line: &str) -> bool {
+    let time = line.strip_prefix('[').and_then(|l| l.split([' ', ']']).next());
+    time.is_some_and(|time| {
+        let parts: Vec<&str> = time.split(':').collect();
+        parts.len() == 3 && (parts.iter()).all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Whether the last entry of `lines` may go on after them: a stack trace comes with a warning or an error.
+pub fn may_go_on(lines: &[String]) -> bool {
+    let entry = lines.iter().rfind(|l| is_stamped(l));
+    entry.is_some_and(|l| level(l).is_some_and(|level| FAILURE_LEVELS.contains(&level)))
+}
+
+/// Whether `line` is a call of a stack trace, and not just an answer that is indented.
+fn is_frame(line: &str) -> bool {
+    line.starts_with(char::is_whitespace)
+        && frame(line).is_some_and(|(code, _)| {
+            (code.split_once('(')).is_some_and(|(call, rest)| {
+                !call.is_empty() && !call.contains(char::is_whitespace) && rest.contains(')')
+            })
+        })
 }
 
 /// Where the frames of a server's own code start: the JDK, the servers and what they are made of.
@@ -259,10 +296,7 @@ fn frame(line: &str) -> Option<(&str, Option<&str>)> {
 /// its causes and of each the first frames of the plugin's own code, a line each. Empty if none is there.
 pub fn why(lines: &[String], failure: &str) -> Vec<String> {
     let after = lines.iter().skip_while(|l| *l != failure).skip(1);
-    let trace: Vec<&str> = after
-        .map(String::as_str)
-        .take_while(|l| !l.starts_with('['))
-        .collect();
+    let trace: Vec<&str> = after.map(String::as_str).take_while(|l| !is_stamped(l)).collect();
     // The jar of a frame that isn't the server's (`None`: the server doesn't say).
     let jar = |l: &str| {
         let (code, jar) = frame(l)?;
@@ -380,8 +414,9 @@ mod tests {
                     (1, "java.io.IOException: no: file")
                 );
             }
-            assert_eq!(thrown(&log_of(&said), "shop load ab"), None);
-            assert_eq!(thrown(&log_of(&said), "hop load a"), None);
+            for other in ["shop load ab", "hop load a", "shop load", "load a", "", "/"] {
+                assert_eq!(thrown(&log_of(&said), other), None, "{other:?}");
+            }
         }
     }
 
@@ -410,10 +445,53 @@ mod tests {
         ] {
             assert_eq!(thrown(&of(&format!("{said}\n{trace}")), "shop"), None, "{said}");
         }
-        let quiet = of("[12:00:01 INFO]: Unknown command: shop\n[12:00:01 INFO]: shop<--[HERE]");
-        assert_eq!(thrown(&quiet, "shop"), None);
+        // Its name is in the message of an exception, a path or a package, or somebody typed more.
+        for said in [
+            "[12:00:01 ERROR]: Command exception: /shop load\njava.lang.IllegalStateException: no shop",
+            "[12:00:01 ERROR]: Could not save plugins/shop\njava.io.IOException: plugins/shop",
+            "[12:00:01 ERROR]: Command exception: /list\nshop.Problem: a command shop has",
+        ] {
+            assert_eq!(thrown(&of(&format!("{said}\n{trace}")), "shop"), None, "{said}");
+        }
         assert_eq!(thrown(&[], "shop"), None);
         assert_eq!(thrown(&of(trace), "/"), None);
+    }
+
+    #[test]
+    fn an_answer_that_only_looks_like_a_trace_is_none() {
+        let head = "[12:00:01 INFO]: You ran /shop";
+        for answer in [
+            "\n  at world 1, 2\n  ... and 3 more",
+            "\n\tat spawn (world)",
+            "\n[1, 2]\n\t... 9 more",
+            "\n[12:00:01 WARN]: [Task] own problem\n\tat shop.Shop.run(Shop.java:18)",
+            "",
+        ] {
+            assert_eq!(thrown(&of(&format!("{head}{answer}")), "shop"), None, "{answer}");
+        }
+    }
+
+    #[test]
+    fn the_message_of_an_exception_can_have_lines_like_a_list() {
+        let log = of(
+            "[12:00:01 ERROR]: Command exception: /shop\njava.lang.IllegalStateException: not in\n[1, 2]\n\tat \
+             java.base/shop.Shop$$Lambda/0x01.run(Unknown Source)",
+        );
+        let found = thrown(&log, "shop").unwrap();
+        assert_eq!(found.exception, "java.lang.IllegalStateException: not in");
+        assert_eq!(why(&log, &log[found.at])[1], "[1, 2]");
+    }
+
+    #[test]
+    fn an_entry_that_warns_may_go_on() {
+        for (log, goes_on) in [
+            ("[12:00:01 ERROR]: Command exception: /shop", true),
+            ("[12:00:01] [main/WARN]: no\njava.lang.Error: x", true),
+            ("[12:00:01 ERROR]: no\n[12:00:01 INFO]: done", false),
+            ("no log at all", false),
+        ] {
+            assert_eq!(may_go_on(&of(log)), goes_on, "{log}");
+        }
     }
 
     #[test]
@@ -495,10 +573,11 @@ mod tests {
 
     #[test]
     fn the_exception_behind_a_failure_without_the_servers_part() {
-        let failure = "[1 ERROR]: Error occurred while enabling Shop v1 (Is it up to date?)";
+        let failure = "[12:00:01 ERROR]: Error occurred while enabling Shop v1 (Is it up to date?)";
         let log = |after: &str| -> Vec<String> {
-            let log =
-                format!("[1 INFO]: before\n{failure}\n{after}[1 INFO]: after\n\tat shop.Later.x(L.java:1)\n");
+            let log = format!(
+                "[12:00:01 INFO]: before\n{failure}\n{after}[12:00:01 INFO]: after\n\tat shop.Later.x(L.java:1)\n"
+            );
             log.lines().map(str::to_owned).collect()
         };
         let wants = |after: &str, want: &str| {
@@ -577,7 +656,7 @@ mod tests {
             "the server's own offline error is no hint"
         );
         // A failure right behind an expected line stays, trace or not.
-        let failed = "[1 ERROR]: Failed to request yggdrasil public key\n\
+        let failed = "[12:00:01 ERROR]: Failed to request yggdrasil public key\n\
             org.bukkit.plugin.InvalidPluginException: x\n\tat y\n";
         assert_eq!(
             without_expected(failed),

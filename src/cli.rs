@@ -246,7 +246,7 @@ pub struct ServerArgs {
 pub struct RunArgs {
     #[command(flatten)]
     pub server: ServerArgs,
-    /// A console command to run, in order; only an --expect makes it a check (repeatable)
+    /// A console command to run, in order; one that throws ends the run, and an --expect checks more (repeatable)
     #[arg(long = "exec", value_name = "COMMAND")]
     pub exec: Vec<String>,
     /// A regex the output of the --exec before it must match

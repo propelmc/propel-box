@@ -467,6 +467,8 @@ impl Instance {
 pub struct ExecResponse {
     pub matched: bool,
     pub lines: Vec<String>,
+    /// Where the log goes on after `lines`.
+    pub offset_to: Option<u64>,
 }
 
 /// `POST /v1/instances/{id}/exec`'s answer to a program (`ShellExecResponse`). Each stream is cut

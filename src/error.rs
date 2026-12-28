@@ -287,6 +287,7 @@ mod tests {
         assert_eq!(exit_code("plugin_failed"), 12);
         assert_eq!(exit_code("plugin_load_failed"), 12);
         assert_eq!(exit_code("build_failed"), 12);
+        assert_eq!(exit_code("command_failed"), 12);
         assert_eq!(exit_code("capacity_exhausted"), 13);
         assert_eq!(exit_code("daemon_unreachable"), 13);
         assert_eq!(exit_code("in_use"), 13);

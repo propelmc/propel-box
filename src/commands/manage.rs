@@ -270,25 +270,35 @@ mod tests {
         t.engine.on_exec("shop load", THROWN);
         let run = |expect: &str| t.run(&["exec", "b1", "shop load", "--expect", expect]);
         assert_eq!(run("loading").0, 0);
-        assert_eq!(
-            run("exception: /shop").0,
-            0,
-            "the exception is what was asked for"
-        );
-        // In the exception's message, among its frames, and nowhere.
-        for expect in ["no shop$", "Shop", "Thread", "sold"] {
+        // In what the server says of the exception, in its message, among its frames, and nowhere.
+        for expect in ["exception: /shop", "ERROR", "no shop$", "Shop", "Thread", "sold"] {
             let (code, out, err) = run(expect);
             assert_eq!((code, out.as_str()), (12, ""), "{expect}: {err}");
             assert!(
                 err.contains("threw java.lang.IllegalStateException: no shop"),
                 "{err}"
             );
-            assert_eq!(
-                err.contains("Shop.java:18"),
-                expect != "no shop$",
-                "where it was: {err}"
-            );
+            assert!(err.contains("Shop.java:18"), "where it was: {err}");
             assert!(!err.contains("Thread.java"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_expected_warning_without_an_exception_is_what_was_asked_for() {
+        let t = TestEnv::new();
+        with_box(&t);
+        let next = "[12:00:01 ERROR]: Command exception: /shop load\n\tat shop.Shop.load(Shop.java:18)";
+        t.engine
+            .on_exec("shop load", &["[12:00:01 WARN]: 2 shops are empty", next]);
+        t.engine
+            .on_exec("shop list", &["[12:00:01 WARN]: 2 shops are empty"]);
+        for line in ["shop load", "shop list"] {
+            let (code, out, err) = t.run(&["exec", "b1", line, "--expect", "are empty"]);
+            assert_eq!(
+                (code, out.as_str()),
+                (0, "[12:00:01 WARN]: 2 shops are empty\n"),
+                "{err}"
+            );
         }
     }
 
