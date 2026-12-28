@@ -96,7 +96,7 @@ plugin minds being loaded late.
 | `--world PATH` | a world directory, or a `.zip`, `.tar`, `.tar.gz` of one |
 | `--mem SIZE` | the server's memory (`2G`, `3072M`) |
 | `--meta JSON` | metadata the server's plugins can read |
-| `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them. The answers go to stdout, or with `--expect` the line that matched; with a `COMMAND`, which owns stdout, only the latter. Only an `--expect` makes it a check: the server doesn't say whether a command worked |
+| `--exec CMD [--expect RE] [--timeout DUR]` | console commands in order; `--expect` and `--timeout` belong to the `--exec` before them. The answers go to stdout, or with `--expect` the line that matched; with a `COMMAND`, which owns stdout, only the latter. A command that [throws an exception](#a-command-that-throws) ends the run. Beyond that only an `--expect` makes it a check: the server doesn't say whether a command worked |
 | `-- COMMAND …` | run once the server is up, with `PROPEL_SERVER_HOST`, `PROPEL_SERVER_PORT`, `PROPEL_SERVER_ADDR`, `PROPEL_INSTANCE_ID` and `PROPEL_API_ENDPOINT` set, and `PROPEL_PORT_<port>` for each [extra port](#extra-ports). The endpoint is Propel's API: `unix:PATH`, a socket that needs no token, on macOS and Linux, or `http://HOST:PORT` (Windows, or a runtime elsewhere), and only then `PROPEL_API_TOKEN_FILE` is set |
 | `--bake` / `--no-bake` | start the server twice for its snapshot, the first time with a network, so that a plugin can download what it needs; or once, without one. By default it is once when no plugin says that it downloads something (`libraries:`, `loader:` or `bootstrapper:` in its descriptor), comes from Modrinth or a URL, or gets a file in its folder. Else it says why it is twice |
 | `--no-layers` | build the server as a whole, also when only a plugin changed. A snapshot of it that was built so is used, another one is built again |
@@ -114,9 +114,25 @@ terminal (`2>&1 | tee run.log` is fine); without one (in CI, say), `run` wants s
 The server is always removed at the end, also after an error, Ctrl-C or a closed terminal.
 
 **Exit codes:** `0` passed, or you ended the log with Ctrl-C; a `COMMAND`'s own; `10` an `--expect`
-didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable;
+didn't match; `11` the server didn't build, boot or restore; `12` a plugin failed to load or enable, or a command threw;
 `13` Propel's runtime is unavailable or full; `14` a configuration, argument or EULA problem;
 `130`/`143` interrupted before the end.
+
+### A command that throws
+
+If a command throws an exception, `run --exec` and `propel box exec` print its answer as always, name the
+exception behind it, and end with 12:
+
+```
+  ✗ "shop load" threw java.lang.IllegalStateException: no such shop
+```
+
+With `--expect`, a line that matches before the exception still passes. One in its stack trace or after it
+doesn't. With `--json`, the error is `command_failed`, with `exception` and `lines` in its `details`.
+
+This goes by the stack trace that the server logs for the command. Fabric logs none, only that "an unexpected
+error occurred", so there it takes an `--expect`. An exception that a plugin catches and logs itself doesn't
+count, nor does one in a task that the command starts.
 
 ## In a project
 
@@ -303,7 +319,7 @@ propel box start --from network
   the first player then waits some seconds longer. `warmup_join = false` under `[snapshot]` in a
   [recipe](https://github.com/propelmc/engine/blob/main/docs/recipe.md#the-warmup-join) says that this is fine.
 - `propel box exec BOX CMD [--expect RE] [--timeout DUR]`: a console command. Prints its answer, or with
-  `--expect` the line that matched (exit 10 if none does).
+  `--expect` the line that matched (exit 10 if none does; 12 if the command [threw](#a-command-that-throws)).
 - `propel box reset BOX`: back to its snapshot. Its players stay connected where they can be moved (Minecraft 1.20.5
   or newer, and no proxy). Else a line says how many were cut off, and why (`cut_off` in `--json`).
 - `propel box stop BOX | --all`.

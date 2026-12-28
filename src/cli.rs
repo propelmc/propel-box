@@ -62,8 +62,9 @@ minutes (an older runtime, without that grace, leaves them to 'propel box prune'
 
 /// `exec --help`'s note.
 pub const EXEC_NOTE: &str = "\
-The server doesn't say whether a command worked, so one it doesn't know passes too. --expect makes \
-it a check: exit 10 when no line of the answer matches.";
+A command that throws an exception fails with exit 12. Otherwise the server doesn't say whether one \
+worked, so one it doesn't know passes too. --expect makes it a check: exit 10 when no line of the \
+answer matches.";
 
 /// `cp --help`'s notes.
 pub const CP_NOTES: &str = "\

@@ -66,7 +66,8 @@
 //! ([`crate::saved::Store::keep_recipe`]).
 //!
 //! **Work:** each `--exec` in order (`POST …/exec`; its answer goes to stdout, with `--expect` the
-//! line that matched; with a `COMMAND`, whose stdout may be read by a program, only the latter), then
+//! line that matched; with a `COMMAND`, whose stdout may be read by a program, only the latter; one
+//! that threw ends the run, [`logscan::thrown`]), then
 //! the `-- <COMMAND>`, with `PROPEL_SERVER_HOST`/`PORT`/`ADDR`, `PROPEL_PORT_<guest port>`
 //! for each extra port, `PROPEL_INSTANCE_ID`, `PROPEL_API_ENDPOINT` and `PROPEL_API_TOKEN_FILE`
 //! (unset on a Unix socket) set, whose exit code becomes ours. With neither, the server's log is
@@ -1223,6 +1224,10 @@ fn work(s: &mut Session<'_>, ui: &mut Ui, steps: &[Step], command: &[String]) ->
 /// Runs one console line; its answer goes to stdout, with an `expect` the line that matched. The step
 /// as `--json` shows it. `shared`: a `-- <COMMAND>` writes to stdout too, so an answer that nobody
 /// checks goes to stderr.
+///
+/// A line that threw is an error, `command_failed`: the answer is printed all the same, as nothing else
+/// says how far it got. An `expect` that matched before the exception counts; one that matched in its
+/// stack trace, or after it, doesn't.
 pub fn exec_step(
     out: &Out<'_>,
     client: &Client<'_>,
@@ -1247,6 +1252,9 @@ pub fn exec_step(
             .as_array()
             .map(|a| a.iter().filter_map(|l| l.as_str()).map(strip_ansi).collect())
             .unwrap_or_default();
+        if let Some(thrown) = logscan::thrown(&lines, &step.line) {
+            return command_failed(step, &thrown, &lines, false);
+        }
         let mut x = Error::new(
             code::EXPECT_NOT_MATCHED,
             format!(
@@ -1264,6 +1272,10 @@ pub fn exec_step(
     let matched = (r.matched && step.expect.is_some())
         .then(|| lines.last().cloned())
         .flatten();
+    let thrown = logscan::thrown(&lines, &step.line);
+    if let (Some(_), Some(thrown)) = (&matched, &thrown) {
+        return Err(command_failed(step, thrown, &lines, false));
+    }
     match (&step.expect, &matched) {
         (Some(re), Some(_)) => ui.success(&format!("{} ✓ {re}", step.line), None),
         _ => ui.status(&format!("> {}", step.line)),
@@ -1277,7 +1289,23 @@ pub fn exec_step(
             }
         }
     }
+    if let (None, Some(thrown)) = (&matched, &thrown) {
+        return Err(command_failed(step, thrown, &lines, true));
+    }
     Ok(json!({ "line": step.line, "expect": step.expect, "matched": matched, "lines": lines }))
+}
+
+/// What a console line that threw is, with all of its answer for `--json`. Unless that is `printed`, the
+/// exception and where in the plugin it was is shown too.
+fn command_failed(step: &Step, thrown: &logscan::Thrown, lines: &[String], printed: bool) -> Error {
+    let exception = &thrown.exception;
+    let mut e = Error::new(code::COMMAND_FAILED, format!("{:?} threw {exception}", step.line)).with_details(
+        json!({ "line": step.line, "expect": step.expect, "exception": exception, "lines": lines }),
+    );
+    if !printed {
+        e.detail = logscan::why(lines, &lines[thrown.at]);
+    }
+    e
 }
 
 /// What the port variables of a `-- <COMMAND>` start with; the guest port follows.

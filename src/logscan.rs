@@ -13,6 +13,11 @@
 //!
 //! **Why it failed** is in the exception that the server logs after such a line ([`why`]).
 //!
+//! **A command that threw** ([`thrown`]) is told by the stack trace that the server logs for it, and by
+//! nothing that a server words in its own way: each names the command in what it says before the first
+//! frame. A trace that doesn't is somebody else's: of a task, or of what a plugin caught and logged. Seen on
+//! Paper 1.19.4 to 26.3, Purpur, Folia and Velocity. Fabric logs a message without a trace, which isn't found.
+//!
 //! **While a snapshot is built**, the runtime can watch for the same lines itself ([`fail_on_log`]) and
 //! stop there, rather than finish a snapshot nobody will use.
 
@@ -166,6 +171,50 @@ pub fn is_trace(line: &str) -> bool {
         })
 }
 
+/// An exception that a console command threw.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Thrown {
+    /// The log line that its stack trace came with.
+    pub at: usize,
+    /// The exception behind all the others, with its message.
+    pub exception: String,
+}
+
+/// The exception that `command` threw, as `lines` tell, what the server logged since (without colours).
+pub fn thrown(lines: &[String], command: &str) -> Option<Thrown> {
+    // The console takes it with or without the slash.
+    let command = command.trim();
+    let command = command.strip_prefix('/').unwrap_or(command);
+    let mut at = 0;
+    // What is logged at once: a line with the time in front, and those after it without.
+    for logged in lines.chunk_by(|_, next| !next.starts_with('[')) {
+        // Up to the first frame. An `--expect` can end the answer before that, right after the exception.
+        let frame = logged.iter().position(|l| is_code(l));
+        let said = &logged[..frame.unwrap_or(logged.len())];
+        if (frame.is_some() || said.iter().any(|l| is_trace(l))) && said.iter().any(|l| names(l, command)) {
+            let cause = logged.iter().rev().find_map(|l| l.strip_prefix("Caused by: "));
+            let exception = cause.or_else(|| said.get(1).or(said.first()).map(String::as_str));
+            let exception = exception.unwrap_or_default().chars().take(WIDE).collect();
+            return Some(Thrown { at, exception });
+        }
+        at += logged.len();
+    }
+    None
+}
+
+/// Whether `line` has `command` as a word of its own, after the time and the name of who logged it.
+fn names(line: &str, command: &str) -> bool {
+    let mut text = line;
+    while let Some((_, rest)) = text.strip_prefix('[').and_then(|t| t.split_once(']')) {
+        text = rest.trim_start_matches([':', ' ']);
+    }
+    let in_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    !command.is_empty()
+        && text
+            .match_indices(command)
+            .any(|(i, found)| !text[..i].ends_with(in_word) && !text[i + found.len()..].starts_with(in_word))
+}
+
 /// Where the frames of a server's own code start: the JDK, the servers and what they are made of.
 const SERVER_CODE: &[&str] = &[
     "java.",
@@ -295,6 +344,77 @@ mod tests {
         \x1b[31m[12:00:02 ERROR]: Error occurred while enabling Other v1 (Is it up to date?)\x1b[0m\n\
         [12:00:02 ERROR]: Error occurred while enabling Other v1 (Is it up to date?)\n\
         [12:00:03 INFO]: Done (2.1s)! For help, type \"help\"\n";
+
+    fn of(text: &str) -> Vec<String> {
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// What a server logs for a command that threw, by the words of each.
+    fn log_of(said: &str) -> Vec<String> {
+        of(&format!(
+            "[12:00:01 INFO]: about to throw\n{said}\n\tat shop.Shop.onCommand(Shop.java:18) ~[?:?]\n\
+             Caused by: java.lang.RuntimeException: java.io.IOException: no: file\n\
+             \tat shop.Shop.load(Shop.java:9) ~[?:?]\n\t... 9 more\n\
+             Caused by: java.io.IOException: no: file\n\t... 10 more\n[12:00:01 INFO]: An unexpected error"
+        ))
+    }
+
+    #[test]
+    fn a_command_that_threw_is_known_on_every_server() {
+        let bukkit = "org.bukkit.command.CommandException: Unhandled exception executing command 'shop' in \
+                      plugin Shop v1";
+        for said in [
+            format!("[12:00:01 ERROR]: Command exception: /shop load a\n{bukkit}"),
+            format!(
+                "[12:00:01 WARN]: Unexpected exception while parsing console command \"shop load a\"\n{bukkit}"
+            ),
+            "[12:00:01 ERROR]: An error occurred while running this command.\n\
+             java.util.concurrent.CompletionException: java.lang.RuntimeException: Unable to invoke command \
+             shop load a for com.velocitypowered.proxy.console.VelocityConsole@77733679"
+                .to_owned(),
+        ] {
+            for command in ["shop load a", "/shop load a", " shop load a "] {
+                let found = thrown(&log_of(&said), command).expect(&said);
+                assert_eq!(
+                    (found.at, found.exception.as_str()),
+                    (1, "java.io.IOException: no: file")
+                );
+            }
+            assert_eq!(thrown(&log_of(&said), "shop load ab"), None);
+            assert_eq!(thrown(&log_of(&said), "hop load a"), None);
+        }
+    }
+
+    #[test]
+    fn an_exception_without_a_cause_is_named_itself() {
+        let log = of(
+            "[12:00:01 ERROR]: Command exception: /shop\njava.lang.IllegalStateException: one\ntwo\n\tat a.B.c(B.java:1)",
+        );
+        assert_eq!(
+            thrown(&log, "shop").unwrap().exception,
+            "java.lang.IllegalStateException: one"
+        );
+        let log = of("java.lang.Error: /shop\n\tat a.B.c(B.java:1)");
+        assert_eq!(thrown(&log, "shop").unwrap().exception, "java.lang.Error: /shop");
+    }
+
+    #[test]
+    fn an_exception_of_something_else_is_not_the_commands() {
+        let trace = "java.lang.IllegalStateException: no\n\tat shop.Shop.run(Shop.java:18) ~[?:?]";
+        for said in [
+            // Caught and logged, by the plugin that the command is named after too.
+            "[12:00:01 ERROR]: [Shop] own problem",
+            "[12:00:01 ERROR]: [shop] own problem",
+            "[12:00:01] [Server thread/ERROR]: [shop] own problem",
+            "[12:00:01 WARN]: [Shop] Task #2 for Shop v1 generated an exception",
+        ] {
+            assert_eq!(thrown(&of(&format!("{said}\n{trace}")), "shop"), None, "{said}");
+        }
+        let quiet = of("[12:00:01 INFO]: Unknown command: shop\n[12:00:01 INFO]: shop<--[HERE]");
+        assert_eq!(thrown(&quiet, "shop"), None);
+        assert_eq!(thrown(&[], "shop"), None);
+        assert_eq!(thrown(&of(trace), "/"), None);
+    }
 
     #[test]
     fn finds_plugin_failures() {

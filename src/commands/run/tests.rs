@@ -127,6 +127,28 @@ fn what_runs_is_said() {
 }
 
 #[test]
+fn a_command_that_threw_ends_the_run_with_12() {
+    let t = TestEnv::new();
+    t.engine.on_exec(
+        "shop load",
+        &[
+            "[12:00:01 ERROR]: Command exception: /shop load",
+            "java.lang.IllegalStateException: no shop",
+            "\tat shop.Shop.load(Shop.java:18)",
+        ],
+    );
+    let (code, out, _) = t.run(&args(&["--exec", "shop load", "--exec", "list", "--json"]));
+    assert_eq!(code, 12);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((v["ok"].as_bool(), v["exit"].as_u64()), (Some(false), Some(12)));
+    assert_eq!(v["error"]["code"], "command_failed");
+    let execs = v["execs"].as_array().unwrap();
+    assert_eq!(execs.len(), 1, "what comes after it isn't run");
+    assert_eq!(execs[0]["error"]["details"]["lines"].as_array().unwrap().len(), 3);
+    assert!(t.engine.instances().is_empty());
+}
+
+#[test]
 fn a_failed_expect_is_exit_10_and_json_says_so() {
     let t = TestEnv::new();
     let (code, out, err) = t.run(&args(&[

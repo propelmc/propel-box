@@ -1,5 +1,5 @@
 //! Every failure is an [`Error`]: a stable `code` (the engine's `ErrorCode` names,
-//! `docs/api-v1.md` "Error codes", plus Propel Box's own `plugin_failed` and `cancelled`), a
+//! `docs/api-v1.md` "Error codes", plus Propel Box's own `plugin_failed`, `command_failed` and `cancelled`), a
 //! message for people, an optional hint (the `propel` command that helps) and structured
 //! `details`.
 //!
@@ -13,7 +13,7 @@
 //! | `1` | an internal error, or a failed check of `--doctor` | `internal`, anything unknown |
 //! | `10` | an `--expect` didn't match, or something took too long | `expect_not_matched`, `timeout` |
 //! | `11` | the server failed to build or boot | `boot_failed`, `restore_failed`, `guest_crashed`, `step_failed`, `snapshot_stale`, `unsupported_snapshot`, `flush_failed`, `download_failed`, `remote_*`, `server_busy` |
-//! | `12` | a plugin failed to build, load or enable | `plugin_failed`, `plugin_load_failed`, `build_failed` |
+//! | `12` | a plugin failed to build, load or enable, or a console command threw an exception | `plugin_failed`, `plugin_load_failed`, `build_failed`, `command_failed` |
 //! | `13` | the Propel runtime is unavailable or full | `daemon_unreachable`, `unauthorized`, `version_mismatch`, `capacity_exhausted`, `env_unsupported`, `not_implemented`, `infra_kvm_entry_failed`, `in_use` |
 //! | `14` | a configuration or argument error (a missing EULA included) | `invalid_argument`, `recipe_invalid`, `not_found`, `name_conflict`, `durable_ineligible` |
 //! | `130`, `143` | stopped by `SIGINT` / `SIGTERM` (Ctrl-C, Ctrl-Break) | `cancelled` |
@@ -48,6 +48,8 @@ pub mod code {
     pub const GUEST_CRASHED: &str = "guest_crashed";
     /// Propel Box's own: a plugin failed to load or enable at the snapshot's boot.
     pub const PLUGIN_FAILED: &str = "plugin_failed";
+    /// Propel Box's own: a console command threw an exception.
+    pub const COMMAND_FAILED: &str = "command_failed";
     /// Propel Box's own: stopped by a signal, or a question answered no.
     pub const CANCELLED: &str = "cancelled";
 }
@@ -80,7 +82,7 @@ pub fn exit_code(code: &str) -> u8 {
         | "remote_fetch_failed"
         | "remote_store_failed"
         | "server_busy" => exit::BOOT,
-        "plugin_failed" | "plugin_load_failed" | "build_failed" => exit::PLUGIN,
+        "plugin_failed" | "plugin_load_failed" | "build_failed" | "command_failed" => exit::PLUGIN,
         "daemon_unreachable"
         | "unauthorized"
         | "version_mismatch"

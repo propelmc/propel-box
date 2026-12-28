@@ -81,7 +81,7 @@ Each is a rule whose violation is a bug; the named module's docs and tests hold 
   runtime has `snapshots.prune_grace`, it calls `POST /v1/snapshots/prune` with `grace_s` of
   those same 10 minutes. Never without the grace: that sweep drops blobs another run uploaded
   for a build not yet started.
-- **Exit codes come from error codes** (`error.rs`): 10 expect, 11 boot, 12 plugin, 13 runtime,
+- **Exit codes come from error codes** (`error.rs`): 10 expect, 11 boot, 12 plugin (also a command that threw), 13 runtime,
   14 configuration, the command's own, 130/143 stopped before the end. Ctrl-C is the normal end of
   what follows a log, so 0 (`commands::followed`).
 - **stdout is what was asked for** (`commands/mod.rs`), an answer, a log, a list; all else is on
